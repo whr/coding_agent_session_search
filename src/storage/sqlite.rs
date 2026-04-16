@@ -1275,7 +1275,9 @@ fn sync_parent_directory(_path: &Path) -> std::io::Result<()> {
 
 fn sync_file_if_exists(path: &Path) -> std::io::Result<()> {
     if path.exists() {
-        fs::File::open(path)?.sync_all()?;
+        // On Windows, sync_all() requires write access — File::open() (read-only)
+        // returns ERROR_ACCESS_DENIED.
+        fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
     }
     Ok(())
 }

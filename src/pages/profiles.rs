@@ -293,7 +293,11 @@ fn replace_file_from_temp(temp_path: &std::path::Path, final_path: &std::path::P
 }
 
 fn sync_file_path(path: &std::path::Path) -> Result<()> {
-    std::fs::File::open(path)
+    // On Windows, sync_all() requires write access — File::open() (read-only)
+    // returns ERROR_ACCESS_DENIED.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
         .with_context(|| format!("Failed to reopen {} for sync", path.display()))?
         .sync_all()
         .with_context(|| format!("Failed to sync {}", path.display()))

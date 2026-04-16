@@ -1855,7 +1855,9 @@ fn replace_file_from_temp(temp_path: &Path, final_path: &Path) -> Result<(), std
 }
 
 fn sync_file_path(path: &Path) -> Result<(), std::io::Error> {
-    std::fs::File::open(path)?.sync_all()
+    // On Windows, sync_all() requires write access — File::open() (read-only)
+    // returns ERROR_ACCESS_DENIED.
+    std::fs::OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
 #[cfg(not(windows))]

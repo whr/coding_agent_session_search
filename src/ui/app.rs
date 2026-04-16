@@ -14236,7 +14236,11 @@ fn replace_file_from_temp(temp_path: &Path, final_path: &Path) -> Result<(), Str
 }
 
 fn sync_file_path(path: &Path) -> Result<(), String> {
-    std::fs::File::open(path)
+    // On Windows, sync_all() requires write access — File::open() (read-only)
+    // returns ERROR_ACCESS_DENIED. Use OpenOptions with write permission.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
         .and_then(|file| file.sync_all())
         .map_err(|e| format!("failed syncing {}: {e}", path.display()))
 }
@@ -22377,8 +22381,14 @@ pub fn run_tui_ftui(
         model.macro_playback = Some(MacroPlayback::new(macro_data));
     }
 
-    // All paths use the native ftui backend (no crossterm compat).
+    // On Unix, use the native ftui-tty backend for best performance.
+    // On Windows, ftui-tty is Unix-only (TtyBackend::open is #[cfg(unix)]),
+    // so fall back to the crossterm-compat backend which fully supports Windows.
+    #[cfg(unix)]
     let mut program = ftui::Program::with_native_backend(model, config)
+        .map_err(|e| anyhow::anyhow!("ftui program creation error: {e}"))?;
+    #[cfg(not(unix))]
+    let mut program = ftui::Program::with_config(model, config)
         .map_err(|e| anyhow::anyhow!("ftui program creation error: {e}"))?;
 
     if macro_config.record_path.is_some() {

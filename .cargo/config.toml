@@ -17,6 +17,10 @@ rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 # Note: Linux ARM64 (aarch64-unknown-linux-gnu) uses default linker
 # The ubuntu-24.04-arm GitHub runner does not have LLD installed
 
+[target.x86_64-pc-windows-msvc]
+# Windows debug builds overflow the default 1MB stack; raise to 16MB.
+rustflags = ["-C", "link-args=/STACK:16777216"]
+
 # macOS targets use the default ld64 linker from Xcode
 # LLD is not available by default on macOS and causes build failures
 # [target.aarch64-apple-darwin] - uses default linker
