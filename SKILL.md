@@ -5,7 +5,11 @@ description: "Coding Agent Session Search - unified CLI/TUI to index and search 
 
 # CASS - Coding Agent Session Search
 
-Unified, high-performance CLI/TUI to index and search your local coding agent history. Aggregates sessions from **23 agents**, including Codex, Claude Code, Gemini CLI, Cline, OpenCode, Amp, Cursor, ChatGPT, Aider, Pi-Agent, Factory (Droid), OpenHands, Antigravity, and Grok Build.
+Unified, high-performance CLI/TUI to index and search your local coding agent history. Aggregates sessions from **32 agents** (0.9.0), including Codex, Claude Code, Gemini CLI, Cline, OpenCode, Amp, Cursor, ChatGPT, Aider, Pi-Agent, Factory (Droid), OpenHands, Antigravity, Grok Build, Devin, Goose, Kiro, Muse, Shelley, and Codebuff.
+
+> This file is a snapshot. `cass` documents itself at runtime and that is always
+> authoritative: `cass triage --json`, `cass capabilities --json`,
+> `cass robot-docs guide`. When this file and the binary disagree, believe the binary.
 
 ## CRITICAL: Robot Mode Required for AI Agents
 
@@ -29,7 +33,7 @@ cass search "query" --json  # alias
 ### Bounded History Retrieval
 
 For a quick project-history question, start with one scoped query. The flag set
-below is verified on cass 0.8.0; check `cass --version` and `cass search --help`
+below is verified on cass 0.9.0; check `cass --version` and `cass search --help`
 once per installed version. If `--no-maintenance` is unsupported, stop and report
 the version mismatch; silently removing it permits maintenance.
 
@@ -39,9 +43,15 @@ cass search "performance regression" --workspace /path/to/project --days 7 \
   --mode lexical --no-maintenance --robot --robot-meta --fields minimal \
   --limit 5 --max-tokens 2000 --timeout 2000
 
-# Expand only a useful hit, using its exact source_path and line_number
-cass view /path/to/session.jsonl -n 42 -C 3 --json --timeout 2000
+# Expand only a useful hit: pass its source_path and its line_number UNCHANGED
+# as --message-index (plus conversation_id when present)
+cass view /path/to/session.jsonl --message-index 42 --conversation-id 1234 \
+  -C 3 --json --timeout 2000
 ```
+
+**Since 0.9.0 a hit's `line_number` is a canonical message ordinal, not a file
+line.** Follow hits with `--message-index`; `-n`/`--line` now means a physical
+JSONL file line only and will point at the wrong record if you feed it a hit.
 
 `--timeout` is in milliseconds; `--max-tokens` is an approximate output budget,
 not a CPU or memory limit. Apply a caller-side wall-clock deadline as well (for
@@ -63,9 +73,32 @@ before starting a separate mutating task. Broaden dates or terms deliberately
 after a completed query; choose semantic/hybrid only when conceptual retrieval
 is needed and its cost is acceptable. Preserve source/line citations in summaries.
 
+### Pre-Flight Check
+
+`cass triage --json` is the safest first command from zero context. It reports
+readiness and hands back a `next_command` you can execute verbatim, plus
+`recommended_commands[]` with a `safety` label and a `success_signal` for each.
+
+```bash
+# One-shot triage: readiness + next_command + workflows + schema pointers
+cass triage --json
+
+# Narrower surfaces
+cass health          # exit 0=healthy, 1=unhealthy, <50ms
+cass status --json   # index freshness, db stats, recommended action
+
+# If the index is missing or stale
+cass index --full --json --no-progress-events
+```
+
+`cass --json` and `cass --robot` with no subcommand also resolve to triage.
+
 ### Essential Commands
 
 ```bash
+# Cited evidence bundle for an agent handoff (answer pack)
+cass pack "why did auth fail" --json --max-evidence 3
+
 # Find the current session for this workspace
 cass sessions --current --json
 
@@ -81,14 +114,14 @@ cass search "authentication error" --robot --limit 5
 # Search with metadata (elapsed_ms, cache stats, freshness)
 cass search "error" --robot --robot-meta
 
-# Minimal payload (path, line, agent only)
+# Minimal payload (source_path, line_number, agent, source_id, conversation_id)
 cass search "bug" --robot --fields minimal
 
-# View source at specific line
-cass view /path/to/session.jsonl -n 42 --json
+# View a search hit (pass line_number unchanged as --message-index)
+cass view /path/to/session.jsonl --message-index 42 --json
 
-# Expand context around a line
-cass expand /path/to/session.jsonl -n 42 -C 5 --json
+# Expand messages around a search hit
+cass expand /path/to/session.jsonl --message-index 42 -C 5 --json
 
 # Capabilities discovery
 cass capabilities --json
@@ -158,6 +191,18 @@ cass index --full --idempotency-key "build-$(date +%Y%m%d)"
 
 # JSON output with stats
 cass index --full --json
+
+# Low-priority background run (nice 15 / ionice idle), as used by auto-refresh
+cass index --background --json
+
+# Semantic vectors (+ optional HNSW for --approximate queries)
+cass index --semantic --build-hnsw --json
+
+# Reclaim merge-retired lexical segment files (no rescan) and exit
+cass index --gc --json
+
+# Idempotent lexical reconcile of ONE conversation (partial-prefix recovery)
+cass index --reconcile-conversation 1234 --json
 ```
 
 ### Search
@@ -182,7 +227,7 @@ cass search "*tion" --robot          # suffix: authentication, exception
 cass search "*config*" --robot       # substring: misconfigured
 
 # Token budget management (critical for LLMs!)
-cass search "error" --robot --fields minimal              # path, line, agent only
+cass search "error" --robot --fields minimal              # path, line, agent, source_id, conversation_id
 cass search "error" --robot --fields summary              # adds title, score
 cass search "error" --robot --max-content-length 500      # truncate fields
 cass search "error" --robot --max-tokens 2000             # soft budget (~4 chars/token)
@@ -212,6 +257,13 @@ cass search "error" --robot --source remote
 
 # Traceability (for debugging agent pipelines)
 cass search "error" --robot --trace-file /tmp/cass-trace.json
+
+# Freshness control
+cass search "bug" --robot --refresh           # incremental index first (alias --catch-up)
+cass search "bug" --robot --no-maintenance    # strict read-only: no repair, catch-up, daemon spawn
+
+# Semantic options
+cass search "login flow" --robot --mode semantic --approximate   # HNSW (needs --build-hnsw)
 ```
 
 ### Session Analysis
@@ -222,17 +274,18 @@ cass export /path/to/session.jsonl --format markdown -o conversation.md
 cass export /path/to/session.jsonl --format html -o conversation.html
 cass export /path/to/session.jsonl --format json --include-tools
 
-# Expand context around a line (from search result)
-cass expand /path/to/session.jsonl -n 42 -C 5 --json
-# Shows 5 messages before and after line 42
+# Expand context around a search hit (5 messages before and after)
+cass expand /path/to/session.jsonl --message-index 42 -C 5 --json
+cass expand /path/to/session.jsonl --message-index 42 --conversation-id 1234 --json
 
-# View source at line
-cass view /path/to/session.jsonl -n 42 --json
+# View a search hit, or a physical JSONL file line with -n
+cass view /path/to/session.jsonl --message-index 42 --json
+cass view /path/to/session.jsonl -n 42 --json     # raw file line, NOT a hit
 
-# Activity timeline
+# Activity timeline (no --days flag; use --since)
 cass timeline --today --json --group-by hour
-cass timeline --days 7 --json --agent claude
-cass timeline --since 7d --json
+cass timeline --since 7d --json --agent claude
+cass timeline --since -24h --until today --json
 
 # Find related sessions for a file
 cass context /path/to/source.ts --json
@@ -243,6 +296,8 @@ cass context /path/to/source.ts --json
 ```bash
 # Readiness diagnosis, when needed; not a prerequisite for every query
 cass health --json
+cass health --json --binary-only   # exit code reflects only the executable; readiness still reported
+cass selftest --json               # verify the binary without touching the archive
 
 # Full status snapshot
 cass status --json
@@ -252,9 +307,302 @@ cass state --json  # alias
 cass stats --json
 cass stats --by-source  # for multi-machine
 
-# Full diagnostics
+# One-shot triage: readiness + next_command + accepted recoveries
+cass triage --json
+
+# Diagnose install/asset problems. Read-only without --fix; with --fix it applies
+# only repairs whose dry-run plans are proven safe. Quarantined assets are never
+# deleted silently.
+cass doctor --json
+cass doctor --json --fix
+
+# Full diagnostics + quarantine inventory
 cass diag --verbose
+cass diag --json --quarantine
+
+# On-disk footprint by component (DB, WAL, lexical index, raw mirror, semantic, quarantine)
+cass storage --json
+
+# Redacted, share-safe support/recovery evidence bundle
+cass support-bundle --json
 ```
+
+---
+
+## Swarm Operations (Read-Only)
+
+`cass swarm` is a **read-only** coordination surface over Beads, Agent Mail, git,
+build state, and cass evidence. Nothing here mutates, claims, or reserves — the
+work packet is explicitly advisory. It appears in the binary's own
+`--robot-help` quickstart, so agents are expected to use it.
+
+```bash
+cass swarm status --json            # Beads/Agent Mail/git/build/cass snapshot
+cass swarm work-packet --json       # Advisory claim packet; does NOT claim or reserve
+cass swarm dependency-drift --json  # Pinned sibling pin/drift sentinel
+cass swarm lint --json              # Coordination hygiene, no mutation
+cass swarm privacy-preview --json   # Exposure preview before index/export/support capture
+cass swarm context-pack --json      # Smallest useful bead-scoped pack under a token budget
+cass swarm dashboard --json         # Operations dashboard model (--html: offline report to stdout)
+```
+
+Full subcommand set: `status`, `work-packet`, `lint`, `evidence`, `proof-debt`,
+`failure-patterns`, `dependency-drift`, `resource-plan`, `privacy-preview`,
+`context-pack`, `workflow-analytics`, `replay-fixture`, `macros`,
+`repro-capsule`, `dashboard`.
+
+---
+
+## Guided Operations
+
+`cass guide` is an intent-to-command planner and gated runner. It maps an operator
+intent to an exact safe command plan — steps, prerequisites, proof gates,
+forbidden shortcuts, cost/risk, privacy notes, stop conditions. **Dry-run is the
+default** and fully read-only; it never launches a bare TUI.
+
+```bash
+cass guide --json                       # list known intents
+cass guide investigate-search-miss --json
+cass guide rebuild index --json         # multiple words are joined
+cass guide fix-ci --fixture facts.json --json   # deterministic preflight facts
+```
+
+`--apply` (alias `--run`) enters gated apply mode: read-only proof adapters run
+automatically, but **every mutating step needs its own `--confirm-step N`**
+(confirmation never carries across steps). Further gates: `--confirm-fact`,
+`--accept-privacy-tier redacted|sensitive`, `--accept-cost-risk medium|high`,
+`--allow-rch`, `--confirm-stop-conditions-clear`. Macro strings are never passed
+to a shell. Agents should stay in dry-run unless the operator asked for the change.
+
+| Intent | Purpose |
+|--------|---------|
+| `investigate-search-miss` | Diagnose a search returning no hits |
+| `fix-ci` | Find the first failing gate, reproduce, minimal fix |
+| `prepare-release` | Verification gauntlet, channel verify, changelog/tag plan |
+| `repair-assets` | Classify stale/corrupt derived assets, rebuild only the stale |
+| `onboard-source` | Privacy preview, dry-sync a new source, then index |
+| `export-session` | Exposure preview, key/recipient policy, redacted encrypted export |
+| `support-capsule` | Exposure preview, redacted evidence, share-safe capsule |
+
+Response schema is `cass.guide.plan.v1`.
+
+---
+
+## Onboarding & Lessons
+
+```bash
+# First-run source onboarding + readiness wizard (read-only, never a bare TUI)
+cass onboarding --json
+
+# Durable lessons mined from local evidence (commits, beads, proofs)
+cass lessons list --json
+cass lessons search "semantic backfill" --json
+cass lessons view <lesson-id> --json
+```
+
+---
+
+## Archive Maintenance
+
+All of these default to **dry-run**; `--apply` commits.
+
+```bash
+# Collapse pre-existing duplicate conversation rows (external_id twins)
+cass dedup --json            # dry-run
+cass dedup --json --apply
+
+# Prune an indexed subset by source-path glob, then rebuild derived assets
+cass forget --source-glob "**/subagents/*.jsonl" --json            # dry-run
+cass forget --source-glob "**/subagents/*.jsonl" --json --apply
+```
+
+The forget dry-run returns `{schema_version, pattern, dry_run,
+conversations_matched, messages_matched, conversations_deleted,
+sample_source_paths, applied, db_path}`. A forgotten source **stays forgotten**
+across later `cass index` and `cass index --full` runs as long as the file is
+unchanged. If the follow-up lexical rebuild fails, forget exits 5 with
+`err.kind="lexical-rebuild"`. `forget` and `upgrade` only run when spelled
+exactly; typo correction never reroutes into them.
+
+### Ingest Quarantine
+
+Conversations whose parse/persist failed repeatedly are quarantined instead of
+blocking the whole index run. Inspect and retry them explicitly:
+
+```bash
+cass quarantine list --json          # id, schema version, attempt count, reason, age
+cass quarantine retry --json         # dry-run: which entries are retry-eligible
+cass quarantine retry --json --apply # reparse each exact source; clear only after persistence succeeds
+cass quarantine retry --json --max-attempts 3   # cap per-entry retry attempts
+cass quarantine clear --json         # dry-run
+cass quarantine clear --json --filter <conversation-id-substring> --apply
+```
+
+`retry` never touches "irreducible" same-schema-version entries unless you pass
+`--force-irreducible`. `list --json` reports `circuit_breaker_active` and a
+`recommended_action`.
+
+### Raw-Mirror Retention
+
+cass keeps a checksum-verified raw mirror of every ingested source file
+(`data/raw-mirror/v1`). It is the recovery authority when the archive DB is
+damaged, so pruning is operator-controlled and dry-run by default:
+
+```bash
+cass mirror prune --older-than 90d --json                 # plan only
+cass mirror prune --max-size 2g --json                    # oldest first until under budget
+cass mirror prune --older-than 90d --provider claude_code --json
+cass mirror prune --older-than 90d --keep-tag important --json
+cass mirror prune --older-than 90d --json --apply         # only --apply deletes
+```
+
+Set `CASS_RAW_MIRROR=0` to disable raw-mirror capture entirely (no recovery
+authority for later corruption — only do this deliberately).
+
+### Doctor Recovery Surfaces
+
+All mutating forms support `--dry-run` and require `--yes`:
+
+```bash
+cass doctor check --json                                    # bounded read-only truth surface
+cass doctor --recover-from-archive ./recovered --json       # rebuild source JSONL from archive's preserved events
+cass doctor --rebuild-canonical-fts --dry-run --json        # inspect/repair the derived FTS5 shadow
+cass doctor --repair-leaked-pages --dry-run --json          # free "page N is never used" pages; backs up first
+cass doctor --cleanup-interrupted-artifacts --yes --json    # quarantine stale raw-mirror staging (never deletes)
+cass doctor backups list --json                             # restore points made before repairs
+```
+
+`--safety-hold-down` (default `7d`) refuses to drop blobs referenced by captures
+newer than that. `--source-path <glob>` narrows by original path.
+
+---
+
+## Session Resume
+
+Resolve a session path into a ready-to-run resume command for its native harness
+(Claude Code, Codex, OpenCode, Pi Agent, Oh My Pi, Gemini, Antigravity). Prints
+one argv token per line by default.
+
+```bash
+cass resume /path/to/session.jsonl              # argv tokens, one per line
+cass resume /path/to/session.jsonl --json       # machine-readable
+cass resume /path/to/session.jsonl --shell      # shell-quoted, for eval
+cass resume /path/to/session.jsonl --exec       # exec directly, replaces process
+cass resume /path/to/session.jsonl --agent codex  # override detected harness
+```
+
+---
+
+## Release & Distribution
+
+```bash
+# Check for / install a newer cass release (checksum-verified installer)
+cass upgrade --check    # exits 0 up-to-date, 1 when outdated. No install.
+cass upgrade --yes      # install without asking
+cass upgrade --force --check   # bypass the 1-hour check cadence
+
+# Verify release channels (GitHub, Homebrew, Scoop, crates.io, installer)
+cass release-verify --from observations.json                    # offline, robot-safe
+cass release-verify --live --expected-version 0.9.0             # network opt-in; version required
+```
+
+`cass upgrade` without flags prompts y/N — agents must pass `--check` or `--yes`.
+
+### Binary Self-Test & Upgrade Rehearsal
+
+```bash
+# Verify this executable without touching the configured archive
+# (package-install / binary-promotion gate). Reports version + contract_version.
+cass selftest --json
+
+# Dry-run the fleet-safe upgrade journey: per-host plan, archive-risk preflight,
+# gated upgrade actions and the bounded post-upgrade checks each must clear
+cass fleet upgrade-rehearsal --json
+cass fleet upgrade-rehearsal --json --verify                  # also run the local check battery
+cass fleet upgrade-rehearsal --json --live --source <name>    # opt-in SSH probe of one remote source
+cass fleet upgrade-rehearsal --json --target-version 0.9.0
+```
+
+> **Windows, 0.8.0:** `cass selftest` printed its JSON (`status: "ok"`) and then
+> panicked on thread teardown, exiting **127**. 0.9.0 adds runtime-teardown
+> handling; re-check the exit code on your build before trusting it.
+
+> **Upgrading from ≤0.6.24 (GH #434/#503):** archives written by those versions
+> may carry a legacy catalog for the *derived* `fts_messages` FTS5 shadow
+> (`sqlite_master is missing implicit autoindex slot 1 for table
+> fts_messages_config`). 0.9.0's strict open refuses it; `cass status` now says
+> the conversations and messages are intact. **This build cannot rebuild that
+> shadow in place: keep the archive as it is and do not run `cass doctor --fix`.**
+> If you need a working index now: back up the full DB bundle (`agent_search.db`,
+> `-wal`, `-shm`, sidecars), move it out of the data dir, run `cass index --full`
+> (only sessions whose source files still exist come back).
+
+---
+
+## Encrypted Static Export (Pages)
+
+```bash
+cass pages --export-only ./out --agents claude_code --since -30d
+cass pages --export-only ./out --share-profile public   # public | team | personal redaction
+cass pages --verify ./out        # for CI/CD
+cass pages key list --archive ./out --json   # key slots: list | add-password | add-recovery | revoke | rotate
+```
+
+`--share-profile` defaults to `public` for plaintext exports and `team` when
+encrypted. Credentials are never rewritten — the secret scan rejects them.
+
+---
+
+## Logical Archive (Backup / Restore)
+
+`cass archive` exports a bounded, versioned logical snapshot of the canonical
+archive to a NEW private JSONL file, verifies it without opening a database, and
+restores it into a NEW database — it never replaces a live archive. Every
+operation touching session text requires `--include-private`.
+
+```bash
+cass archive export --output ./cass-backup.jsonl --archive-id laptop-main --include-private
+cass archive verify ./cass-backup.jsonl
+cass archive search ./cass-backup.jsonl --contains "auth error" --limit 25 --include-private
+cass archive view ./cass-backup.jsonl --message-id 4711 --content-sha256 <sha> -C 2 --include-private
+cass archive import ./cass-backup.jsonl --output ./restored/agent_search.db \
+  --archive-id laptop-main --include-private [--rebuild-index] [--allow-compatible-schema]
+```
+
+`archive search` is a case-sensitive literal substring match over the verified
+backup, not indexed query syntax. Exit codes: 2 usage/unacknowledged, 5 integrity
+failure, 7 busy, 14 I/O, 9 other.
+
+---
+
+## Persistent Search Service (`cass serve`)
+
+Keeps one lexical reader open across many searches (JSON lines over stdio, or
+MCP). Exactly one location and `--stdio` are required; it never opens the
+canonical DB with `--data-dir` and has no network listener. See
+`docs/SEARCH_SERVICE.md`.
+
+```bash
+cass serve --stdio --data-dir /path/to/cass-data           # JSON-lines protocol
+cass serve --stdio --index /path/to/published-lexical-index
+cass serve --stdio --mcp --data-dir /path/to/cass-data     # MCP server over stdio
+```
+
+---
+
+## Import (ChatGPT Web Export)
+
+Split a ChatGPT `conversations.json` export into per-conversation files that the
+ChatGPT connector indexes without needing app encryption keys:
+
+```bash
+cass import chatgpt ~/Downloads/conversations.json --json
+cass import chatgpt ~/Downloads/conversations.json --output-dir ~/chatgpt-export --json
+cass index   # then index the imported conversations
+```
+
+JSON shape: `{"success", "total", "imported", "skipped", "output_dir", "scan_root"}`.
+Default output dir: ChatGPT app-support dir (macOS) or `~/.local/share/cass/chatgpt/`.
 
 ---
 
@@ -282,7 +630,26 @@ cass search "TODO" --agent claude --robot --aggregate workspace
 | `agent` | Group by agent type (claude_code, codex, cursor, etc.) |
 | `workspace` | Group by workspace/project path |
 | `date` | Group by date (YYYY-MM-DD) |
-| `match_type` | Group by match quality (exact, prefix, fuzzy) |
+| `match_type` | Group by match quality (exact, prefix, suffix, substring, wildcard, implicit_wildcard) |
+
+### `cass analytics` — a separate subsystem
+
+Do not confuse `--aggregate` (counts over one search's result set) with the
+`analytics` subcommand (token/tool/model rollup tables over the whole archive).
+
+```bash
+cass analytics status --json    # row counts, freshness, coverage, drift warnings
+cass analytics tokens --days 7 --group-by day --json
+cass analytics tools --json     # per-tool invocation counts and derived metrics
+cass analytics models --json    # top models by usage and coverage
+cass analytics incidents --json # recurrent incident categories mined under strict caps
+cass analytics rebuild --json   # rebuild rollups (writes); --track a (default) | b | all
+cass analytics validate --json  # rollup invariants, raw-vs-aggregate drift
+cass analytics validate --fix --json   # safe repair of fixable Track A issues (writes)
+```
+
+`rebuild` and `validate --fix` write; everything else is read-only.
+See also `cass robot-docs analytics`.
 
 Top 10 buckets returned per field, with `other_count` for remaining items.
 
@@ -323,8 +690,22 @@ cass sources add dev@workstation --path ~/.claude/projects --path ~/.codex/sessi
 cass sources list --json
 
 # Sync sessions
-cass sources sync
+cass sources sync                       # all remote sources (same as --all)
 cass sources sync --source laptop --verbose
+cass sources sync --all --dry-run --json
+cass sources sync --all --no-index      # transfer only, skip re-index
+
+# Re-ingest an already-synced mirror without re-running rsync
+cass sources reingest --json
+cass sources reingest --source laptop --full --json
+
+# Auto-discover SSH hosts from ~/.ssh/config
+cass sources discover --json
+
+# Persisted per-agent indexing exclusions
+cass sources agents list --json
+cass sources agents exclude cursor --keep-indexed-data   # without the flag, indexed data is dropped too
+cass sources agents include cursor
 
 # Check connectivity
 cass sources doctor
@@ -362,11 +743,22 @@ cass introspect --json
 cass robot-docs commands   # all commands and flags
 cass robot-docs schemas    # response JSON schemas
 cass robot-docs examples   # copy-paste invocations
-cass robot-docs exit-codes # error handling
+cass robot-docs exit-codes # error handling / err.kind taxonomy
 cass robot-docs guide      # quick-start walkthrough
-cass robot-docs contracts  # API versioning
+cass robot-docs env        # environment variables
+cass robot-docs paths      # data/config paths
+cass robot-docs contracts  # stdout/stderr and no-implicit-TUI contract
+cass robot-docs wrap       # output wrapping behavior
 cass robot-docs sources    # remote sources guide
+cass robot-docs analytics  # analytics surfaces
+cass robot-docs doctor     # `cass doctor` agent handbook
+cass robot-docs recipes    # canonical recovery + workflow recipes
 ```
+
+All 13 topics, matching the `RobotTopic` enum in `src/lib.rs`. `cass robot-docs
+--help` is the authority. Note that `cass --robot-help` prints a shorter
+`Topics:` line that omits `analytics`, `doctor`, and `recipes` — that summary is
+incomplete, not a narrower contract.
 
 ### Forgiving Syntax (Agent-Friendly)
 
@@ -379,6 +771,16 @@ CASS auto-corrects common mistakes:
 | `cass --Robot --LIMIT 5` | `cass --robot --limit 5` (case normalized) |
 | `cass find "auth"` | `cass search "auth"` (alias resolved) |
 | `cass --limt 5` | `cass --limit 5` (Levenshtein <=2) |
+
+> **Do not rely on typo correction.** It can resolve to the wrong command:
+> `cass tirage --json` returns the payload of `storage` on stdout with exit 0
+> (still true in 0.9.0; the only signal is a `note: auto-corrected: … 'tirage'
+> to 'storage'` line on stderr, which JSON consumers usually discard). An
+> unknown positional is assumed to be a `search` query rather than an error.
+> Since 0.9.0 an exactly spelled subcommand is never rerouted (`status --jsn`
+> stays `status`), and `forget`/`upgrade` only run when spelled exactly.
+> Type subcommands exactly. See beads `coding_agent_session_search-ptj5c` and
+> `coding_agent_session_search-liisg`.
 
 **Command Aliases:**
 - `find`, `query`, `q`, `lookup`, `grep` → `search`
@@ -400,9 +802,20 @@ cass search "error" --robot-format jsonl
 # Compact single-line JSON
 cass search "error" --robot-format compact
 
+# Session paths only, one per line (feeds --sessions-from)
+cass search "error" --robot-format sessions
+
+# Token-Optimized Object Notation (fewer tokens than JSON)
+cass search "error" --robot-format toon
+
 # With performance metadata
 cass search "error" --robot --robot-meta
 ```
+
+`--robot-format` accepts exactly these five: `json`, `jsonl`, `compact`,
+`sessions`, `toon`. It is a global flag, available on every robot-capable
+subcommand — not just `search`. `CASS_OUTPUT_FORMAT` sets the same default via
+the environment.
 
 **Design principle:** stdout = JSON only; diagnostics go to stderr.
 
@@ -412,8 +825,8 @@ LLMs have context limits. Control output size:
 
 | Flag | Effect |
 |------|--------|
-| `--fields minimal` | Only `source_path`, `line_number`, `agent` |
-| `--fields summary` | Adds `title`, `score` |
+| `--fields minimal` | `source_path`, `line_number`, `agent`, `source_id`, `conversation_id` |
+| `--fields summary` | minimal + `title`, `score` |
 | `--fields score,title,snippet` | Custom field selection |
 | `--max-content-length 500` | Truncate long fields (UTF-8 safe) |
 | `--max-tokens 2000` | Soft budget (~4 chars/token) |
@@ -425,19 +838,25 @@ Truncated fields include `*_truncated: true` indicator.
 
 ## Structured Error Handling
 
-Errors are JSON with actionable hints:
+In robot/JSON mode, errors are JSON with actionable hints, written to
+**stderr** (stdout stays data-only — capture both streams):
 
 ```json
 {
   "error": {
     "code": 3,
-    "kind": "index_missing",
-    "message": "Search index not found",
-    "hint": "Run 'cass index --full' to build the index",
-    "retryable": false
+    "kind": "missing-db",
+    "message": "Database not found at ~/.local/share/coding-agent-search/agent_search.db. Run 'cass index --full' first.",
+    "hint": "Run 'cass index --full' to create the database.",
+    "retryable": true
   }
 }
 ```
+
+`err.kind` values are kebab-case (`missing-db`, `missing-index`, `usage`,
+`timeout`, `lock-busy`, `semantic-unavailable`, …). Some command paths emit a
+flat shape instead: `{success: false, error: "<msg>", code, kind, retryable,
+hint, recommended_action}` — handle both.
 
 ### Exit Codes
 
@@ -453,6 +872,19 @@ Errors are JSON with actionable hints:
 | 7 | Lock/busy | Retry later |
 | 8 | Partial result | Report incomplete coverage; do not silently retry |
 | 9 | Unknown error | Check `retryable` flag |
+| 10–15 | config / timeout / source / ssh / mapping / semantic-unavailable | Branch on `err.kind` |
+| 20–24 | model / io / download | Branch on `err.kind` |
+
+**Codes >= 10 are domain-specific. Branch on `err.kind` (kebab-case), not on the
+number.** Canonical list: `cass robot-docs exit-codes`.
+
+**Do not measure the exit code through a pipe.** `cass … | tail` reports the exit
+status of `tail`, not of cass — a failed command then looks like a success.
+
+```bash
+cass search "q" --robot >/tmp/out.json; rc=$?    # correct
+cass search "q" --robot | tail -5; echo $?       # WRONG: this is tail's status
+```
 
 Codes are command-specific: consult `cass robot-docs exit-codes` and the JSON
 error kind. Search budget expiry can return exit 0 with `budget.timed_out=true`;
@@ -470,6 +902,9 @@ Three search modes, selectable with `--mode` flag:
 | **semantic** | Vector similarity | Conceptual queries, "find similar" |
 | **hybrid** (default) | Reciprocal Rank Fusion | Lexical retrieval with semantic refinement when ready |
 
+The `--mode` flag calls the default `hybrid-preferred`: lexical is the required
+fast path, semantic refinement joins when its assets are ready.
+
 ```bash
 cass search "authentication" --mode lexical --robot
 cass search "how to handle user login" --mode semantic --robot
@@ -480,6 +915,40 @@ cass search "auth error handling" --mode hybrid --robot
 ```
 RRF_score = Σ 1 / (60 + rank_i)
 ```
+
+**Lexical fail-open.** When semantic assets are missing or still catching up,
+search silently returns lexical-only results. Do not assume you got semantic
+matches — verify with `--robot-meta`.
+
+The relevant fields sit directly on `_meta` (there is no `_meta.search` object):
+
+| Field | Meaning |
+|-------|---------|
+| `_meta.search_mode` | The mode actually realized |
+| `_meta.requested_search_mode` | What you asked for |
+| `_meta.mode_defaulted` | True when no `--mode` was given |
+| `_meta.fallback_tier` / `_meta.fallback_reason` | Non-null when a fallback fired |
+| `_meta.semantic_refinement` / `_meta.refinement_level` | Whether semantic refinement joined |
+| `_meta.semantic_fallback_reason` | Why semantic was skipped |
+| `_meta.lexical_degrade_reason` | e.g. `query_fuel_exhausted`: the lexical leg hit its per-query work ceiling and was dropped from a hybrid search |
+| `_meta.index_freshness.auto_refresh` | Stale-on-read catch-up: `outcome` = `spawned`, `disabled`, `index_run_active`, `cooldown`, `guard_busy`, `spawn_failed` |
+| `_meta.wildcard_fallback_skipped` | Why the automatic `*term*` retry did not run |
+
+```bash
+cass search "q" --robot --robot-meta >/tmp/o.json
+jq '._meta | {search_mode, requested_search_mode, fallback_reason}' /tmp/o.json
+```
+
+A duplicate of this block also appears at
+`_meta.cursor_manifest.semantic_fallback`, which additionally spells the field
+`realized_search_mode`. Both are generated from the same state.
+
+**Cross-check against `_meta.state.semantic`.** `available`, `fallback_mode`, and
+`quality_tier_published` there describe the asset state for the *current* DB
+fingerprint. If the archive grew since the last backfill,
+`state.semantic.available` can be `false` while the top-level mode fields still
+report `hybrid` — trust `state.semantic` when the two disagree, and rerun
+`cass index --semantic`.
 
 ---
 
@@ -492,8 +961,8 @@ Chain searches by piping session paths:
 cass search "authentication" --robot-format sessions | \
   cass search "refresh token" --sessions-from - --robot
 
-# Build a filtered corpus from today's work
-cass search --today --robot-format sessions > today_sessions.txt
+# Build a filtered corpus from today's work (a query argument is required)
+cass search "error" --today --robot-format sessions > today_sessions.txt
 cass search "bug fix" --sessions-from today_sessions.txt --robot
 ```
 
@@ -539,26 +1008,34 @@ cass search "TypeError OR ValueError" --robot
 | Pattern | Type | Performance |
 |---------|------|-------------|
 | `auth*` | Prefix | Fast (edge n-grams) |
-| `*tion` | Suffix | Slower (regex) |
-| `*config*` | Substring | Slowest (regex) |
+| `*tion` | Suffix | Slower (term-dictionary expansion) |
+| `*config*` | Substring | Slowest (term-dictionary expansion) |
+| `f*o` | Wildcard | Slow |
+
+Suffix/substring patterns expand over the term dictionary, capped at 16,384
+matching terms; a pattern that expands further fails instead of scanning.
 
 ### Match Types
 
-Results include `match_type`:
+Results include `match_type` (quality factor used by Match Quality ranking):
 
-| Type | Meaning | Score Boost |
-|------|---------|-------------|
-| `exact` | Verbatim match | Highest |
-| `prefix` | Via prefix expansion | High |
-| `suffix` | Via suffix pattern | Medium |
-| `substring` | Via substring pattern | Lower |
-| `fuzzy` | Auto-fallback (sparse results) | Lowest |
+| Type | Meaning | Quality |
+|------|---------|---------|
+| `exact` | No wildcard; exact term or edge n-gram prefix | 1.0 |
+| `prefix` | Trailing wildcard (`foo*`) | 0.9 |
+| `suffix` | Leading wildcard (`*foo`) | 0.8 |
+| `substring` | Both sides (`*foo*`) | 0.7 |
+| `wildcard` | Inner wildcard (`f*o`) | 0.65 |
+| `implicit_wildcard` | Automatic fallback when exact results were sparse | 0.6 |
 
-### Auto-Fuzzy Fallback
+### Automatic Wildcard Fallback
 
-When exact query returns <3 results, CASS automatically retries with wildcards:
-- `auth` → `*auth*`
-- Results flagged with `wildcard_fallback: true`
+When an exact query returns <3 results, CASS retries with `*term*`:
+- `auth` → `*auth*`, results tagged `match_type: implicit_wildcard`
+- `_meta.wildcard_fallback: true` when it fired
+- Skipped on archives above 10,000 docs (`CASS_AUTOMATIC_WILDCARD_FALLBACK_MAX_DOCS`);
+  `_meta.wildcard_fallback_skipped` then says why (`index_over_automatic_limit`,
+  `automatic_retry_disabled`, `long_query_term`)
 
 ### Flexible Time Input
 
@@ -566,49 +1043,58 @@ CASS accepts a wide variety of time/date formats:
 
 | Format | Examples |
 |--------|----------|
-| **Relative** | `-7d`, `-24h`, `-30m`, `-1w` |
+| **Relative** | `-7d`, `-24h`, `-30m`, `-1w`, `7d`, `2 weeks ago` |
 | **Keywords** | `now`, `today`, `yesterday` |
-| **ISO 8601** | `2024-11-25`, `2024-11-25T14:30:00Z` |
+| **ISO 8601** | `2024-11-25`, `2024/11/25`, `2024-11-25T14:30:00Z` |
 | **US Dates** | `11/25/2024`, `11-25-2024` |
-| **Unix Timestamp** | `1732579200` (seconds or milliseconds) |
+| **Unix Timestamp** | `1732579200` (seconds; values ≥ 10^11 are read as milliseconds) |
+
+A date-only `--until` covers that whole day. On `search`/`pack`, an unparseable
+`--since`/`--until` or an inverted window is a usage error (exit 2, `kind=usage`),
+not a silently empty result.
 
 ---
 
 ## Ranking Modes
 
-Cycle with `F12` in TUI or use `--ranking` flag:
+**TUI only** — cycle with `F12` / `Alt+R`. There is no `--ranking` CLI flag;
+robot/CLI search returns hits in engine relevance order.
 
-| Mode | Formula | Best For |
-|------|---------|----------|
-| **Recent Heavy** | `relevance*0.3 + recency*0.7` | "What was I working on?" |
-| **Balanced** | `relevance*0.5 + recency*0.5` | General search |
-| **Relevance** | `relevance*0.8 + recency*0.2` | "Best explanation of X" |
-| **Match Quality** | Penalizes fuzzy matches | Precise technical searches |
-| **Date Newest** | Pure chronological | Recent activity |
-| **Date Oldest** | Reverse chronological | "When did I first..." |
+| Mode | Ordering | Best For |
+|------|----------|----------|
+| **Recent Heavy** | `0.3·relevance + 0.7·recency` | "What was I working on?" |
+| **Balanced** | `0.5·relevance + 0.5·recency` | General search |
+| **Relevance Heavy** | `0.8·relevance + 0.2·recency` | "Best explanation of X" |
+| **Match Quality** | Match class first (exact → prefix → suffix → substring → wildcard → implicit), then the 0.8/0.2 blend | Precise technical searches |
+| **Date Newest** | `created_at` descending, undated last | Recent activity |
+| **Date Oldest** | `created_at` ascending, undated last | "When did I first..." |
 
 ### Score Components
 
-- **Text Relevance (BM25)**: Term frequency, inverse document frequency, length normalization
-- **Recency**: Exponential decay (today ~1.0, last week ~0.7, last month ~0.3)
-- **Match Exactness**: Exact phrase=1.0, Prefix=0.9, Suffix=0.8, Substring=0.6, Fuzzy=0.4
+- **relevance**: the engine (BM25) score min-max normalized over the hits the TUI
+  has loaded (1.0 = best loaded hit)
+- **recency**: `0.5 ^ (age_days / 14)` — 1.0 now, ~0.71 after a week, ~0.23
+  after a month, 0.0 for undated hits
 
-### Blended Scoring Formula
-
-```
-Final_Score = BM25_Score × Match_Quality + α × Recency_Factor
-```
-
-| Mode | α Value | Effect |
-|------|---------|--------|
-| Recent Heavy | 1.0 | Recency dominates |
-| Balanced | 0.4 | Moderate recency boost |
-| Relevance Heavy | 0.1 | BM25 dominates |
-| Match Quality | 0.0 | Pure text matching |
+Modes only reorder hits already loaded in the TUI; sorting is stable.
 
 ---
 
-## Supported Agents (23 Connectors)
+## Supported Agents (32 Connectors)
+
+`cass capabilities --json | jq .connectors` is the canonical, machine-readable
+inventory — it is generated from the runtime registry and cannot drift. **Run it
+rather than trusting the count in this heading.**
+
+`codex`, `claude_code`, `gemini`, `clawdbot`, `vibe`, `opencode`, `amp`,
+`cline`, `aider`, `cursor`, `chatgpt`, `pi_agent`, `omp`, `factory`, `openclaw`,
+`antigravity`, `prime_agent`, `kimi`, `kiro`, `muse`, `openhands`, `copilot`,
+`copilot_cli`, `qwen`, `grok`, `devin`, `grok_bot`, `codebuff`, `goose`, `crush`,
+`hermes`, `shelley`.
+
+> **Version skew:** 0.6.22 shipped 22 connectors, 0.8.0 shipped 31, 0.9.0 ships
+> 32 (`codebuff` is new). Check `capabilities --json` against the binary you are
+> actually running.
 
 | Agent | Location | Format |
 |-------|----------|--------|
@@ -618,7 +1104,7 @@ Final_Score = BM25_Score × Match_Quality + α × Recency_Factor
 | **Cline** | VS Code global storage | Task directories |
 | **OpenCode** | `.opencode` directories | SQLite |
 | **Amp** | `~/.local/share/amp` + VS Code | Mixed |
-| **Cursor** | `~/Library/Application Support/Cursor` | SQLite (state.vscdb) |
+| **Cursor** | Cursor User storage | SQLite (state.vscdb) |
 | **ChatGPT** | `~/Library/Application Support/com.openai.chat` | JSON (v1 unencrypted) |
 | **Aider** | `~/.aider.chat.history.md` + per-project | Markdown |
 | **Pi-Agent** | `~/.pi/agent/sessions` | JSONL with thinking |
@@ -629,12 +1115,21 @@ Final_Score = BM25_Score × Match_Quality + α × Recency_Factor
 | **ClawdBot** | `~/.clawdbot` | JSONL |
 | **Vibe** | `~/.vibe/logs/session` | JSONL |
 | **Crush** | `~/.crush/crush.db` | SQLite |
-| **Hermes** | `~/.hermes` | JSONL |
-| **Kimi Code** | `~/.kimi/sessions` | JSONL |
+| **Hermes** | `~/.hermes/state.db` (+ project-local `.hermes/state.db`) | SQLite |
+| **Kimi Code** | `$KIMI_CODE_HOME/sessions` (default `~/.kimi-code`; legacy `~/.kimi/sessions`) | `wire.jsonl` |
 | **Qwen Code** | `~/.qwen/tmp` | JSON / JSONL |
 | **OpenHands** | `~/.openhands/conversations` | JSON event stream |
-| **Antigravity** | `~/.gemini/antigravity-cli` | JSONL / SQLite |
+| **Antigravity** | `~/.gemini/antigravity-cli` (CLI) + `~/.gemini/antigravity` (IDE) | JSONL / SQLite |
 | **Grok Build** | `$GROK_HOME/sessions` (default `~/.grok/sessions`) | ACP updates JSONL |
+| **Grok Bot** | desktop app chat replica (`CASS_GROK_BOT_DATA_ROOT`) | local replica |
+| **Prime Agent** | `~/.prime/agent/sessions` | JSONL |
+| **Oh My Pi** | `~/.omp/agent/sessions` (+ profiles, `CASS_OMP_DATA_ROOT`) | pi-family JSONL |
+| **Goose** | `~/.local/share/goose/sessions/sessions.db` (legacy `~/.goose/sessions/*.jsonl`) | SQLite / JSONL |
+| **Devin CLI** | `~/.local/share/devin/cli/sessions.db` (`CASS_DEVIN_DATA_ROOT`) | SQLite |
+| **Shelley** | `~/.config/shelley/shelley.db` (`CASS_SHELLEY_DB`) | SQLite |
+| **Kiro CLI** | `~/.kiro/sessions/cli` | JSONL + JSON snapshot |
+| **Muse Code** | `~/.local/share/muse/sessions` (`CASS_MUSE_DATA_ROOT`) | JSONL |
+| **Codebuff / Freebuff** | `~/.config/manicode/projects/*/chats` (`CASS_CODEBUFF_DATA_ROOT`) | JSON |
 
 **Note:** ChatGPT v2/v3 are AES-256-GCM encrypted (keychain access required). Legacy v1 unencrypted conversations are indexed automatically.
 
@@ -644,66 +1139,68 @@ Final_Score = BM25_Score × Match_Quality + α × Recency_Factor
 
 Launch with `cass` (no flags):
 
+Launch flags: `cass tui --inline [--ui-height 12 --anchor bottom]` (UI anchored
+in the terminal, scrollback preserved),
+`--refresh` (catch-up index first), `--record-macro <file>` / `--play-macro <file>`,
+`--reset-state`. On first run with no index, the TUI indexes by itself.
+
 ### Keyboard Shortcuts
+
+**The query box has focus: plain letters, digits, `?`, Space and `/` are typed
+into the query.** Commands live on Ctrl/Alt/F-keys. `F1` or `Alt+?` shows the
+authoritative in-app key map.
 
 **Navigation:**
 - `Up/Down`: Move selection
-- `Left/Right`: Switch panes
-- `Tab/Shift+Tab`: Cycle focus
-- `Enter`: Open in `$EDITOR`
-- `Space`: Full-screen detail view
-- `Home/End`: Jump to first/last result
-- `PageUp/PageDown`: Scroll by page
+- `Tab` / `Shift+Tab`: Cycle focus (query ↔ results ↔ detail)
+- `Alt+h/j/k/l`: Directional pane navigation; `Alt+1..9`: jump to pane
+- `Enter`: Open detail modal (Messages tab); submits the query when no hit is selected
+- `Esc`: Close/back; `Esc`/`F10` quit
+- `Home/End`, `Ctrl+←/→`: Move the query caret (not the result selection)
+- `Ctrl+W/U/K/L`: Delete word / kill left / kill right / clear query
+- `Ctrl+Z` / `Ctrl+Shift+Z`: Undo / redo query edits
+- `Ctrl+R`, `Ctrl+N` / `Ctrl+Shift+N`: Query history
 
 **Filtering:**
-- `F3`: Agent filter
-- `F4`: Workspace filter
-- `F5/F6`: Time filters (from/to)
-- `Shift+F3`: Scope to current result's agent
-- `Shift+F4`: Clear workspace filter
-- `Shift+F5`: Cycle presets (24h/7d/30d/all)
+- `F3`: Agent filter; `Shift+F3`: clear agent filter
+- `F4`: Workspace filter; `Shift+F4`: clear all filters
+- `F5/F6`: Time from/to; `Shift+F5`: cycle All → Today → Past 7d → Past 30d
 - `Ctrl+Del`: Clear all filters
+- `F11`: Cycle source filter (all/local/remote); `Shift+F11`: source menu
 
 **Modes:**
-- `F2`: Toggle theme (6 presets)
-- `F7`: Context window size (S/M/L/XL)
-- `F9`: Match mode (prefix/standard)
-- `F12`: Ranking mode
-- `Ctrl+B`: Toggle border style
+- `Alt+S`: Search mode (Hybrid → Lexical → Semantic)
+- `F9`: Match mode (standard ⇄ prefix)
+- `F12` / `Alt+R`: Ranking mode (see Ranking Modes)
+- `Alt+F`: Grouping (agent → conversation → workspace → flat)
+- `F2` / `Alt+T`: Next theme; `Shift+F2` / `Alt+Shift+T`: previous theme
+- `F7`: Context window size (S/M/L/XL); `Ctrl+Space`: peek XL
+- `Ctrl+D`: Density; `Ctrl+B`: border style; `Ctrl+S`: stats bar; `Alt+D`: preview pane
 
 **Selection & Actions:**
-- `m`: Toggle selection
-- `Ctrl+A`: Select all
-- `A`: Bulk actions menu
-- `Ctrl+Enter`: Add to queue
-- `Ctrl+O`: Open all queued
-- `y`: Copy path/content
-- `Ctrl+Y`: Copy all selected
-- `/`: Find in detail pane
-- `n/N`: Next/prev match
+- `Ctrl+X`: Toggle selection; `Ctrl+A`: select all; `Alt+B`: bulk actions menu
+- `Ctrl+Enter`: Add to queue; `Ctrl+O`: open all queued
+- `F8` / `Alt+O`: Open hit in `$EDITOR`
+- `Alt+Y`: Copy snippet; `Ctrl+Y`: copy path; `Ctrl+Shift+C`: copy content; `Ctrl+Shift+Y`: copy query
+- `Ctrl+E`: HTML export modal; `Ctrl+Shift+E`: quick Markdown export
+- `Alt+/`: Find within the detail pane; `n/N` cycle hits (detail context only)
 
-**Views & Palette:**
+**Surfaces & Palette:**
 - `Ctrl+P`: Command palette
-- `1-9`: Load saved view
-- `Shift+1-9`: Save view to slot
-
-**Source Filtering (multi-machine):**
-- `F11`: Cycle source filter (all/local/remote)
-- `Shift+F11`: Source selection menu
+- `Alt+A`: Analytics; `Ctrl+Shift+S`: Sources manager; `Ctrl+Shift+I`: inspector
+- `Alt+M`: Start/stop macro recording
+- `Ctrl+1..9`: Save view to slot; `Shift+1..9`: load view
 
 **Global:**
-- `Ctrl+C`: Quit
-- `F1` or `?`: Toggle help
-- `Ctrl+Shift+R`: Force re-index
+- `F1` / `Alt+?`: Toggle help
+- `Ctrl+Shift+R`: Refresh index in background
 - `Ctrl+Shift+Del`: Reset all TUI state
 
 ### Detail Pane Tabs
 
-| Tab | Content | Switch With |
-|-----|---------|-------------|
-| **Messages** | Full conversation with markdown | `[` / `]` |
-| **Snippets** | Keyword-extracted summaries | `[` / `]` |
-| **Raw** | Unformatted JSON/text | `[` / `]` |
+Six tabs, cycled with `Tab` while the detail pane has focus: **Messages**,
+**Snippets**, **Raw**, **Json**, **Analytics**, **Export**. Inside a conversation,
+`{` / `}` jump between messages and `[` / `]` between user messages.
 
 ### Context Window Sizing
 
@@ -720,16 +1217,14 @@ Launch with `cass` (no flags):
 
 ## Theme Presets
 
-Cycle through 6 built-in themes with `F2`:
+19 built-in themes, cycled with `F2` / `Alt+T` (back: `Shift+F2`), in this order:
 
-| Theme | Description | Best For |
-|-------|-------------|----------|
-| **Dark** | Tokyo Night-inspired deep blues | Low-light environments |
-| **Light** | High-contrast light background | Bright environments |
-| **Catppuccin** | Warm pastels, reduced eye strain | All-day coding |
-| **Dracula** | Purple-accented dark theme | Popular developer theme |
-| **Nord** | Arctic-inspired cool tones | Calm, focused work |
-| **High Contrast** | Maximum readability | Accessibility needs |
+Tokyo Night (default; config alias `dark`), Daylight (alias `light`),
+Catppuccin, Dracula, Nord, Solarized Dark, Solarized Light, Monokai,
+Gruvbox Dark, One Dark, Rose Pine, Everforest, Kanagawa, Ayu Mirage, Nightfox,
+Cyberpunk Aurora, Synthwave84, High Contrast, Colorblind.
+
+(The in-app help still says "18 themes"; the code has 19.)
 
 All themes validated against WCAG contrast requirements (4.5:1 minimum for text).
 
@@ -749,13 +1244,14 @@ All themes validated against WCAG contrast requirements (4.5:1 minimum for text)
 Save filter configurations to 9 slots for instant recall.
 
 **What Gets Saved:**
-- Active filters (agent, workspace, time range)
-- Current ranking mode
+- Active filters (agent, workspace, time range, source filter)
+- Current ranking mode and grouping
 - The search query
 
 **Keyboard:**
-- `Shift+1` through `Shift+9`: Save current view
-- `1` through `9`: Load view from slot
+- `Ctrl+1` through `Ctrl+9`: Save current view
+- `Shift+1` through `Shift+9`: Load view from slot
+- Plain `1`–`9` are typed into the query
 
 **Via Command Palette:** `Ctrl+P` → "Save/Load view"
 
@@ -765,21 +1261,20 @@ Views persist in `tui_state.json` across sessions.
 
 ## Density Modes
 
-Control lines per search result. Cycle with `Shift+D`:
+Control lines per search result. Cycle with `Ctrl+D`:
 
-| Mode | Lines | Best For |
-|------|-------|----------|
-| **Compact** | 3 | Maximum results visible |
-| **Cozy** | 5 | Balanced view (default) |
-| **Spacious** | 8 | Detailed preview |
+| Mode | Lines | Layout |
+|------|-------|--------|
+| **Compact** | 2 | title, meta + inline snippet |
+| **Cozy** | 5 | title, meta, location, 2 snippet lines (default) |
+| **Spacious** | 6 | title, meta, location, 3 snippet lines |
 
 ---
 
 ## Bookmark System
 
-Save important results with notes and tags:
-
-In TUI: Press `b` to bookmark, add notes and tags.
+Save important results with notes and tags. Bookmarks are a **CLI feature**;
+the TUI has no bookmark key.
 
 **Bookmark Structure:**
 - `title`: Short description
@@ -788,26 +1283,87 @@ In TUI: Press `b` to bookmark, add notes and tags.
 - `tags`: Comma-separated labels
 - `snippet`: Extracted content
 
-Storage: `~/.local/share/coding-agent-search/bookmarks.db` (SQLite)
+Storage: `~/.local/share/coding-agent-search/bookmarks.db` (SQLite;
+`%APPDATA%\coding-agent-search\coding-agent-search\data\bookmarks.db` on Windows)
+
+**CLI (0.8.0+)** — agents can persist findings across sessions without the TUI:
+
+```bash
+cass bookmarks add /path/to/session.jsonl --line 42 \
+  --title "auth retry fix" --note "root cause of 401 loop" \
+  --tags rust,auth --agent claude_code --workspace /repo --json
+
+cass bookmarks list --json                  # newest first
+cass bookmarks search "auth" --json         # substring over title/note/snippet
+cass bookmarks remove <id> --json
+cass bookmarks export --output bookmarks.json
+cass bookmarks import bookmarks.json --json # duplicates skipped
+```
+
+`--data-dir` overrides the directory holding `bookmarks.db`. Bookmark `--line`
+values are what you stored; to follow a stored search hit use
+`cass view <path> --message-index <n>`.
 
 ---
 
 ## Optional Semantic Search
 
-Local-only semantic search using MiniLM (no cloud):
+Local inference, no network at query time. Acquisition is **opt-in**: cass never
+auto-downloads. `cass models install` fetches on explicit request and verifies
+SHA256 checksums.
 
-**Required files** (place in data directory):
-- `model.onnx`
-- `tokenizer.json`
-- `config.json`
-- `special_tokens_map.json`
-- `tokenizer_config.json`
+```bash
+# NOTE: models install is interactive by default. Agents MUST pass -y,
+# or it prints "Continue? [y/N]", reads nothing, and exits 20 having done nothing.
+# It also does NOT accept --json (exit 2). See beads -xam20 / -gjkbk.
+cass models install -y                               # default --model all-minilm-l6-v2
+cass models install --model multilingual-minilm -y   # opt-in, ~480 MB, CJK/mixed-language
+cass models install -y --mirror <url>                # alternate download base
 
-Vector index stored as `vector_index/index-minilm-384.cvvi`.
+cass models verify --json        # all_valid + per-file sha256 (--repair to refetch)
+cass models status --json        # installed/active/state per embedder
+cass models check-update --json
+cass models remove --model all-minilm-l6-v2 -y
 
-CASS does NOT auto-download models; you must manually install them.
+# Embeddings are NOT computed by install. Backfill is resumable and bounded:
+# default --tier fast, --max-batches 1, --batch-conversations 64.
+# Rerun until it reports 100% / "published".
+cass models backfill --tier quality --embedder minilm --max-batches 20 --json
 
-**Hash Embedder Fallback:** When MiniLM not installed, CASS uses a hash-based embedder for approximate semantic similarity.
+# HNSW index for --approximate queries
+cass models build-hnsw --json
+```
+
+The registry (`EMBEDDERS` in `src/search/embedder_registry.rs`) has three
+entries:
+
+| Registry name | Model id | Semantic | Dim | Model files |
+|---------------|----------|----------|-----|-------------|
+| `minilm` (default, baseline) | `minilm-384` | yes | 384 | required, ~90 MB |
+| `multilingual-minilm` (opt-in) | `multilingual-minilm-384` | yes | 384 | required, ~480 MB |
+| `hash` | `fnv1a-384` | no | 384 | none, always available |
+
+Accepted aliases: `minilm` = `all-minilm-l6-v2` = `minilm-384` = `fastembed`;
+`multilingual-minilm` = `paraphrase-multilingual-minilm-l12-v2`. MiniLM L6 and
+multilingual MiniLM L12 are the only architectures verified against the
+pure-Rust native backend. `snowflake-arctic-s` and `nomic-embed` are **not**
+installable. Do not pass them to `--model`.
+
+Required model files (`REQUIRED_NATIVE_MODEL_FILES`): `model.safetensors`,
+`tokenizer.json`, `config.json`, `special_tokens_map.json`,
+`tokenizer_config.json`. There is no `model.onnx` requirement.
+
+Air-gapped: `cass models install --model <name> --from-file <dir>`.
+
+Vector index: `vector_index/index-<embedder>.fsvi` in the data directory.
+
+**Hash embedder is not a silent fallback.** It is an explicit fast tier
+(deterministic FNV-1a, lexical overlap, not meaning), selectable with
+`CASS_SEMANTIC_EMBEDDER=hash` or `--embedder hash`. With no model installed,
+search falls back to **lexical**, not to hash vectors.
+
+**Until backfill completes, search is lexical-only** even with a model installed.
+Check `fallback_mode` / `realized_search_mode`, do not assume.
 
 ---
 
@@ -823,7 +1379,39 @@ cass index --watch
 - **Max wait:** 5 seconds (force flush during continuous activity)
 - **Incremental:** Only re-scans modified files
 
-TUI automatically starts watch mode in background.
+The TUI does not run a watcher. It indexes on first run, accepts
+`cass tui --refresh`, and relies on stale-on-read auto-refresh: a stale (>30 min)
+index spawns a detached `cass index --background` (disable with
+`CASS_AUTO_REFRESH=0`).
+
+---
+
+## Scheduled Index Refresh (`cass schedule`)
+
+Keep the index fresh without a long-running process: cass registers an
+incremental job (every N minutes) and a nightly job (full index + semantic
+backfill + due remote syncs) with **launchd** (macOS) or **systemd user timers**
+(Linux).
+
+```bash
+cass schedule install --json                       # 15-min incremental + nightly at 03:00
+cass schedule install --interval-mins 30 --nightly-hour 2 --nightly-minute 30 --json
+cass schedule install --no-nightly --json          # incremental only
+cass schedule install --no-semantic --json         # nightly indexes, never embeds
+cass schedule install --dry-run --json             # render unit files, write nothing
+
+cass schedule status --json                        # registered units + last run per job
+cass schedule run --job incremental --json         # what the scheduler units invoke
+cass schedule run --job nightly --force --json     # ignore load / console-idle gates
+cass schedule uninstall --json
+```
+
+Jobs honour load and console-idle gates unless `--force`. Logs land in
+`<data-dir>/schedule/`.
+
+> **Windows:** `schedule status --json` reports `"platform": "unsupported"` —
+> there is no Task Scheduler backend yet. Use `cass index --watch` or an
+> external scheduler calling `cass schedule run --job incremental --json`.
 
 ---
 
@@ -831,9 +1419,16 @@ TUI automatically starts watch mode in background.
 
 CASS uses multi-layer deduplication:
 
-1. **Message Hash**: SHA-256 of `(role + content + timestamp)` - identical messages stored once
-2. **Conversation Fingerprint**: Hash of first N message hashes - detects duplicate files
-3. **Search-Time Dedup**: Results deduplicated by content similarity
+1. **Message identity**: `UNIQUE(conversation_id, idx)` — re-indexing the same
+   file never stores a message twice (no persisted content hash)
+2. **Conversation identity**: `UNIQUE(source_id, agent_id, external_id)` — same
+   external id from the same source and agent is the same conversation
+3. **Search-time dedup**: exact key tuple (source, path, conversation id or title,
+   line number, created_at, whitespace-invariant content hash), keeping the
+   highest-scored hit; identical content from different sources stays separate
+
+Pre-existing duplicate rows (external_id twins) are collapsed with `cass dedup`
+(see Archive Maintenance).
 
 **Noise Filtering:**
 - Empty messages and pure whitespace
@@ -858,30 +1453,45 @@ and distinguish successful results from timeout or maintenance refusal.
 {
   "query": "error",
   "limit": 10,
-  "count": 5,
+  "offset": 0,
+  "count": 1,
   "total_matches": 42,
   "hits": [
     {
-      "source_path": "/path/to/session.jsonl",
-      "line_number": 123,
-      "agent": "claude_code",
-      "workspace": "/projects/myapp",
       "title": "Authentication debugging",
       "snippet": "The error occurs when...",
-      "score": 0.85,
+      "content": "...",
+      "score": 1.35,
+      "source_path": "/path/to/session.jsonl",
+      "agent": "claude_code",
+      "workspace": "/projects/myapp",
+      "created_at": 1764619673394,
+      "conversation_id": 1234,
+      "line_number": 42,
       "match_type": "exact",
-      "created_at": "2024-01-15T10:30:00Z"
+      "source_id": "local",
+      "origin_kind": "local"
     }
   ],
-  "_meta": {
+  "max_tokens": null,
+  "request_id": null,
+  "cursor": null,
+  "hits_clamped": false,
+  "budget": {
     "elapsed_ms": 12,
-    "cache_hit": true,
-    "wildcard_fallback": false,
-    "next_cursor": "eyJ...",
-    "index_freshness": { "stale": false, "age_seconds": 120 }
+    "budget_ms": 120000,
+    "timed_out": false,
+    "skipped_sections": [],
+    "recommended_next_probe": null
   }
 }
 ```
+
+- `created_at` is **epoch milliseconds** (integer), not an ISO string.
+- `line_number` is the canonical message ordinal → use `--message-index`.
+- `_meta` is only present with `--robot-meta`; it carries `elapsed_ms`,
+  `wildcard_fallback`, `cache_stats` (hits/misses/…), `next_cursor`,
+  `index_freshness`, and the search-mode fields listed under Search Modes.
 
 **Aggregation Response:**
 ```json
@@ -904,13 +1514,28 @@ and distinguish successful results from timeout or maintenance refusal.
 
 | Variable | Purpose |
 |----------|---------|
-| `CASS_DATA_DIR` | Override data directory |
+| `CASS_DATA_DIR` | Override data directory (`XDG_DATA_HOME` is also honored) |
+| `CASS_DB_PATH` | Override the DB path (same as global `--db`) |
+| `CASS_OUTPUT_FORMAT` | Default `--robot-format` |
+| `CASS_AUTO_REFRESH` | `0` disables stale-on-read background catch-up |
+| `CASS_SEMANTIC_EMBEDDER` | Force an embedder (e.g. `hash`) |
+| `CASS_QUILL_QUERY_FUEL_BUDGET` | Per-query lexical work ceiling (escape hatch; default 10,000,000) |
+| `CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES` | Cap per planned merge output (default 1 GiB) |
+| `CASS_LEXICAL_PUBLISH_BACKUP_RETENTION` | Retained prior lexical generations (default 1, `0` = none) |
+| `CASS_DAEMON_INDEX_INTERVAL_SECS` | Periodic incremental index from the semantic daemon |
+| `CASS_RESPONSIVENESS_MIN_USER_IDLE_SECS` | macOS console-idle gate for nightly/backfill jobs |
+| `CASS_RAW_MIRROR` | `0` disables raw-mirror capture |
+| `CASS_AUTOMATIC_WILDCARD_FALLBACK_MAX_DOCS` | Archive size above which the `*term*` retry is skipped (default 10,000) |
 | `CHATGPT_ENCRYPTION_KEY` | Base64 key for encrypted ChatGPT |
 | `PI_CODING_AGENT_DIR` | Override Pi-Agent sessions path |
 | `CASS_CACHE_SHARD_CAP` | Per-shard cache entries (default 256) |
 | `CASS_CACHE_TOTAL_CAP` | Total cached hits (default 2048) |
+| `CASS_CACHE_BYTE_CAP` / `CASS_CACHE_EVICTION_POLICY` | Cache byte budget / eviction policy |
 | `CASS_DEBUG_CACHE_METRICS` | Enable cache debug logging |
 | `CODING_AGENT_SEARCH_NO_UPDATE_PROMPT` | Skip update checks |
+
+Connector-specific roots (`CASS_DEVIN_DATA_ROOT`, `CASS_SHELLEY_DB`,
+`CASS_CODEBUFF_DATA_ROOT`, …) are listed by `cass robot-docs env`.
 
 ---
 
@@ -929,7 +1554,7 @@ cass completions powershell >> $PROFILE
 
 ```bash
 cass api-version --json
-# → { "version": "0.4.0", "contract_version": "1", "breaking_changes": [] }
+# → { "crate_version": "0.9.0", "build_commit": "…", "api_version": 1, "contract_version": "1" }
 
 cass introspect --json
 # → Full schema: all commands, arguments, response types
@@ -970,6 +1595,11 @@ cm reflect
 | JSON parsing errors | Use `--robot-format compact` |
 | Watch not triggering | Check `watch_state.json`, verify file event support |
 | Reset TUI state | `cass tui --reset-state` or `Ctrl+Shift+Del` |
+| "missing implicit autoindex slot" after upgrade | Legacy FTS-shadow catalog from ≤0.6.24 (GH #434/#503). Keep the archive, **do not run `doctor --fix`**; see Release & Distribution |
+| `_meta.lexical_degrade_reason=query_fuel_exhausted` | Narrow the query (fewer wildcards, more specific terms); fragmented archive → `cass index --full` |
+| Index reported `hollow` | Run the `cass index` remedy reported by `cass status --json` |
+| Conversations silently missing | `cass quarantine list --json`, then `quarantine retry --json --apply` |
+| Raw mirror eating disk | `cass storage --json`, then `cass mirror prune --older-than 90d --json` (plan), add `--apply` to delete |
 
 ---
 
@@ -980,9 +1610,19 @@ cm reflect
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/coding_agent_session_search/main/install.sh \
   | bash -s -- --easy-mode --verify
 
-# Windows
-irm https://raw.githubusercontent.com/Dicklesworthstone/coding_agent_session_search/main/install.ps1 | iex
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Dicklesworthstone/coding_agent_session_search/main/install.ps1"))) -EasyMode -Verify
+
+# Homebrew (Apple Silicon macOS + Linux)
+brew install dicklesworthstone/tap/cass
+
+# Scoop (Windows)
+scoop bucket add dicklesworthstone https://github.com/Dicklesworthstone/scoop-bucket
+scoop install dicklesworthstone/cass
 ```
+
+Pin a version with `--version <tag>` / `-Version <tag>`. Intel macOS: use the
+install script with `--from-source`.
 
 ---
 
