@@ -58,6 +58,12 @@ fn cass_cmd(test_home: &std::path::Path) -> Command {
         .env("CLAUDE_HOME", claude_home)
         .env("GEMINI_HOME", gemini_home)
         .env("OPENCODE_STORAGE_ROOT", opencode_root)
+        .env(
+            "ZCODE_SESSION_DB_PATH",
+            test_home.join("zcode-missing.sqlite"),
+        )
+        .env_remove("ZCODE_SESSION_DB")
+        .env_remove("ZCODE_STORAGE_DIR")
         .env("CASS_AIDER_DATA_ROOT", aider_root)
         // WS-A.6: the Pi family connectors honor these overrides ahead of
         // the synthetic HOME. On 2026-09-01 a fleet worker's real
@@ -81,11 +87,19 @@ fn cass_cmd(test_home: &std::path::Path) -> Command {
         // fixture in place before these tests copied it; both writers are now
         // off.) Goldens observe a fixture, never a live refresh.
         .env("CASS_AUTO_REFRESH", "0")
+        // Source currency is public status metadata. Keep the fixture cadence
+        // independent of the host; cli_status exercises the actual default.
+        .env("CASS_AUTO_REFRESH_SOURCE_SCAN_SECS", "300")
         // Never probe or connect to a daemon owned by the host running the
         // golden suite. The default socket is user-global, while each golden
         // must observe only its synthetic HOME.
         .env("CASS_DAEMON_SOCKET", test_home.join("cass-daemon.sock"))
         .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        // GH #542: status/health report the current raw-capture configuration.
+        // Keep that contract independent of the host's watcher budget.
+        .env("CASS_RAW_MIRROR", "1")
+        .env("CASS_RAW_MIRROR_MAX_BYTES", "8589934592")
+        .env("CASS_RAW_MIRROR_MIN_FREE_BYTES", "2147483648")
         // Keep resource-policy goldens stable across hosts; dynamic default
         // scaling is covered by responsiveness unit tests.
         .env("CASS_RESPONSIVENESS_MAX_INFLIGHT_BYTES", "536870912");
@@ -472,6 +486,9 @@ fn normalize_live_robot_values(value: &mut Value) {
                     topology.insert("source".to_string(), json!("fallback"));
                     topology.insert("memory_total_bytes".to_string(), Value::Null);
                     topology.insert("memory_available_bytes".to_string(), Value::Null);
+                    // Host RAM and the process's cgroup path differ per runner.
+                    topology.insert("host_memory_total_bytes".to_string(), Value::Null);
+                    topology.insert("memory_limit_source".to_string(), Value::Null);
                 }
                 if let Some(policy) = map
                     .get_mut("reserved_core_policy")
@@ -495,6 +512,15 @@ fn normalize_live_robot_values(value: &mut Value) {
                         "no /sys-derived CPU locality assumptions are made in fallback mode"
                     ]),
                 );
+            }
+            // The governor's resident-memory observation (92bee6cf, cc79e80b)
+            // is omitted until the sampler has run, and once present its
+            // figures follow host RAM, this process's RSS and the live policy
+            // decision. Like last_snapshot, it is a live sample: present or
+            // not, it becomes a placeholder, or the golden fails on every host
+            // but the one that wrote it.
+            if map.contains_key("recent_decisions") && map.contains_key("calibration") {
+                map.insert("memory".to_string(), json!("[LIVE_SAMPLE]"));
             }
             let redact_result_content = map.contains_key("source_path")
                 && map.contains_key("line_number")
@@ -742,7 +768,9 @@ fn live_value_scrubbing_normalizes_host_topology_without_erasing_its_shape() {
                 "llc_groups": 4,
                 "smt_threads_per_core": 2,
                 "memory_total_bytes": 123,
-                "memory_available_bytes": 45
+                "memory_available_bytes": 45,
+                "host_memory_total_bytes": 678,
+                "memory_limit_source": "cgroup_v2:/user.slice/run-r1.scope"
             },
             "reserved_core_policy": {
                 "reserved_cores": 8,
@@ -775,6 +803,8 @@ fn live_value_scrubbing_normalizes_host_topology_without_erasing_its_shape() {
     assert_eq!(topology_budget["topology"]["source"], "fallback");
     assert!(topology_budget["topology"]["memory_total_bytes"].is_null());
     assert!(topology_budget["topology"]["memory_available_bytes"].is_null());
+    assert!(topology_budget["topology"]["host_memory_total_bytes"].is_null());
+    assert!(topology_budget["topology"]["memory_limit_source"].is_null());
     assert_eq!(topology_budget["fallback_active"], true);
     assert!(topology_budget["reserved_core_policy"].is_object());
     assert!(topology_budget["advisory_budgets"].is_object());
@@ -1068,6 +1098,9 @@ fn scrub_robot_json(input: &str, test_home: &std::path::Path) -> String {
         "available_bytes",
         "max_inflight_bytes",
         "pipeline_max_message_bytes_in_flight",
+        // A page's byte budget is a share of the in-flight budget above.
+        "startup_page_fetch_message_bytes",
+        "steady_page_fetch_message_bytes",
         // WS-B.4a: the archive footprint depends on the engine's page layout
         // and on whether a WAL sidecar happens to exist; keep the keys, scrub
         // the values.
@@ -1186,9 +1219,22 @@ fn assert_golden(name: &str, actual: &str) {
     let comparable_actual = strip_one_final_line_ending(actual);
     if comparable_actual != comparable_expected {
         let first_difference = first_golden_difference(comparable_expected, comparable_actual);
-        // Dump actual next to golden for easy diffing.
-        let actual_path = golden_path.with_extension("actual");
+        // Keep diagnostics in the existing artifacts area, outside the source
+        // inputs verified by RCH. Each test process retains its own failures.
+        let actual_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/artifacts/golden")
+            .join(std::process::id().to_string())
+            .join(name)
+            .with_extension("actual");
+        std::fs::create_dir_all(actual_path.parent().expect("golden diagnostic parent"))
+            .expect("create golden diagnostic directory");
         std::fs::write(&actual_path, actual).expect("write .actual file");
+        // RCH retires source trees after returning. Opt in to retaining the
+        // scrubbed payload in its full log when reviewing fixture changes.
+        let dump_actual = std::env::var_os("CASS_GOLDEN_DUMP_ACTUAL");
+        if dump_actual.as_deref() == Some(std::ffi::OsStr::new("1")) {
+            eprintln!("[GOLDEN-ACTUAL-BEGIN:{name}]\n{actual}\n[GOLDEN-ACTUAL-END:{name}]");
+        }
         panic!(
             "GOLDEN MISMATCH: {name}\n\n\
              Expected: {}\n\
@@ -1910,6 +1956,30 @@ fn stats_json_missing_db_error_envelope_matches_golden() {
     let canonical = serde_json::to_string_pretty(&parsed).expect("pretty-print JSON");
     let scrubbed = scrub_robot_json(&canonical, test_home.path());
     assert_golden("robot/stats_missing_db.json.golden", &scrubbed);
+}
+
+#[test]
+fn parse_error_robot_envelope_matches_golden() {
+    // Bead robot-parse-error-envelope-878z7: an unknown flag in robot mode is
+    // the most common agent mistake. It exits 2 with the same documented
+    // `{"error": {code, kind, message, hint, retryable}}` envelope on stderr
+    // as every other failure, with the parse guidance (detail, examples,
+    // hints, common mistakes, flag syntax) nested inside `error`. Before the
+    // fix the payload had a string `error`, a top-level snake_case kind and
+    // `cass view` examples for `stats`; no golden pinned it.
+    let test_home = tempfile::tempdir().expect("create temp home");
+    let out = cass_cmd(test_home.path())
+        .args(["stats", "--json", "--nonexistent-flag"])
+        .output()
+        .expect("run cass stats --json --nonexistent-flag");
+    assert_eq!(out.status.code(), Some(2), "parse errors exit 2");
+    assert!(out.stdout.is_empty(), "stdout stays data-only");
+    let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .expect("parse error envelope is one JSON object on stderr");
+    let canonical = serde_json::to_string_pretty(&parsed).expect("pretty-print JSON");
+    let scrubbed = scrub_robot_json(&canonical, test_home.path());
+    assert_golden("robot/parse_error_envelope.json.golden", &scrubbed);
 }
 
 #[test]

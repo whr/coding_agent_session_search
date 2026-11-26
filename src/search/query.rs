@@ -1,5 +1,28 @@
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel as mpsc;
+
+#[path = "query/admission.rs"]
+mod admission;
+use admission::SemanticAdmissionSnapshot;
+pub use admission::SemanticIdentityError;
+#[path = "query/coverage.rs"]
+mod coverage;
+#[path = "query/embedding.rs"]
+mod embedding;
+use embedding::QueryCache;
+#[path = "query/indexed_terms.rs"]
+mod indexed_terms;
+#[cfg(test)]
+#[path = "query/legacy_authority_tests.rs"]
+mod legacy_authority_tests;
+#[path = "query/pack_context.rs"]
+mod pack_context;
+#[path = "query/retry_budget.rs"]
+mod retry_budget;
+#[path = "query/titles.rs"]
+mod titles;
+pub use retry_budget::LEXICAL_RETRY_QUERY_FUEL_EXHAUSTED;
+
 use frankensearch::quill::query::{
     CassQueryFilters as FsCassQueryFilters, CassSourceFilter as FsCassSourceFilter,
 };
@@ -29,7 +52,7 @@ use frankensearch::{
     },
     rrf_fuse as fs_rrf_fuse,
 };
-use frankensqlite::AsyncConnection as SearchSqliteConnection;
+use frankensqlite::AsyncConnection as FrankenSearchSqliteConnection;
 use lru::LruCache;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
@@ -47,6 +70,41 @@ use crate::franken_sync::compat::OptionalExtension;
 use crate::franken_sync::compat::{ParamValue, RowExt, param_slice_to_values};
 #[cfg(test)]
 use crate::franken_sync::params;
+use crate::search::privacy::PrivacySnapshot;
+
+/// The database-file witness belongs to the hydration connection, including
+/// connections opened by lexical search before semantic context is attached.
+/// A failed opening seal preserves ordinary read compatibility but never
+/// admits a certified semantic query. Its error is retained for diagnostics;
+/// a witness must not be filled from a later pathname open.
+#[derive(Debug)]
+struct SearchSqliteConnection {
+    inner: FrankenSearchSqliteConnection,
+    archive_witness: Result<coverage::CanonicalDatabaseWitness>,
+}
+
+impl SearchSqliteConnection {
+    fn verify_canonical_archive(&self) -> Result<()> {
+        self.archive_witness
+            .as_ref()
+            .map_err(|error| anyhow!("semantic canonical archive ownership was not verified when the hydration connection opened: {error:#}"))?
+            .verify()
+    }
+}
+
+impl std::ops::Deref for SearchSqliteConnection {
+    type Target = FrankenSearchSqliteConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for SearchSqliteConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 
 /// Row-mapping conveniences for the dedicated-owner search connection.
 ///
@@ -112,7 +170,14 @@ struct SearchSqliteFixture(Option<SearchSqliteConnection>);
 #[cfg(test)]
 impl SearchSqliteFixture {
     fn in_memory() -> Result<Self, crate::franken_sync::FrankenError> {
-        SearchSqliteConnection::open_sync(":memory:").map(|conn| Self(Some(conn)))
+        FrankenSearchSqliteConnection::open_sync(":memory:").map(|inner| {
+            Self(Some(SearchSqliteConnection {
+                inner,
+                archive_witness: Err(anyhow!(
+                    "in-memory hydration connection has no canonical archive pathname"
+                )),
+            }))
+        })
     }
 
     fn into_connection(mut self) -> SearchSqliteConnection {
@@ -229,16 +294,6 @@ type TantivyContentFallbackKey = (String, String, i64);
 type TantivyHydratedContentMaps = (
     HashMap<TantivyContentExactKey, String>,
     HashMap<TantivyContentFallbackKey, String>,
-);
-type SqliteFtsHydratedRow = (
-    i64,
-    Option<i64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<i64>,
 );
 type SqliteFtsMessageRow = (
     i64,
@@ -384,7 +439,9 @@ enum CassBoolExpr<T> {
     Or(Vec<CassBoolExpr<T>>),
 }
 
-/// The shipping lexer's tokens plus the grouping parentheses it cannot see.
+/// The shipping lexer's operand and operator tokens, plus the grouping
+/// parentheses that [`cass_bool_tokens`] splits off before lexing. `Token`
+/// never holds `LParen` or `RParen`.
 #[derive(Clone, Debug, PartialEq)]
 enum CassBoolToken {
     Token(FsCassQueryToken),
@@ -400,11 +457,17 @@ enum CassBoolToken {
 fn cass_bool_tokens(raw: &str) -> Vec<CassBoolToken> {
     fn flush(segment: &mut String, tokens: &mut Vec<CassBoolToken>) {
         if !segment.is_empty() {
-            tokens.extend(
-                fs_cass_parse_boolean_query(segment)
-                    .into_iter()
-                    .map(CassBoolToken::Token),
-            );
+            // The loop below splits every grouping parenthesis off, so the
+            // engine lexer (same grouping rules since frankensearch 0.7)
+            // reports none here. Map any it does report onto the group
+            // tokens anyway: a raw paren token would stall the parser.
+            tokens.extend(fs_cass_parse_boolean_query(segment).into_iter().map(
+                |token| match token {
+                    FsCassQueryToken::LParen => CassBoolToken::Open,
+                    FsCassQueryToken::RParen => CassBoolToken::Close,
+                    token => CassBoolToken::Token(token),
+                },
+            ));
             segment.clear();
         }
     }
@@ -416,6 +479,19 @@ fn cass_bool_tokens(raw: &str) -> Vec<CassBoolToken> {
     let mut open_groups = 0_usize;
     while let Some(ch) = chars.next() {
         match ch {
+            '"' if !in_phrase && (chars.peek() == Some(&'"') || chars.peek().is_none()) => {
+                // The published lexer drops an empty phrase. Preserve that
+                // explicit operand so normalization cannot erase a required
+                // word or hide an unsearchable operand under OR/NOT.
+                if chars.peek().is_some() {
+                    chars.next();
+                }
+                flush(&mut segment, &mut tokens);
+                tokens.push(CassBoolToken::Token(
+                    FsCassQueryToken::Phrase(String::new()),
+                ));
+                at_word_start = true;
+            }
             '"' => {
                 in_phrase = !in_phrase;
                 at_word_start = true;
@@ -454,6 +530,51 @@ fn cass_bool_tokens(raw: &str) -> Vec<CassBoolToken> {
     tokens
 }
 
+/// Bound the existing recursive parser before it consumes any group. The
+/// tokens already distinguish real grouping from opaque quoted/code text.
+fn cass_bool_nesting_is_bounded(tokens: &[CassBoolToken]) -> bool {
+    const MAX_GROUP_DEPTH: usize = 128;
+    let mut depth = 0_usize;
+    for token in tokens {
+        match token {
+            CassBoolToken::Open => {
+                depth += 1;
+                if depth > MAX_GROUP_DEPTH {
+                    return false;
+                }
+            }
+            CassBoolToken::Close => depth = depth.saturating_sub(1),
+            CassBoolToken::Token(_) => {}
+        }
+    }
+    true
+}
+
+/// Every parenthesized group is a required syntactic operand. Empty groups
+/// cannot be erased from conjunctions or complemented into broad matches.
+/// Call after the depth check so the stack contains at most 128 entries.
+fn cass_bool_groups_have_operands(tokens: &[CassBoolToken]) -> bool {
+    let mut groups = Vec::new();
+    let mut operands = 0_usize;
+    for token in tokens {
+        match token {
+            CassBoolToken::Open => groups.push(operands),
+            CassBoolToken::Close => {
+                if groups.pop().is_none_or(|start| start == operands) {
+                    return false;
+                }
+            }
+            CassBoolToken::Token(FsCassQueryToken::Term(text)) if !text.trim().is_empty() => {
+                operands += 1;
+            }
+            CassBoolToken::Token(FsCassQueryToken::Phrase(_)) => operands += 1,
+            CassBoolToken::Token(_) => {}
+        }
+    }
+    // Nonempty unclosed groups retain the existing end-of-query recovery.
+    groups.into_iter().all(|start| start < operands)
+}
+
 /// An operand the lane cannot express: the whole query is declined.
 struct CassBoolUnsupported;
 
@@ -478,10 +599,14 @@ where
 {
     /// Parse `tokens`, lowering each term or phrase with `lower`: `Ok(None)`
     /// skips an operand that normalizes to nothing, `Err` declines the query.
+    /// An explicitly opened group must retain at least one operand.
     fn parse(
         tokens: &'a [CassBoolToken],
         lower: F,
     ) -> Result<Option<CassBoolExpr<T>>, CassBoolUnsupported> {
+        if !cass_bool_nesting_is_bounded(tokens) || !cass_bool_groups_have_operands(tokens) {
+            return Err(CassBoolUnsupported);
+        }
         let mut parser = Self {
             tokens,
             position: 0,
@@ -592,7 +717,7 @@ where
                 if matches!(self.peek(), Some(CassBoolToken::Close)) {
                     self.position += 1;
                 }
-                Ok(inner)
+                inner.ok_or(CassBoolUnsupported).map(Some)
             }
             CassBoolToken::Token(token) => Ok((self.lower)(token)?.map(CassBoolExpr::Operand)),
             CassBoolToken::Close => Ok(None),
@@ -611,6 +736,12 @@ struct SqliteMessageScanRequest<'a> {
     query_match_type: MatchType,
 }
 
+#[derive(Clone, Copy)]
+struct SqliteFtsSchema {
+    uses_message_id: bool,
+    stores_text: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SqliteFtsMatchMode {
     Table,
@@ -622,12 +753,14 @@ enum SqliteFtsMatchMode {
 // empty fallback result sets.
 const SQLITE_FTS5_HYDRATE_PARAM_CHUNK: usize = 30_000;
 const SQLITE_MAX_VARIABLE_NUMBER: usize = 32_766;
+const DATE_BROWSE_PATH_BATCH: usize = 256;
 const SQLITE_FTS5_POST_FILTER_SCAN_CHUNK: usize = 1_024;
 const SQLITE_FTS5_POST_FILTER_SCAN_LIMIT: usize = 30_000;
 // Source-table fallback scans the complete read snapshot while materializing
 // at most this many raw message rows at once.
 const SQLITE_MESSAGE_SCAN_FALLBACK_PAGE_ROWS: usize = 1_024;
 const SEARCH_SQLITE_HYDRATION_CACHE_KIB: i64 = 4_096;
+const SEARCH_SQLITE_OPEN_WITNESS_ATTEMPTS: usize = 3;
 const SEMANTIC_EXACT_CHUNK_OVERFETCH_MULTIPLIER: usize = 4;
 
 fn open_search_hydration_sqlite(
@@ -635,12 +768,82 @@ fn open_search_hydration_sqlite(
     timeout: Duration,
     strict_read_only: bool,
 ) -> Result<SearchSqliteConnection> {
-    let conn = if strict_read_only {
-        crate::storage::sqlite::open_franken_async_strict_readonly_connection_with_timeout(
-            path, timeout,
-        )?
+    let started = Instant::now();
+    let path = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        crate::storage::sqlite::open_franken_async_readonly_connection_with_timeout(path, timeout)?
+        std::env::current_dir()?.join(path)
+    };
+    let mut attempt = 0;
+    let mut retry_cause: Option<anyhow::Error> = None;
+    let (conn, archive_witness) = loop {
+        // Capture around this connection's open, rather than at semantic model
+        // admission: a long-lived client may already have a lexical connection.
+        let archive_opening = coverage::CanonicalDatabaseOpening::capture(&path);
+        let remaining = timeout.saturating_sub(started.elapsed());
+        // Preserve the storage opener's single initial attempt for a zero
+        // timeout. Subsequent attempts share one budget, including seal reads
+        // and closing/joining the previous worker. If closing used the last
+        // budget, there is no live fallback owner to return.
+        if remaining.is_zero()
+            && let Some(error) = retry_cause.take()
+        {
+            return Err(error.context(format!(
+                "canonical archive opening timeout exhausted after {attempt} attempts"
+            )));
+        }
+        attempt += 1;
+        let mut conn = if strict_read_only {
+            crate::storage::sqlite::open_franken_async_strict_readonly_connection_with_timeout(
+                &path, remaining,
+            )?
+        } else {
+            crate::storage::sqlite::open_franken_async_readonly_connection_with_timeout(
+                &path, remaining,
+            )?
+        };
+        #[cfg(all(test, unix))]
+        coverage::after_hydration_connection_open(&path, attempt)?;
+
+        match archive_opening.and_then(coverage::CanonicalDatabaseOpening::finish) {
+            Ok(witness) => break (conn, Ok(witness)),
+            Err(error)
+                if attempt < SEARCH_SQLITE_OPEN_WITNESS_ATTEMPTS && started.elapsed() < timeout =>
+            {
+                // Ancestor metadata also changes for unrelated sibling files.
+                // Keep that fence against rename-and-restore, but retry a raced
+                // opening with a NEW worker. Re-sealing this connection could
+                // bind a replacement pathname to the previous database owner.
+                conn.close_without_checkpoint_sync()
+                    .map_err(|close_error| {
+                        anyhow!(
+                            "closing uncertified search hydration connection after opening attempt \
+                         {attempt} failed: {close_error}; opening seal: {error:#}"
+                        )
+                    })?;
+                tracing::debug!(
+                    attempt,
+                    error = %format!("{error:#}"),
+                    "canonical archive opening seal failed; reopening hydration owner"
+                );
+                retry_cause = Some(error);
+            }
+            Err(error) => {
+                let reason = if started.elapsed() >= timeout {
+                    "opening timeout exhausted"
+                } else {
+                    "retry limit reached"
+                };
+                let error = error.context(format!(
+                    "canonical archive opening seal failed after {attempt} attempts ({reason})"
+                ));
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "search hydration owner remains unavailable for certified semantic search"
+                );
+                break (conn, Err(error));
+            }
+        }
     };
     conn.execute_sync("PRAGMA query_only = 1;")
         .with_context(|| "setting search hydration query_only")?;
@@ -650,12 +853,16 @@ fn open_search_hydration_sqlite(
         "PRAGMA cache_size = -{SEARCH_SQLITE_HYDRATION_CACHE_KIB};"
     ))
     .with_context(|| "setting search hydration cache_size")?;
-    Ok(conn)
+    Ok(SearchSqliteConnection {
+        inner: conn,
+        archive_witness,
+    })
 }
 
-/// NFC-normalize a query string before sanitization so that decomposed
-/// Unicode (NFD — common on macOS keyboard input) matches NFC-indexed content
-/// produced by `DefaultCanonicalizer`.
+/// NFC-normalize display/snippet text and SQLite fallback terms.
+///
+/// Lexical parsing and cache identity retain the original spelling: the
+/// released index analyzes raw text before Unicode case or canonical mapping.
 fn nfc_sanitize_query(raw: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let nfc: String = raw.nfc().collect();
@@ -753,11 +960,28 @@ fn semantic_doc_component_id_from_db(raw: Option<i64>) -> u32 {
 use crate::search::canonicalize::{canonicalize_for_embedding, content_hash, is_search_noise_text};
 use crate::search::embedder::Embedder;
 use crate::search::vector_index::{
-    ROLE_USER, SemanticAnnUnavailableReason, SemanticDocId, SemanticFilter, SemanticFilterMaps,
-    SemanticIndexArtifact, SemanticProgressiveUnavailableReason, VectorSearchResult,
-    parse_semantic_doc_id, role_code_from_str,
+    ROLE_USER, SemanticAnnUnavailableReason, SemanticCoverageSnapshot, SemanticDocId,
+    SemanticFilter, SemanticFilterMaps, SemanticIndexArtifact,
+    SemanticProgressiveUnavailableReason, VectorSearchResult, parse_semantic_doc_id,
+    role_code_from_str,
 };
 use crate::sources::provenance::SourceFilter;
+
+pub type SemanticSearchWithCoverage = (
+    Vec<SearchHit>,
+    Option<crate::search::ann_index::AnnSearchStats>,
+    Option<SemanticCoverageSnapshot>,
+);
+
+/// Request-owned semantic results, including the independently admitted title
+/// channel. A body coverage certificate never certifies title coverage.
+#[derive(Debug, Clone)]
+pub struct SemanticSearchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub ann_stats: Option<crate::search::ann_index::AnnSearchStats>,
+    pub coverage: Option<SemanticCoverageSnapshot>,
+    pub titles: Option<crate::search::title_fusion::TitleSearchMetadata>,
+}
 
 // ============================================================================
 // String Interner for Cache Keys (Opt 2.3)
@@ -955,6 +1179,7 @@ impl SemanticTierMode {
 mod ann_shards;
 #[cfg(test)]
 mod ann_shards_integration;
+mod message_stream;
 mod message_topk;
 #[cfg(test)]
 mod message_topk_integration;
@@ -1208,33 +1433,23 @@ fn hybrid_candidate_budget(
     requested_limit: usize,
     effective_limit: usize,
     offset: usize,
-    total_docs: usize,
+    lexical_docs: usize,
 ) -> HybridCandidateBudget {
     let query_class = FsQueryClass::classify(query);
     let (lex_mult, sem_mult) = hybrid_stage_multipliers(query_class);
-    let total_docs = total_docs.max(1);
+    // Zero is the search API's unlimited sentinel. An empty lexical reader
+    // still gets a bounded request, so it can return its actual empty page.
+    let lexical_docs = lexical_docs.max(1);
 
-    // When no explicit limit is requested, keep "no limit" output semantics,
-    // but bound semantic fanout so hybrid doesn't try to score the entire corpus.
     if requested_limit == 0 {
         let planning_window = HYBRID_NO_LIMIT_PLANNING_WINDOW.max(offset.saturating_add(1));
-        // Cap the lexical fanout — without a ceiling a "no limit" hybrid
-        // query on a ~500k-row corpus asks Tantivy to materialize a
-        // `Vec<SearchHit>` the size of the entire index, which is the
-        // unboundedness fixed by `no_limit_result_cap()`.
-        let lexical = effective_limit.min(total_docs).min(no_limit_result_cap());
-        // Semantic fan-out can be wide in principle, but must never
-        // exceed the lexical cap — the pipeline fuses lexical+semantic
-        // candidates and returning more semantic candidates than
-        // lexical is both wasteful (semantic is the expensive tier)
-        // and breaks the pre-cap invariant that `semantic ≤ lexical`.
-        // On tiny boxes where `no_limit_result_cap()` hits the floor,
-        // this pulls semantic down with it.
+        let lexical = effective_limit.min(lexical_docs).min(no_limit_result_cap());
+        // Both stages observe the request's memory cap. Only the lexical
+        // stage is bounded by the size of the lexical publication.
         let semantic = fs_candidate_count(planning_window, 0, sem_mult)
             .max(planning_window)
             .min(HYBRID_NO_LIMIT_SEMANTIC_CAP.max(offset.saturating_add(planning_window)))
-            .min(total_docs)
-            .min(lexical);
+            .min(no_limit_result_cap());
         return HybridCandidateBudget {
             lexical_candidates: lexical,
             semantic_candidates: semantic,
@@ -1243,10 +1458,9 @@ fn hybrid_candidate_budget(
 
     let lexical = fs_candidate_count(requested_limit, offset, lex_mult.max(1))
         .max(requested_limit.saturating_add(offset))
-        .min(total_docs);
+        .min(lexical_docs);
     let semantic = fs_candidate_count(requested_limit, offset, sem_mult.max(1))
-        .max(requested_limit.saturating_add(offset))
-        .min(total_docs);
+        .max(requested_limit.saturating_add(offset));
 
     HybridCandidateBudget {
         lexical_candidates: lexical,
@@ -1373,7 +1587,7 @@ pub struct QueryReading {
     /// Operand grouping with every compound group parenthesized, e.g.
     /// `a OR (b AND c)`; `None` for a query without operands.
     pub structure: Option<String>,
-    /// Parentheses recovered instead of rejected, e.g. `1 unclosed '('
+    /// Grouping recovery or refusal notices, e.g. `1 unclosed '('
     /// closed at the end of the query`.
     pub recoveries: Vec<String>,
 }
@@ -1385,7 +1599,11 @@ pub fn read_query(query: &str) -> QueryReading {
         Ok(match token {
             FsCassQueryToken::Term(text) => Some(text.clone()),
             FsCassQueryToken::Phrase(text) => Some(format!("\"{text}\"")),
-            FsCassQueryToken::And | FsCassQueryToken::Or | FsCassQueryToken::Not => None,
+            FsCassQueryToken::And
+            | FsCassQueryToken::Or
+            | FsCassQueryToken::Not
+            | FsCassQueryToken::LParen
+            | FsCassQueryToken::RParen => None,
         })
     })
     .ok()
@@ -1397,20 +1615,25 @@ pub fn read_query(query: &str) -> QueryReading {
     }
 }
 
-/// `--explain` warnings for parentheses the grammar recovers instead of
-/// rejecting, read the way the lexical engine reads them: an unclosed `(`
-/// closes at the end of the query and an empty `()` is skipped.
+/// `--explain` uses the same group admission as execution: nonempty
+/// unclosed groups close at the end, while empty groups refuse the query.
 fn group_recovery_warnings(tokens: &[CassBoolToken]) -> Vec<String> {
+    if !cass_bool_nesting_is_bounded(tokens) {
+        return vec![
+            "error: parenthesized query nesting exceeds the supported limit; the query matches no documents"
+                .to_string(),
+        ];
+    }
+    if !cass_bool_groups_have_operands(tokens) {
+        return vec![
+            "error: empty or operator-only parenthesized group; the query matches no documents"
+                .to_string(),
+        ];
+    }
     let mut open_groups = 0_usize;
-    let mut empty_groups = 0_usize;
-    for (index, token) in tokens.iter().enumerate() {
+    for token in tokens {
         match token {
-            CassBoolToken::Open => {
-                open_groups += 1;
-                if matches!(tokens.get(index + 1), Some(CassBoolToken::Close)) {
-                    empty_groups += 1;
-                }
-            }
+            CassBoolToken::Open => open_groups += 1,
             CassBoolToken::Close => open_groups = open_groups.saturating_sub(1),
             CassBoolToken::Token(_) => {}
         }
@@ -1420,9 +1643,6 @@ fn group_recovery_warnings(tokens: &[CassBoolToken]) -> Vec<String> {
         warnings.push(format!(
             "{open_groups} unclosed '(' closed at the end of the query"
         ));
-    }
-    if empty_groups > 0 {
-        warnings.push(format!("{empty_groups} empty '()' skipped"));
     }
     warnings
 }
@@ -1543,6 +1763,10 @@ impl QueryExplanation {
                     parsed.operators.push("NOT".to_string());
                     next_negated = true;
                 }
+                // Grouping is reported through `structure` (read_query below).
+                // A parenthesis is not an operand and does not separate two
+                // operands, so implicit-AND adjacency carries across it.
+                FsCassQueryToken::LParen | FsCassQueryToken::RParen => {}
             }
         }
 
@@ -1569,6 +1793,31 @@ impl QueryExplanation {
         // Generate warnings
         let mut warnings = Self::generate_warnings(&parsed, &sanitized, filters);
         warnings.extend(reading.recoveries);
+        if !query.trim().is_empty() {
+            // The display sanitizer cannot determine whether the index can
+            // represent an operand. Use the same adapter as execution so
+            // --dry-run cannot describe a refused query as a valid browse.
+            match frankensearch::quill::query::CassQueryParser::new(
+                frankensearch::quill::schema::CASS_SEMANTIC_SCHEMA,
+            ) {
+                Ok(parser) => {
+                    if indexed_terms::parse(&parser, query, &FsCassQueryFilters::default())
+                        .is_empty()
+                    {
+                        warnings.retain(|warning| {
+                            warning != "Empty query will return all documents (expensive)"
+                        });
+                        warnings.push(
+                            "error: lexical query contains an unsearchable operand, an unsupported wildcard, or exceeds normalization limits; it matches no documents"
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(error) => warnings.push(format!(
+                    "error: could not initialize the lexical query parser: {error}"
+                )),
+            }
+        }
 
         Self {
             original_query: query.to_string(),
@@ -1820,13 +2069,17 @@ pub enum MatchType {
     Wildcard,
     /// Matched via automatic wildcard fallback when exact search was sparse
     ImplicitWildcard,
+    /// An independently indexed conversation title supplied the semantic match.
+    SemanticTitle,
+    /// Both the title and a body passage supplied semantic ranking evidence.
+    SemanticTitleBody,
 }
 
 impl MatchType {
     /// Returns a quality factor for ranking (1.0 = best, lower = less precise match)
     pub fn quality_factor(self) -> f32 {
         match self {
-            MatchType::Exact => 1.0,
+            MatchType::Exact | MatchType::SemanticTitle | MatchType::SemanticTitleBody => 1.0,
             MatchType::Prefix => 0.9,
             MatchType::Suffix => 0.8,
             MatchType::Substring => 0.7,
@@ -2192,20 +2445,53 @@ fn execute_query_with_bounded_exact_count(
     limit: usize,
     offset: usize,
 ) -> Result<CassLexicalSearchResult> {
-    let page = crate::search::quill_bridge::search_paginated(reader, query, limit, offset, false)?;
+    bounded_exact_count_page(limit, offset, exact_total_count_max_docs(), |exact_count| {
+        crate::search::quill_bridge::search_paginated(reader, query, limit, offset, exact_count)
+    })
+}
+
+/// The policy of [`execute_query_with_bounded_exact_count`], with the engine
+/// call passed in as `run(exact_count)`.
+///
+/// The ranked page is the result; the exact total is an optional extra. The
+/// counting pass visits every match (the engine's block-max pruning is off for
+/// it), so on a fragmented or match-heavy index it can exhaust the query fuel
+/// the ranked page fit in. That refusal costs only the total, which is then
+/// reported as unknown exactly as on a large index (GH #518). Every other
+/// failure of the counting pass, cancellation included, still fails the query.
+fn bounded_exact_count_page(
+    limit: usize,
+    offset: usize,
+    exact_count_max_docs: usize,
+    mut run: impl FnMut(bool) -> Result<crate::search::quill_bridge::QuillLexicalPage>,
+) -> Result<CassLexicalSearchResult> {
+    let page = run(false)?;
     // `limit == 0` must not read as saturated: an empty page would equal an
     // empty limit and trigger the expensive exact-count pass for a caller that
     // asked for no rows at all.
     let page_saturated = limit > 0 && page.hits.len() == limit;
     let index_doc_count = page.doc_count;
     let total_count = if page_saturated {
-        if should_collect_exact_total_count(index_doc_count, exact_total_count_max_docs()) {
-            crate::search::quill_bridge::search_paginated(reader, query, limit, offset, true)?
-                .total_count
+        if should_collect_exact_total_count(index_doc_count, exact_count_max_docs) {
+            match run(true) {
+                Ok(counted) => counted.total_count,
+                Err(error) if crate::search::quill_bridge::is_query_fuel_exhausted(&error) => {
+                    tracing::warn!(
+                        index_doc_count,
+                        limit,
+                        offset,
+                        error = %format_args!("{error:#}"),
+                        "exact lexical count ran out of query fuel; keeping the ranked page \
+                         and reporting its total as unknown"
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             tracing::debug!(
                 index_doc_count,
-                exact_count_max_docs = exact_total_count_max_docs(),
+                exact_count_max_docs,
                 limit,
                 offset,
                 "skipping exact lexical count on large saturated result page"
@@ -2243,6 +2529,8 @@ pub struct SearchResult {
     /// `None`; robot output then reports `total_matches` as a lower bound
     /// instead of forcing an expensive exact recount.
     pub total_count: Option<usize>,
+    /// Optional title/body policy and admission observed by this request.
+    pub title_search: Option<crate::search::title_fusion::TitleSearchMetadata>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2438,6 +2726,26 @@ impl PartialOrd for SearchHitKey {
 }
 
 const FEDERATED_RRF_K: f32 = 60.0;
+
+#[derive(Debug)]
+struct RankedLexicalHit {
+    // Preserve the engine rank even when earlier candidates were noise. A
+    // federated merge must not promote the survivors to a different RRF rank.
+    rank: usize,
+    hit: SearchHit,
+}
+
+#[derive(Debug)]
+struct LexicalCandidates {
+    hits: Vec<RankedLexicalHit>,
+    total_count: Option<usize>,
+    // Retry admission depends on the original window, including filtered
+    // candidates. An all-noise first window can still need a larger fetch.
+    fetched_count: usize,
+    // For a federated page, one full shard is enough to justify a retry.
+    // Empty or exhausted peers must not hide that shard's remaining hits.
+    window_saturated: bool,
+}
 
 #[derive(Debug)]
 struct FederatedRankedHit {
@@ -2656,6 +2964,21 @@ pub fn rrf_fuse_hits(
     limit: usize,
     offset: usize,
 ) -> Vec<SearchHit> {
+    rrf_fuse_hits_with_coverage(lexical, semantic, query, limit, offset, None)
+}
+
+/// A certified rank may only score the payload authenticated by its semantic
+/// read snapshot. Lexical and semantic phases may observe different snapshots.
+/// Both inputs have already passed their source-text noise checks. Their public
+/// content/snippets may be projected, so fusion must not classify them again.
+pub fn rrf_fuse_hits_with_coverage(
+    lexical: &[SearchHit],
+    semantic: &[SearchHit],
+    _query: &str,
+    limit: usize,
+    offset: usize,
+    coverage: Option<&SemanticCoverageSnapshot>,
+) -> Vec<SearchHit> {
     if limit == 0 {
         return Vec::new();
     }
@@ -2666,12 +2989,13 @@ pub fn rrf_fuse_hits(
 
     let mut lexical_scored = Vec::with_capacity(lexical.len());
     let mut semantic_scored = Vec::with_capacity(semantic.len());
-    let mut hit_by_doc_id: HashMap<String, SearchHit> = HashMap::with_capacity(total_candidates);
+    let mut hit_by_doc_id: HashMap<String, (SearchHit, bool)> =
+        HashMap::with_capacity(total_candidates);
 
     for hit in lexical {
         let doc_id = search_hit_doc_id(hit);
         // Prefer lexical hit details (snippets highlight query terms).
-        hit_by_doc_id.insert(doc_id.clone(), hit.clone());
+        hit_by_doc_id.insert(doc_id.clone(), (hit.clone(), false));
         lexical_scored.push(FsScoredResult {
             doc_id: doc_id.into(),
             score: hit.score,
@@ -2690,7 +3014,20 @@ pub fn rrf_fuse_hits(
         let doc_id = search_hit_doc_id(hit);
         hit_by_doc_id
             .entry(doc_id.clone())
-            .or_insert_with(|| hit.clone());
+            .and_modify(|(payload, certified)| {
+                if coverage.is_some() {
+                    *payload = hit.clone();
+                    *certified = true;
+                } else if matches!(
+                    hit.match_type,
+                    MatchType::SemanticTitle | MatchType::SemanticTitleBody
+                ) {
+                    // Title provenance must survive a matching lexical hit.
+                    // This is not a body coverage-certificate assertion.
+                    *payload = hit.clone();
+                }
+            })
+            .or_insert_with(|| (hit.clone(), coverage.is_some()));
         semantic_scored.push(FsVectorHit {
             index: u32::try_from(idx).unwrap_or(u32::MAX),
             score: hit.score,
@@ -2740,6 +3077,7 @@ pub fn rrf_fuse_hits(
     let mut fallback_seen: HashMap<CompatFallbackKey, CompatSlot> =
         HashMap::with_capacity(fused.len());
     let mut unique_hits: Vec<SearchHit> = Vec::with_capacity(fused.len());
+    let mut certified_payloads: Vec<bool> = Vec::with_capacity(fused.len());
 
     let update_slot = |slot: &mut CompatSlot, conversation_id: Option<i64>| {
         if slot.ambiguous {
@@ -2753,14 +3091,10 @@ pub fn rrf_fuse_hits(
     };
 
     for fused_hit in fused {
-        let mut hit = match hit_by_doc_id.remove(fused_hit.doc_id.as_str()) {
+        let (mut hit, certified) = match hit_by_doc_id.remove(fused_hit.doc_id.as_str()) {
             Some(hit) => hit,
             None => continue,
         };
-        if hit_is_noise(&hit, query) {
-            continue;
-        }
-
         let normalized_source_id = normalized_search_hit_source_id(&hit);
         let source_key = if let Some(id) = source_ids.get(normalized_source_id.as_str()) {
             *id
@@ -2830,7 +3164,13 @@ pub fn rrf_fuse_hits(
                 ambiguous: false,
             });
             update_slot(slot, hit.conversation_id);
-            if unique_hits[existing_idx].conversation_id.is_none() && hit.conversation_id.is_some()
+            if certified && !certified_payloads[existing_idx] {
+                hit.score = unique_hits[existing_idx].score;
+                unique_hits[existing_idx] = hit;
+                certified_payloads[existing_idx] = true;
+            } else if !certified_payloads[existing_idx]
+                && unique_hits[existing_idx].conversation_id.is_none()
+                && hit.conversation_id.is_some()
             {
                 unique_hits[existing_idx].conversation_id = hit.conversation_id;
             }
@@ -2841,6 +3181,7 @@ pub fn rrf_fuse_hits(
         hit.score = fused_hit.rrf_score as f32;
         let index = unique_hits.len();
         unique_hits.push(hit);
+        certified_payloads.push(certified);
         exact_seen.insert(exact_key, index);
         match fallback_seen.get_mut(&fallback_key) {
             Some(slot) => update_slot(slot, unique_hits[index].conversation_id),
@@ -2865,37 +3206,6 @@ pub fn rrf_fuse_hits(
 
     let start = offset.min(unique_hits.len());
     unique_hits.into_iter().skip(start).take(limit).collect()
-}
-
-struct QueryCache {
-    embedder_id: String,
-    embeddings: LruCache<String, Vec<f32>>,
-}
-
-impl QueryCache {
-    fn new(embedder_id: &str, capacity: NonZeroUsize) -> Self {
-        Self {
-            embedder_id: embedder_id.to_string(),
-            embeddings: LruCache::new(capacity),
-        }
-    }
-
-    fn align_embedder(&mut self, embedder: &dyn Embedder) {
-        if self.embedder_id != embedder.id() {
-            self.embedder_id = embedder.id().to_string();
-            self.embeddings.clear();
-        }
-    }
-
-    fn get_cached(&mut self, embedder: &dyn Embedder, canonical: &str) -> Option<Vec<f32>> {
-        self.align_embedder(embedder);
-        self.embeddings.get(canonical).cloned()
-    }
-
-    fn store(&mut self, embedder: &dyn Embedder, canonical: &str, embedding: Vec<f32>) {
-        self.align_embedder(embedder);
-        self.embeddings.put(canonical.to_string(), embedding);
-    }
 }
 
 /// Returns `Some(&filter)` when the filter has at least one active constraint,
@@ -2963,6 +3273,9 @@ fn open_fs_semantic_ann_index(
 
 struct SemanticSearchState {
     context_token: Arc<()>,
+    /// Forget invalidates this entire retained generation, including cached
+    /// query vectors, even after derived repair clears the pending fence.
+    admission: SemanticAdmissionSnapshot,
     embedder: Arc<dyn Embedder>,
     artifacts: Arc<Vec<SemanticIndexArtifact>>,
     quality_artifact: Option<SemanticIndexArtifact>,
@@ -2976,6 +3289,7 @@ struct SemanticSearchState {
     filter_maps: SemanticFilterMaps,
     roles: Option<HashSet<u8>>,
     query_cache: QueryCache,
+    title_search: Option<Arc<titles::TitleSearchContext>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -3030,6 +3344,18 @@ struct SemanticCandidateContext {
     artifacts: Arc<Vec<SemanticIndexArtifact>>,
     filter_maps: SemanticFilterMaps,
     roles: Option<HashSet<u8>>,
+}
+
+impl SemanticCandidateContext {
+    /// Physical rows safely bound distinct live messages, including a
+    /// main-empty shard whose records are all in its retained WAL.
+    fn physical_record_count(&self) -> usize {
+        self.artifacts.iter().fold(0usize, |total, artifact| {
+            total
+                .saturating_add(artifact.index().record_count())
+                .saturating_add(artifact.index().wal_record_count())
+        })
+    }
 }
 
 struct SemanticCandidateSearchRequest<'a> {
@@ -3175,7 +3501,17 @@ fn build_in_memory_two_tier_index(
         None
     };
 
-    Ok(Arc::new(FsInMemoryTwoTierIndex::new(fast, quality)))
+    match FsInMemoryTwoTierIndex::new(fast, quality) {
+        Ok(index) => Ok(Arc::new(index)),
+        Err(err) => {
+            tracing::debug!(
+                fast_path = %fast_path.display(),
+                error = %err,
+                "pair exact semantic artifacts failed"
+            );
+            Err(SemanticProgressiveUnavailableReason::ExactArtifactOpenFailed)
+        }
+    }
 }
 
 fn two_tier_index_supports_mode(
@@ -3456,6 +3792,14 @@ pub const WILDCARD_FALLBACK_SKIPPED_DISABLED: &str = "automatic_retry_disabled";
 /// longer than the automatic retry accepts.
 pub const WILDCARD_FALLBACK_SKIPPED_LONG_TERM: &str = "long_query_term";
 
+/// Automatic substring retries cannot preserve this query's indexed operands.
+pub const WILDCARD_FALLBACK_SKIPPED_QUERY_NORMALIZATION: &str = "query_normalization";
+
+/// `_meta.wildcard_fallback_skipped` value when the automatic retry ran out of
+/// Quill query fuel; the plain query's hits are returned
+/// (coding_agent_session_search-7hvlg).
+pub const WILDCARD_FALLBACK_SKIPPED_QUERY_FUEL_EXHAUSTED: &str = "query_fuel_exhausted";
+
 #[derive(Debug, Clone, Copy)]
 pub struct SearchClientOptions {
     pub enable_reload: bool,
@@ -3657,14 +4001,11 @@ fn cache_eviction_policy_from_env_value(value: Option<&str>) -> CacheEvictionPol
 #[derive(Clone)]
 struct CachedHit {
     hit: SearchHit,
-    lc_content: String,
-    lc_title: Option<String>,
-    bloom64: u64,
 }
 
 impl CachedHit {
     /// Approximate byte size of this cached hit (rough estimate for memory guardrails).
-    /// Includes `SearchHit` strings + lowercase copies + bloom filter.
+    /// Includes the `SearchHit` and its owned strings.
     fn approx_bytes(&self) -> usize {
         // Base struct overhead
         let base = std::mem::size_of::<Self>();
@@ -3687,10 +4028,7 @@ impl CachedHit {
                 .origin_host
                 .as_ref()
                 .map_or(0, std::string::String::len);
-        // Lowercase cache copies
-        let lc_strings =
-            self.lc_content.len() + self.lc_title.as_ref().map_or(0, std::string::String::len);
-        base + hit_strings + lc_strings
+        base + hit_strings
     }
 }
 
@@ -3961,6 +4299,10 @@ static FEDERATED_SEARCH_READERS: Lazy<RwLock<HashMap<String, Arc<Vec<FederatedIn
 #[derive(Default)]
 struct LexicalReaderSlot {
     index_path: Option<PathBuf>,
+    observes_index_privacy: bool,
+    /// A retained reader and its cached hits keep the epoch from admission.
+    /// Reopening the complete generation is the only way to renew it.
+    privacy: RwLock<Vec<PrivacySnapshot>>,
     current: RwLock<
         Option<(
             frankensearch::quill::QuillSearchIndex,
@@ -3976,9 +4318,13 @@ impl LexicalReaderSlot {
             frankensearch::quill::QuillSearchIndex,
             crate::search::quill_bridge::QuillCassFields,
         )>,
+        index_privacy: Option<PrivacySnapshot>,
+        database_privacy: Option<PrivacySnapshot>,
     ) -> Self {
         Self {
             index_path: Some(index_path),
+            observes_index_privacy: index_privacy.is_some(),
+            privacy: RwLock::new(index_privacy.into_iter().chain(database_privacy).collect()),
             current: RwLock::new(reader),
         }
     }
@@ -4236,29 +4582,27 @@ pub(crate) fn is_tool_invocation_noise(content: &str) -> bool {
     false
 }
 
-fn hit_content_for_noise_check(hit: &SearchHit) -> &str {
-    if hit.content.is_empty() {
-        &hit.snippet
-    } else {
-        &hit.content
-    }
-}
-
 fn hit_is_noise(hit: &SearchHit, query: &str) -> bool {
-    let content_to_check = hit_content_for_noise_check(hit);
-    // When both `content` and `snippet` are empty, it usually means the caller
-    // explicitly asked for a projection (`--fields minimal` / `summary`) that
-    // excludes both fields — NOT that the underlying row was empty. Treating
-    // the hit as noise in that case silently drops every real match and makes
-    // `cass search --fields minimal` return zero results even when matches
-    // exist (reality-check bead q6xf9). The noise classifier cannot make a
-    // correctness-preserving decision without text to inspect, so default to
-    // "not noise" in that case and let the hit through; downstream projection
-    // will apply the requested field subset.
-    if content_to_check.is_empty() {
+    // Materializers retain source text until the first reduction. A hit that
+    // has already been projected (for example a cached progressive lexical
+    // hit) has already passed that check. Never classify a rendered snippet:
+    // highlighting and fragment boundaries can turn useful text into an
+    // apparently malformed tool marker or an acknowledgement (GH #564).
+    if hit.content.is_empty() {
         return false;
     }
-    is_search_noise_text(content_to_check, query) || is_tool_invocation_noise(content_to_check)
+    is_search_noise_text(&hit.content, query) || is_tool_invocation_noise(&hit.content)
+}
+
+fn project_hit_content(mut hit: SearchHit, field_mask: FieldMask) -> SearchHit {
+    if !field_mask.needs_content() {
+        hit.content.clear();
+    } else if let Some(max_chars) = field_mask.preview_content_limit()
+        && let Some((end, _)) = hit.content.char_indices().nth(max_chars)
+    {
+        hit.content.truncate(end);
+    }
+    hit
 }
 
 fn snippet_from_content(content: &str) -> String {
@@ -4284,7 +4628,12 @@ pub(crate) fn deduplicate_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
     deduplicate_hits_with_query(hits, "")
 }
 
-pub(crate) fn deduplicate_hits_with_query(hits: Vec<SearchHit>, query: &str) -> Vec<SearchHit> {
+pub(crate) fn deduplicate_hits_with_query(mut hits: Vec<SearchHit>, query: &str) -> Vec<SearchHit> {
+    hits.retain(|hit| !hit_is_noise(hit, query));
+    deduplicate_admitted_hits(hits)
+}
+
+fn deduplicate_admitted_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
     // Key: (source_numeric_id, source_path_numeric_id, conversation_id-or-title,
     //       line_number, created_at, content_hash) -> index in deduped.
     // Include message-level identity so repeated identical content in the same
@@ -4311,10 +4660,6 @@ pub(crate) fn deduplicate_hits_with_query(hits: Vec<SearchHit>, query: &str) -> 
     let mut deduped: Vec<SearchHit> = Vec::new();
 
     for hit in hits {
-        if hit_is_noise(&hit, query) {
-            continue;
-        }
-
         // Include normalized source identity AND source_path in the key so different
         // sessions keep their results while local provenance drift still coalesces.
         let normalized_source_id = normalized_search_hit_source_id(&hit);
@@ -4383,17 +4728,26 @@ fn remote_source_filter_is_post_applied(filter: &SourceFilter) -> bool {
 /// and feature-gated conformance callers.
 fn postprocess_hits_page_core(
     hits: Vec<SearchHit>,
-    query: &str,
+    noise_query: Option<&str>,
     session_paths: &HashSet<String>,
     limit: usize,
     offset: usize,
+    field_mask: FieldMask,
 ) -> (usize, Vec<SearchHit>) {
-    let mut hits = deduplicate_hits_with_query(hits, query);
+    let mut hits = match noise_query {
+        Some(query) => deduplicate_hits_with_query(hits, query),
+        None => deduplicate_admitted_hits(hits),
+    };
     if !session_paths.is_empty() {
         hits.retain(|hit| session_paths.contains(&hit.source_path));
     }
     let available_hits = hits.len();
-    let paged_hits = hits.into_iter().skip(offset).take(limit).collect();
+    let paged_hits = hits
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|hit| project_hit_content(hit, field_mask))
+        .collect();
     (available_hits, paged_hits)
 }
 
@@ -4482,6 +4836,7 @@ impl SearchClient {
                 path: db_path.to_path_buf(),
                 reader: None,
                 federated_readers: None,
+                privacy: Ok(None),
             },
             Some(db_path),
             options,
@@ -4497,6 +4852,8 @@ impl SearchClient {
         db_path: Option<&Path>,
         options: SearchClientOptions,
     ) -> Result<Option<Self>> {
+        let privacy = PrivacySnapshot::for_index(index_path)?;
+        let database_privacy = db_path.map(PrivacySnapshot::for_database).transpose()?;
         let tantivy = crate::search::quill_bridge::open_cass_reader(index_path)
             .map(|reader| {
                 (
@@ -4523,15 +4880,20 @@ impl SearchClient {
             );
         }
 
-        Self::from_opened_lexical_index(
+        let outcome = Self::from_opened_lexical_index(
             crate::search::tantivy::OpenedLexicalIndex {
                 path: index_path.to_path_buf(),
                 reader: tantivy,
                 federated_readers,
+                privacy: Ok(Some(privacy)),
             },
             db_path,
             options,
-        )
+        );
+        if let Some(snapshot) = database_privacy {
+            snapshot.validate()?;
+        }
+        outcome
     }
 
     /// Consume the reader used by lexical admission without opening its path
@@ -4546,7 +4908,15 @@ impl SearchClient {
             path: index_path,
             reader: tantivy,
             federated_readers,
+            privacy,
         } = index;
+        let index_privacy = privacy?;
+        if let Some(snapshot) = &index_privacy {
+            snapshot.validate()?;
+        }
+        // The canonical connection remains lazy. Admit it before any fallback
+        // can open it, including clients with no readable lexical generation.
+        let database_privacy = db_path.map(PrivacySnapshot::for_database).transpose()?;
         let federated_readers =
             federated_readers
                 .filter(|readers| !readers.is_empty())
@@ -4598,7 +4968,7 @@ impl SearchClient {
         }
 
         Ok(Some(Self {
-            reader: LexicalReaderSlot::new(index_path, tantivy),
+            reader: LexicalReaderSlot::new(index_path, tantivy, index_privacy, database_privacy),
             sqlite: Mutex::new(None),
             sqlite_path,
             strict_read_only: options.strict_read_only,
@@ -4627,22 +4997,23 @@ impl SearchClient {
         if guard.is_none()
             && let Some(path) = &self.sqlite_path
         {
-            match open_search_hydration_sqlite(
+            let conn = open_search_hydration_sqlite(
                 path,
                 std::time::Duration::from_secs(1),
                 self.strict_read_only,
-            ) {
-                Ok(conn) => {
-                    *guard = Some(conn);
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        path = %path.display(),
-                        "readonly sqlite open failed for search client"
-                    );
-                }
-            }
+            )
+            .map_err(|error| {
+                // A configured archive that failed to open is not an absent
+                // optional backend. Keep the storage cause in the displayed
+                // message as well as the error chain: CLI callers generally
+                // render only the outermost error.
+                let context = format!(
+                    "opening configured search archive {} failed: {error}",
+                    path.display()
+                );
+                error.context(context)
+            })?;
+            *guard = Some(conn);
         }
 
         Ok(guard)
@@ -4656,69 +5027,83 @@ impl SearchClient {
         offset: usize,
         field_mask: FieldMask,
     ) -> Result<Vec<SearchHit>> {
-        // NFC-normalize early so every downstream consumer (Tantivy query
-        // builder, sanitizer, FTS5 fallback) sees consistent Unicode form
-        // matching the NFC-indexed content.
-        use unicode_normalization::UnicodeNormalization;
-        let query: String = query.nfc().collect();
-        let query: &str = &query;
+        let privacy = self.lexical_admission_snapshot()?;
+        let outcome = self.search_admitted(query, filters, limit, offset, field_mask);
+        Self::validate_lexical_privacy(&privacy)?;
+        outcome
+    }
+
+    fn search_admitted(
+        &self,
+        query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        field_mask: FieldMask,
+    ) -> Result<Vec<SearchHit>> {
+        // This is per-search diagnostics, never a sticky property of a reader.
+        self.record_lexical_degrade_reason(None);
+        // Keep the spelling that produced the indexed fragments and use it
+        // as the cache identity. NFC can change that sequence (ke + rlek into
+        // k + rlek), and can turn a discarded Kelvin sign into ASCII K.
+        // SQLite fallbacks and presentation keep their existing NFC transform.
         let sanitized = nfc_sanitize_query(query);
         let field_mask = effective_field_mask(field_mask);
+        // Only lexical readers provide a publication generation with which to
+        // invalidate results. A SQLite-only client can observe new canonical
+        // rows between calls and must query its archive again.
+        let can_use_cache = self.has_tantivy()
+            && field_mask.allows_cache()
+            && (field_mask.needs_content() || field_mask.wants_snippet());
+
+        // Admit the current generation before using either its cached results
+        // or its document count to size this request.
+        self.refresh_lexical_generation()?;
+
+        // Resolve an unlimited request against the generation just admitted,
+        // not the older reader's count from before the reload. SQLite-only
+        // clients have no lexical document count, so retain the shared result
+        // cap instead of mistaking an unavailable count for a one-hit archive.
         let limit = if limit == 0 {
-            self.total_docs().min(no_limit_result_cap()).max(1)
+            let cap = no_limit_result_cap();
+            if self.has_tantivy() {
+                self.total_docs().min(cap).max(1)
+            } else {
+                cap
+            }
         } else {
             limit
         };
-        let can_use_cache =
-            field_mask.allows_cache() && (field_mask.needs_content() || field_mask.wants_snippet());
 
-        // Invalidate prefix cache if the index has been updated since last search.
-        // This must happen BEFORE the cache check below to avoid serving stale results.
-        if let Some((reader, _)) = self.reader.get() {
-            // A reload may reopen a republished index, so track the reader
-            // that is current afterwards.
-            self.maybe_reload_reader(&reader)?;
-            if let Some((reader, _)) = self.reader.get() {
-                self.track_generation(reader.keeper_generation());
-            }
-        } else if let Some(readers) = self.federated_readers()
-            && let Some(signature) = self.maybe_reload_federated_readers(readers.as_ref())?
-        {
-            self.track_generation(signature);
-        }
-
-        // Fast path: reuse cached prefix when user is typing forward (offset 0 only).
-        // Only use cache for simple queries (no wildcards, no boolean operators) because
-        // the cache matching logic enforces strict prefix AND semantics which is incorrect
-        // for suffixes, substrings, OR, NOT, or phrases.
+        // A prior query's top-k is not the top-k of an extended query, even
+        // when every cached hit still matches: scores and omitted competitors
+        // can change. Reuse only the exact raw query and field projection.
+        // Prefixes remain useful solely as hints for posting-list prewarming.
+        let cache_epoch = self.reload_epoch.load(Ordering::SeqCst);
         if can_use_cache
             && offset == 0
             && !query.contains('*')
             && !fs_cass_has_boolean_operators(query)
         {
-            self.maybe_schedule_adaptive_query_prewarm(&sanitized, &filters);
-            if let Some(cached) = self.cached_prefix_hits(&sanitized, &filters) {
-                // Opt 2.4: Pre-compute lowercase query terms once, reuse for all hits
-                let query_terms = QueryTermsLower::from_query(&sanitized);
-                let mut filtered: Vec<SearchHit> = cached
-                    .into_iter()
-                    .filter(|h| hit_matches_query_cached_precomputed(h, &query_terms))
-                    .map(|c| c.hit.clone())
-                    .collect();
-                if filtered.len() >= limit {
-                    filtered.truncate(limit);
+            self.maybe_schedule_adaptive_query_prewarm(query, &filters, field_mask);
+            if let Some(cached) = self.cached_query_hits(query, &filters, field_mask) {
+                if cached.len() >= limit {
                     self.metrics.inc_cache_hits();
                     self.maybe_log_cache_metrics("hit");
                     if let Ok(mut tc) = self.last_tantivy_total_count.lock() {
                         *tc = None;
                     }
-                    return Ok(filtered);
+                    return Ok(cached
+                        .into_iter()
+                        .take(limit)
+                        .map(|cached| cached.hit)
+                        .collect());
                 }
                 // Cache had entries but not enough to satisfy limit - shortfall, not miss
                 self.metrics.inc_cache_shortfall();
                 self.maybe_log_cache_metrics("shortfall");
             } else {
-                // No cached prefix at all - this is the actual miss
+                // No result for this exact query and projection.
                 self.metrics.inc_cache_miss();
                 self.maybe_log_cache_metrics("miss");
             }
@@ -4748,16 +5133,21 @@ impl SearchClient {
             target_hits.saturating_mul(3)
         };
 
-        // Tantivy is the primary high-performance engine.
+        // Quill is the primary high-performance engine.
         if let Some((reader, fields)) = self.reader.get() {
             tracing::info!(
-                backend = "tantivy",
+                backend = "quill",
                 query = sanitized,
                 limit = initial_fetch_limit,
                 offset = 0,
                 "search_start"
             );
-            let (hits, tantivy_total_count) = self.search_tantivy(
+            let LexicalCandidates {
+                hits,
+                total_count: tantivy_total_count,
+                fetched_count: initial_hit_count,
+                window_saturated: initial_window_saturated,
+            } = self.search_tantivy(
                 &reader,
                 &fields,
                 query,
@@ -4770,17 +5160,24 @@ impl SearchClient {
             if let Ok(mut tc) = self.last_tantivy_total_count.lock() {
                 *tc = tantivy_total_count;
             }
-            if !hits.is_empty() {
-                let initial_hit_count = hits.len();
-                let page_hits = |raw_hits: Vec<SearchHit>| {
-                    self.postprocess_hits_page(raw_hits, &sanitized, &filters, limit, offset)
+            if initial_hit_count != 0 {
+                let page_hits = |admitted_hits: Vec<RankedLexicalHit>| {
+                    self.postprocess_hits_page(
+                        admitted_hits.into_iter().map(|ranked| ranked.hit).collect(),
+                        None,
+                        &filters,
+                        limit,
+                        offset,
+                        field_mask,
+                    )
                 };
 
                 let (mut deduped_len, mut paged_hits) = page_hits(hits);
 
                 let needs_retry = deduped_len < target_hits
-                    && initial_hit_count == initial_fetch_limit
+                    && initial_window_saturated
                     && initial_fetch_limit < fallback_fetch_limit;
+                let mut retry_budget_exhausted = false;
 
                 if needs_retry {
                     tracing::debug!(
@@ -4792,7 +5189,7 @@ impl SearchClient {
                         session_path_filter_active,
                         "retrying lexical fetch due to dedup or session-path shortfall"
                     );
-                    let (retry_hits, retry_total_count) = self.search_tantivy(
+                    let attempt = self.search_tantivy(
                         &reader,
                         &fields,
                         query,
@@ -4801,12 +5198,21 @@ impl SearchClient {
                         fallback_fetch_limit,
                         0,
                         field_mask,
-                    )?;
-                    if let Ok(mut tc) = self.last_tantivy_total_count.lock() {
-                        *tc = retry_total_count;
-                    }
-                    if !retry_hits.is_empty() {
-                        (deduped_len, paged_hits) = page_hits(retry_hits);
+                    );
+                    match self.settle_lexical_retry(attempt, paged_hits.len())? {
+                        Some(LexicalCandidates {
+                            hits: retry_hits,
+                            total_count: retry_total_count,
+                            ..
+                        }) => {
+                            if let Ok(mut tc) = self.last_tantivy_total_count.lock() {
+                                *tc = retry_total_count;
+                            }
+                            if !retry_hits.is_empty() {
+                                (deduped_len, paged_hits) = page_hits(retry_hits);
+                            }
+                        }
+                        None => retry_budget_exhausted = true,
                     }
                 }
 
@@ -4818,26 +5224,32 @@ impl SearchClient {
                     "lexical fetch complete"
                 );
 
-                if can_use_cache && offset == 0 {
-                    self.put_cache(&sanitized, &filters, &paged_hits);
+                // Never promote a budget-shortened page into a complete cache hit.
+                if can_use_cache && offset == 0 && !retry_budget_exhausted {
+                    self.put_cache(query, &filters, field_mask, cache_epoch, &paged_hits);
                 }
                 return Ok(paged_hits);
             }
             tracing::debug!(
                 query = sanitized,
-                "tantivy returned zero hits; skipping sqlite fallback because tantivy is authoritative when available"
+                "quill returned zero hits; skipping sqlite fallback because quill is authoritative when available"
             );
             return Ok(Vec::new());
         } else if let Some(readers) = self.federated_readers() {
             tracing::info!(
-                backend = "tantivy-federated",
+                backend = "quill-federated",
                 query = sanitized,
                 limit = initial_fetch_limit,
                 offset = 0,
                 shards = readers.len(),
                 "search_start"
             );
-            let (hits, tantivy_total_count) = self.search_tantivy_federated(
+            let LexicalCandidates {
+                hits,
+                total_count: tantivy_total_count,
+                fetched_count: initial_hit_count,
+                window_saturated: initial_window_saturated,
+            } = self.search_tantivy_federated(
                 readers.as_ref(),
                 query,
                 &sanitized,
@@ -4848,22 +5260,23 @@ impl SearchClient {
             if let Ok(mut tc) = self.last_tantivy_total_count.lock() {
                 *tc = tantivy_total_count;
             }
-            if !hits.is_empty() {
-                let initial_hit_count = hits.len();
-                let page_hits = |raw_hits: Vec<SearchHit>| {
-                    self.postprocess_hits_page(raw_hits, &sanitized, &filters, limit, offset)
+            if initial_hit_count != 0 {
+                let page_hits = |admitted_hits: Vec<RankedLexicalHit>| {
+                    self.postprocess_hits_page(
+                        admitted_hits.into_iter().map(|ranked| ranked.hit).collect(),
+                        None,
+                        &filters,
+                        limit,
+                        offset,
+                        field_mask,
+                    )
                 };
 
                 let (mut deduped_len, mut paged_hits) = page_hits(hits);
-                let expected_federated_capacity = initial_fetch_limit.saturating_mul(readers.len());
-                let federated_initial_capacity_reached = if session_path_filter_active {
-                    initial_hit_count >= initial_fetch_limit.min(expected_federated_capacity)
-                } else {
-                    initial_hit_count == expected_federated_capacity
-                };
                 let needs_retry = deduped_len < target_hits
-                    && federated_initial_capacity_reached
+                    && initial_window_saturated
                     && initial_fetch_limit < fallback_fetch_limit;
+                let mut retry_budget_exhausted = false;
 
                 if needs_retry {
                     tracing::debug!(
@@ -4876,19 +5289,28 @@ impl SearchClient {
                         session_path_filter_active,
                         "retrying federated lexical fetch due to dedup or session-path shortfall"
                     );
-                    let (retry_hits, retry_total_count) = self.search_tantivy_federated(
+                    let attempt = self.search_tantivy_federated(
                         readers.as_ref(),
                         query,
                         &sanitized,
                         filters.clone(),
                         fallback_fetch_limit,
                         field_mask,
-                    )?;
-                    if let Ok(mut tc) = self.last_tantivy_total_count.lock() {
-                        *tc = retry_total_count;
-                    }
-                    if !retry_hits.is_empty() {
-                        (deduped_len, paged_hits) = page_hits(retry_hits);
+                    );
+                    match self.settle_lexical_retry(attempt, paged_hits.len())? {
+                        Some(LexicalCandidates {
+                            hits: retry_hits,
+                            total_count: retry_total_count,
+                            ..
+                        }) => {
+                            if let Ok(mut tc) = self.last_tantivy_total_count.lock() {
+                                *tc = retry_total_count;
+                            }
+                            if !retry_hits.is_empty() {
+                                (deduped_len, paged_hits) = page_hits(retry_hits);
+                            }
+                        }
+                        None => retry_budget_exhausted = true,
                     }
                 }
 
@@ -4901,15 +5323,15 @@ impl SearchClient {
                     "federated lexical fetch complete"
                 );
 
-                if can_use_cache && offset == 0 {
-                    self.put_cache(&sanitized, &filters, &paged_hits);
+                if can_use_cache && offset == 0 && !retry_budget_exhausted {
+                    self.put_cache(query, &filters, field_mask, cache_epoch, &paged_hits);
                 }
                 return Ok(paged_hits);
             }
             tracing::debug!(
                 query = sanitized,
                 shards = readers.len(),
-                "federated tantivy returned zero hits; skipping sqlite fallback because tantivy is authoritative when available"
+                "federated quill returned zero hits; skipping sqlite fallback because quill is authoritative when available"
             );
             return Ok(Vec::new());
         }
@@ -4931,7 +5353,8 @@ impl SearchClient {
 
         if has_sqlite_backend {
             tracing::info!(
-                backend = "sqlite-fts5",
+                // This lane may use FTS5 or a source-table scan.
+                backend = "frankensqlite",
                 query = sanitized,
                 limit = fallback_fetch_limit,
                 offset = 0,
@@ -4947,11 +5370,17 @@ impl SearchClient {
                 0, // Always fetch from 0 for global dedup
                 field_mask,
             )?;
-            let (_, paged_hits) =
-                self.postprocess_hits_page(hits, &sanitized, &filters, limit, offset);
+            let (_, paged_hits) = self.postprocess_hits_page(
+                hits,
+                Some(&sanitized),
+                &filters,
+                limit,
+                offset,
+                field_mask,
+            );
 
             if can_use_cache && offset == 0 {
-                self.put_cache(&sanitized, &filters, &paged_hits);
+                self.put_cache(query, &filters, field_mask, cache_epoch, &paged_hits);
             }
             return Ok(paged_hits);
         }
@@ -4989,22 +5418,27 @@ impl SearchClient {
             bail!("semantic context requires at least one vector index");
         }
 
+        let admission =
+            SemanticAdmissionSnapshot::capture(self, &artifacts, quality_artifact.as_ref())?;
+        let capacity = NonZeroUsize::new(100).ok_or_else(|| anyhow!("invalid cache size"))?;
+        let query_cache = QueryCache::new(embedder.as_ref(), capacity)?;
+        let producer = query_cache.producer();
         for artifact in &artifacts {
             let index = artifact.index();
             let embedder_id = index.embedder_id();
             let dimension = index.dimension();
-            if embedder_id != embedder.id() {
+            if embedder_id != producer.id() {
                 bail!(
                     "embedder mismatch: index uses {}, embedder is {}",
                     embedder_id,
-                    embedder.id()
+                    producer.id()
                 );
             }
-            if dimension != embedder.dimension() {
+            if dimension != producer.dimension() {
                 bail!(
                     "embedder dimension mismatch: index uses {}, embedder is {}",
                     dimension,
-                    embedder.dimension()
+                    producer.dimension()
                 );
             }
         }
@@ -5014,14 +5448,19 @@ impl SearchClient {
         let fs_ann_unavailable = ann_shards::SemanticAnnShardSet::unavailable_reason(&artifacts);
         let artifacts = Arc::new(artifacts);
 
-        let capacity = NonZeroUsize::new(100).ok_or_else(|| anyhow!("invalid cache size"))?;
+        producer.validate(embedder.as_ref())?;
         let context_token = Arc::new(());
+        // Database checks must not hold the semantic mutex. Each query checks
+        // this same retained boundary again before using the new state.
+        admission.validate(self)?;
         let mut state_guard = self
             .semantic
             .lock()
             .map_err(|_| anyhow!("semantic lock poisoned"))?;
+        admission.validate_privacy()?;
         *state_guard = Some(SemanticSearchState {
             context_token,
+            admission,
             embedder,
             artifacts,
             quality_artifact,
@@ -5034,7 +5473,8 @@ impl SearchClient {
             progressive_context_unavailable: None,
             filter_maps,
             roles,
-            query_cache: QueryCache::new(embedder_id.as_str(), capacity),
+            query_cache,
+            title_search: None,
         });
         if shard_count > 1 {
             tracing::info!(
@@ -5066,9 +5506,28 @@ impl SearchClient {
             .is_some_and(|state| Arc::ptr_eq(&state.context_token, context_token)))
     }
 
+    /// A fresh request must retain the generation's original privacy epoch.
+    /// Capturing a newer epoch here would revive old vectors after forget
+    /// completes, including legacy vectors whose numeric row IDs can be reused.
+    fn semantic_admission_snapshot(&self) -> Result<SemanticAdmissionSnapshot> {
+        let retained = self
+            .semantic
+            .lock()
+            .map_err(|_| anyhow!("semantic lock poisoned"))?
+            .as_ref()
+            .map(|state| state.admission.clone());
+        if let Some(admission) = retained {
+            admission.validate(self)?;
+            return Ok(admission);
+        }
+        // Even an empty query or missing semantic context must respect a
+        // pending fence rather than becoming an apparent successful fallback.
+        SemanticAdmissionSnapshot::capture(self, &[], None)
+    }
+
     fn semantic_query_embedding(&self, canonical: &str) -> Result<SemanticQueryEmbedding> {
         loop {
-            let (embedder, context_token) = {
+            let (embedder, context_token, admission, producer, cached) = {
                 let mut guard = self
                     .semantic
                     .lock()
@@ -5076,24 +5535,26 @@ impl SearchClient {
                 let state = guard.as_mut().ok_or_else(|| {
                     anyhow!("semantic search unavailable (no embedder or vector index)")
                 })?;
-                if let Some(hit) = state
-                    .query_cache
-                    .get_cached(state.embedder.as_ref(), canonical)
-                {
-                    return Ok(SemanticQueryEmbedding {
-                        context_token: Arc::clone(&state.context_token),
-                        vector: hit,
-                    });
-                }
                 (
                     Arc::clone(&state.embedder),
                     Arc::clone(&state.context_token),
+                    state.admission.clone(),
+                    state.query_cache.producer(),
+                    state.query_cache.get_cached(canonical),
                 )
             };
 
-            let embedding = embedder
-                .embed_sync(canonical)
-                .map_err(|e| anyhow!("embedding failed: {e}"))?;
+            // Neither identity inspection nor inference holds the semantic
+            // mutex. A lazy/custom producer must not block unload or reload.
+            admission.validate(self)?;
+            let outcome = if let Some(hit) = cached {
+                producer.validate(embedder.as_ref()).map(|()| hit)
+            } else {
+                producer.embed(embedder.as_ref(), canonical)
+            };
+            // A provider error must not hide a concurrent privacy fence
+            // or cause retry against a newly admitted semantic context.
+            admission.validate(self)?;
 
             let mut guard = self
                 .semantic
@@ -5103,20 +5564,18 @@ impl SearchClient {
                 anyhow!("semantic search unavailable (no embedder or vector index)")
             })?;
             if !Arc::ptr_eq(&state.context_token, &context_token) {
+                // Even an old producer's error belongs to the superseded
+                // context. Retry against the newly admitted producer.
                 continue;
             }
-            if let Some(hit) = state
-                .query_cache
-                .get_cached(state.embedder.as_ref(), canonical)
-            {
+            let embedding = outcome?;
+            if let Some(hit) = state.query_cache.get_cached(canonical) {
                 return Ok(SemanticQueryEmbedding {
                     context_token,
                     vector: hit,
                 });
             }
-            state
-                .query_cache
-                .store(state.embedder.as_ref(), canonical, embedding.clone());
+            state.query_cache.store(canonical, embedding.clone());
             return Ok(SemanticQueryEmbedding {
                 context_token,
                 vector: embedding,
@@ -5137,6 +5596,13 @@ impl SearchClient {
                 let state = guard.as_mut().ok_or_else(|| {
                     anyhow!("semantic search unavailable (no embedder or vector index)")
                 })?;
+                if state.title_search.is_some() {
+                    state.in_memory_two_tier_unavailable.mark_unavailable(
+                        tier_mode,
+                        SemanticProgressiveUnavailableReason::TitleFusionRequiresSinglePass,
+                    );
+                    return Ok(None);
+                }
                 let fast_owner_backed = state
                     .artifacts
                     .iter()
@@ -5409,12 +5875,14 @@ impl SearchClient {
                 if hit.score > entry.score {
                     entry.score = hit.score;
                     entry.chunk_idx = parsed.chunk_idx;
+                    entry.identity = Some(parsed);
                 }
             })
             .or_insert(VectorSearchResult {
                 message_id: parsed.message_id,
                 chunk_idx: parsed.chunk_idx,
                 score: hit.score,
+                identity: Some(parsed),
             });
     }
 
@@ -5427,6 +5895,25 @@ impl SearchClient {
         fetch_limit: usize,
         fs_filter: Option<&dyn FsSearchFilter>,
     ) -> Result<(Vec<VectorSearchResult>, SemanticCandidateRetryState)> {
+        Self::search_exact_semantic_indexes_with_refinement(
+            context,
+            embedding,
+            fetch_limit,
+            fs_filter,
+            true,
+        )
+    }
+
+    // Keep the incumbent for unsupported no-WAL widths and same-invocation
+    // comparisons. The pinned backend repairs WAL-shadowed raw windows itself;
+    // a retained delta alone is not a reason to bypass its proven first window.
+    fn search_exact_semantic_indexes_with_refinement(
+        context: &SemanticCandidateContext,
+        embedding: &[f32],
+        fetch_limit: usize,
+        fs_filter: Option<&dyn FsSearchFilter>,
+        streaming: bool,
+    ) -> Result<(Vec<VectorSearchResult>, SemanticCandidateRetryState)> {
         let (initial, retry) = Self::search_exact_semantic_indexes_initial_window(
             context,
             embedding,
@@ -5436,12 +5923,25 @@ impl SearchClient {
         if !retry.exact_window_may_omit_competitor {
             return Ok((initial, retry));
         }
-        let record_count = context.artifacts.iter().fold(0usize, |total, artifact| {
-            total
-                .saturating_add(artifact.index().record_count())
-                .saturating_add(artifact.index().wal_record_count())
-        });
+        let record_count = context.physical_record_count();
         let return_limit = Self::semantic_exact_candidate_limit(fetch_limit, record_count);
+        if streaming
+            && let Some(hits) = message_stream::try_collect_retained_messages(
+                &context.artifacts,
+                embedding,
+                return_limit,
+                fs_filter,
+            )?
+        {
+            let has_more_candidates = hits.len() >= return_limit && return_limit < record_count;
+            return Ok((
+                hits,
+                SemanticCandidateRetryState {
+                    has_more_candidates,
+                    exact_window_may_omit_competitor: false,
+                },
+            ));
+        }
         let mut refills_left = message_topk::MAX_EXACT_MESSAGE_REFILLS;
         let mut rounds = 0usize;
         let mut best_by_message = HashMap::<u64, VectorSearchResult>::new();
@@ -5482,6 +5982,7 @@ impl SearchClient {
                                 message_id: parsed.message_id,
                                 chunk_idx: parsed.chunk_idx,
                                 score: hit.score,
+                                identity: Some(parsed),
                             })
                         })
                         .collect::<Result<Vec<_>>>()
@@ -5500,6 +6001,7 @@ impl SearchClient {
                         if hit.score.total_cmp(&best.score).is_gt() {
                             best.score = hit.score;
                             best.chunk_idx = hit.chunk_idx;
+                            best.identity = hit.identity;
                         }
                     })
                     .or_insert(hit);
@@ -5788,6 +6290,11 @@ impl SearchClient {
                 let state = guard.as_mut().ok_or_else(|| {
                     anyhow!("semantic search unavailable (no embedder or vector index)")
                 })?;
+                if state.title_search.is_some() {
+                    state.progressive_context_unavailable =
+                        Some(SemanticProgressiveUnavailableReason::TitleFusionRequiresSinglePass);
+                    return Ok(None);
+                }
                 let owner_backed = state
                     .artifacts
                     .iter()
@@ -6277,12 +6784,14 @@ impl SearchClient {
                     if hit.score > entry.score {
                         entry.score = hit.score;
                         entry.chunk_idx = parsed.chunk_idx;
+                        entry.identity = Some(parsed);
                     }
                 })
                 .or_insert(VectorSearchResult {
                     message_id: parsed.message_id,
                     chunk_idx: parsed.chunk_idx,
                     score: hit.score,
+                    identity: Some(parsed),
                 });
         }
         let mut collapsed: Vec<VectorSearchResult> = best_by_message.into_values().collect();
@@ -6438,11 +6947,6 @@ impl SearchClient {
                 } else {
                     String::new()
                 };
-                let content = if field_mask.needs_content() {
-                    message.full_content.clone()
-                } else {
-                    String::new()
-                };
                 let content_hash = stable_hit_hash(
                     &message.full_content,
                     &conversation.source_path,
@@ -6466,7 +6970,7 @@ impl SearchClient {
                         String::new()
                     },
                     snippet,
-                    content,
+                    content: message.full_content,
                     content_hash,
                     conversation_id: Some(message.conversation_id),
                     score: 0.0,
@@ -6507,7 +7011,16 @@ impl SearchClient {
         results: &[VectorSearchResult],
         field_mask: FieldMask,
     ) -> Result<Vec<(u64, SearchHit)>> {
-        if results.is_empty() {
+        self.hydrate_semantic_hits_with_authority(results, field_mask, None)
+    }
+
+    fn hydrate_semantic_hits_with_authority(
+        &self,
+        results: &[VectorSearchResult],
+        field_mask: FieldMask,
+        authority: Option<&crate::storage::sqlite::SemanticArchiveState>,
+    ) -> Result<Vec<(u64, SearchHit)>> {
+        if results.is_empty() && authority.is_none() {
             return Ok(Vec::new());
         }
         let candidates = results
@@ -6521,7 +7034,13 @@ impl SearchClient {
         let conn = sqlite_guard
             .as_ref()
             .ok_or_else(|| anyhow!("semantic search requires database connection"))?;
+        if authority.is_some() {
+            conn.verify_canonical_archive()?;
+        }
         let mut transaction = SearchReadTransaction::begin(conn)?;
+        if let Some(authority) = authority {
+            admission::validate_legacy_authority(&transaction, authority)?;
+        }
         let hits = self.hydrate_ranked_message_hits_in_transaction(
             &transaction,
             &candidates,
@@ -6529,6 +7048,9 @@ impl SearchClient {
             MatchType::Exact,
         )?;
         transaction.rollback()?;
+        if authority.is_some() {
+            conn.verify_canonical_archive()?;
+        }
         Ok(hits)
     }
 
@@ -6568,11 +7090,13 @@ impl SearchClient {
                 message_id: result.message_id,
                 chunk_idx: result.chunk_idx,
                 score: result.score,
+                identity: result.identity,
             })
             .collect();
         let mut hydrated_by_id: HashMap<u64, SearchHit> = self
             .hydrate_semantic_hits_with_ids(&missing, ctx.field_mask)?
             .into_iter()
+            .filter(|(_, hit)| !hit_is_noise(hit, ctx.query))
             .collect();
 
         let mut hydrated: Vec<(u64, SearchHit)> = Vec::with_capacity(collapsed.len());
@@ -6594,7 +7118,17 @@ impl SearchClient {
         }
 
         let mut hits: Vec<SearchHit> = hydrated.into_iter().map(|(_, hit)| hit).collect();
-        (_, hits) = self.postprocess_hits_page(hits, ctx.query, ctx.filters, ctx.limit, 0);
+        if remote_source_filter_is_post_applied(&ctx.filters.source_filter) {
+            hits.retain(|hit| hit.origin_kind != crate::sources::provenance::LOCAL_SOURCE_ID);
+        }
+        (_, hits) = postprocess_hits_page_core(
+            hits,
+            None,
+            &ctx.filters.session_paths,
+            ctx.limit,
+            0,
+            ctx.field_mask,
+        );
 
         let (wildcard_fallback, suggestions) = ctx
             .lexical_cache
@@ -6616,6 +7150,7 @@ impl SearchClient {
             ann_stats: None,
             ann_unavailable_reason: None,
             total_count: None,
+            title_search: None,
         })
     }
 
@@ -6658,9 +7193,11 @@ impl SearchClient {
             SearchMode::Semantic | SearchMode::Hybrid => {}
         }
 
+        let admission = self.semantic_admission_snapshot()?;
+        let context_result = self.progressive_context();
+        admission.validate(self)?;
         let progressive_context = {
-            self.progressive_context()?
-                .ok_or_else(|| anyhow!("progressive two-tier context unavailable"))?
+            context_result?.ok_or_else(|| anyhow!("progressive two-tier context unavailable"))?
         };
         let progressive_context_token = Arc::clone(&progressive_context.context_token);
 
@@ -6803,6 +7340,7 @@ impl SearchClient {
                         })
                     }
                 };
+                let event_result = admission.validate(&phase_client).and(event_result);
 
                 match event_result {
                     Ok(event) => on_event(event),
@@ -6814,6 +7352,7 @@ impl SearchClient {
             })
             .await;
 
+        admission.validate(self)?;
         if let Some(err) = phase_error {
             return Err(err);
         }
@@ -6862,12 +7401,166 @@ impl SearchClient {
         Vec<SearchHit>,
         Option<crate::search::ann_index::AnnSearchStats>,
     )> {
+        self.search_semantic_with_tier_and_coverage(
+            query,
+            filters,
+            limit,
+            offset,
+            field_mask,
+            approximate,
+            tier_mode,
+        )
+        .map(|(hits, stats, _)| (hits, stats))
+    }
+
+    /// Search and return the coverage observed by this request's canonical
+    /// hydration snapshot. The receipt is never read from shared last-query state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_semantic_with_tier_and_coverage(
+        &self,
+        query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        field_mask: FieldMask,
+        approximate: bool,
+        tier_mode: SemanticTierMode,
+    ) -> Result<SemanticSearchWithCoverage> {
+        let result = self.search_semantic_with_metadata(
+            query,
+            filters,
+            limit,
+            offset,
+            field_mask,
+            approximate,
+            tier_mode,
+        )?;
+        Ok((result.hits, result.ann_stats, result.coverage))
+    }
+
+    /// Return the metadata of the exact title/body execution, without a shared
+    /// last-query slot that another caller could overwrite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_semantic_with_metadata(
+        &self,
+        query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        field_mask: FieldMask,
+        approximate: bool,
+        tier_mode: SemanticTierMode,
+    ) -> Result<SemanticSearchOutcome> {
+        // A certified vector generation proves candidate identity, not reader
+        // admission across forget. Retain the context's original epoch rather
+        // than renewing its authority after repair.
+        let admission = self.semantic_admission_snapshot()?;
+        let result = self.search_semantic_page_with_metadata(
+            query,
+            filters,
+            limit,
+            offset,
+            field_mask,
+            approximate,
+            tier_mode,
+        );
+        // Validate success, empty pages and errors alike. Privacy failures
+        // must remain typed refusals before callers consider fallback.
+        admission.validate(self)?;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_semantic_page_with_metadata(
+        &self,
+        query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        field_mask: FieldMask,
+        approximate: bool,
+        tier_mode: SemanticTierMode,
+    ) -> Result<SemanticSearchOutcome> {
+        let titles = self
+            .semantic
+            .lock()
+            .map_err(|_| anyhow!("semantic lock poisoned"))?
+            .as_ref()
+            .and_then(|state| state.title_search.clone());
+        if let Some(titles) = titles
+            && !canonicalize_for_embedding(query).trim().is_empty()
+        {
+            return self.search_with_titles(
+                &titles,
+                query,
+                filters,
+                limit,
+                offset,
+                field_mask,
+                approximate,
+                tier_mode,
+            );
+        }
+        let (hits, ann_stats, coverage) = self.search_semantic_body_with_coverage(
+            query,
+            filters,
+            limit,
+            offset,
+            field_mask,
+            approximate,
+            tier_mode,
+        )?;
+        Ok(SemanticSearchOutcome {
+            hits,
+            ann_stats,
+            coverage,
+            titles: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_semantic_body_with_coverage(
+        &self,
+        query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        field_mask: FieldMask,
+        approximate: bool,
+        tier_mode: SemanticTierMode,
+    ) -> Result<SemanticSearchWithCoverage> {
         let field_mask = effective_field_mask(field_mask);
         let canonical = canonicalize_for_embedding(query);
         if canonical.trim().is_empty() {
-            return Ok((Vec::new(), None));
+            let retained = {
+                let guard = self
+                    .semantic
+                    .lock()
+                    .map_err(|_| anyhow!("semantic lock poisoned"))?;
+                if let Some(state) = guard.as_ref()
+                    && state
+                        .artifacts
+                        .iter()
+                        .any(|artifact| artifact.coverage_certificate().is_some())
+                    && state.artifacts.len() != 1
+                {
+                    bail!("certified semantic serving requires one retained generation");
+                }
+                guard
+                    .as_ref()
+                    .and_then(|state| state.artifacts.first())
+                    .filter(|artifact| artifact.coverage_certificate().is_some())
+                    .cloned()
+            };
+            let coverage = if let Some(artifact) = retained {
+                self.hydrate_semantic_hits_at_generation(&[], field_mask, Some(&artifact))?
+                    .1
+            } else {
+                None
+            };
+            return Ok((Vec::new(), None, coverage));
         }
-        loop {
+        'generation: loop {
             let (
                 embedding,
                 candidate_context,
@@ -6941,67 +7634,40 @@ impl SearchClient {
                 );
             };
 
-            // A semantic-only client deliberately has no lexical reader. Use
-            // this admitted vector generation for an unlimited request's cap,
-            // rather than silently truncating it to one lexical document.
+            // Bound candidate work using the same retained artifacts that
+            // the engine will query, including WAL rows across all shards.
+            let physical_limit = candidate_context.physical_record_count().max(1);
             let limit = if limit == 0 {
-                candidate_context
-                    .artifacts
-                    .iter()
-                    .fold(0usize, |count, artifact| {
-                        count.saturating_add(artifact.index().record_count())
-                    })
-                    .min(no_limit_result_cap())
-                    .max(1)
+                physical_limit.min(no_limit_result_cap())
             } else {
                 limit
             };
             let target_hits = limit.saturating_add(offset);
-            let initial_fetch_limit = target_hits;
-            let fallback_fetch_limit = target_hits.saturating_mul(3);
-            let finalize_hits =
-                |results: &[VectorSearchResult]| -> Result<(usize, Vec<SearchHit>)> {
-                    let hits = self.hydrate_semantic_hits(results, field_mask)?;
-                    Ok(self.postprocess_hits_page(hits, query, &filters, limit, offset))
-                };
-
-            let (results, retry_state, mut ann_stats) = self.search_semantic_candidates(
-                &candidate_context,
-                &embedding,
-                &filters,
-                SemanticCandidateSearchRequest {
-                    fetch_limit: initial_fetch_limit,
-                    approximate: effective_approximate,
-                    tier_mode: effective_tier_mode,
-                    in_memory_two_tier_index: in_memory_two_tier_index.as_ref(),
-                    ann_index: ann_index.as_ref(),
-                },
-            )?;
-            if !self.semantic_context_matches(&context_token)? {
-                tracing::debug!("semantic context changed during candidate search; retrying");
-                continue;
+            let certified = candidate_context
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.coverage_certificate().is_some());
+            if certified && candidate_context.artifacts.len() != 1 {
+                bail!("certified semantic serving requires one retained generation");
             }
-            let (mut available_hits, mut paged_hits) = finalize_hits(&results)?;
-
-            let needs_retry = initial_fetch_limit < fallback_fetch_limit
-                && ((available_hits < target_hits && retry_state.has_more_candidates)
-                    || retry_state.exact_window_may_omit_competitor);
-
-            if needs_retry {
-                tracing::debug!(
-                    query = canonical,
-                    target_hits,
-                    available_hits,
-                    initial_fetch_limit,
-                    fallback_fetch_limit,
-                    "retrying semantic fetch due to candidate-window shortfall"
-                );
-                let (retry_results, _, retry_ann_stats) = self.search_semantic_candidates(
+            let retained = candidate_context.artifacts.first();
+            let maximum_fetch = if certified {
+                target_hits.saturating_mul(3).max(4096)
+            } else {
+                target_hits.saturating_mul(3)
+            }
+            .min(physical_limit);
+            let mut fetch_limit = target_hits.min(physical_limit);
+            loop {
+                if let Some(artifact) = retained {
+                    artifact.verify_coverage_file()?;
+                }
+                let (results, retry_state, ann_stats) = self.search_semantic_candidates(
                     &candidate_context,
                     &embedding,
                     &filters,
                     SemanticCandidateSearchRequest {
-                        fetch_limit: fallback_fetch_limit,
+                        fetch_limit,
                         approximate: effective_approximate,
                         tier_mode: effective_tier_mode,
                         in_memory_two_tier_index: in_memory_two_tier_index.as_ref(),
@@ -7009,32 +7675,46 @@ impl SearchClient {
                     },
                 )?;
                 if !self.semantic_context_matches(&context_token)? {
-                    tracing::debug!("semantic context changed during retry fetch; retrying");
+                    tracing::debug!("semantic context changed during candidate search; retrying");
+                    continue 'generation;
+                }
+                let (hydrated, mut coverage) =
+                    self.hydrate_semantic_hits_at_generation(&results, field_mask, retained)?;
+                let hits = hydrated.into_iter().map(|(_, hit)| hit).collect();
+                let (available_hits, paged_hits) = self.postprocess_hits_page(
+                    hits,
+                    Some(query),
+                    &filters,
+                    limit,
+                    offset,
+                    field_mask,
+                );
+                let needs_more = (available_hits < target_hits && retry_state.has_more_candidates)
+                    || retry_state.exact_window_may_omit_competitor;
+                if needs_more && fetch_limit < maximum_fetch {
+                    fetch_limit = if certified {
+                        fetch_limit
+                            .saturating_mul(2)
+                            .max(fetch_limit.saturating_add(1))
+                            .min(maximum_fetch)
+                    } else {
+                        maximum_fetch
+                    };
                     continue;
                 }
-                (available_hits, paged_hits) = finalize_hits(&retry_results)?;
-                ann_stats = retry_ann_stats;
+                if let Some(coverage) = &mut coverage {
+                    coverage.candidate_window_limited = needs_more;
+                }
+                tracing::trace!(
+                    query = canonical,
+                    target_hits,
+                    available_hits,
+                    returned = paged_hits.len(),
+                    "semantic fetch complete"
+                );
+                return Ok((paged_hits, ann_stats, coverage));
             }
-
-            tracing::trace!(
-                query = canonical,
-                target_hits,
-                available_hits,
-                returned = paged_hits.len(),
-                "semantic fetch complete"
-            );
-
-            return Ok((paged_hits, ann_stats));
         }
-    }
-
-    fn hydrate_semantic_hits(
-        &self,
-        results: &[VectorSearchResult],
-        field_mask: FieldMask,
-    ) -> Result<Vec<SearchHit>> {
-        self.hydrate_semantic_hits_with_ids(results, field_mask)
-            .map(|rows| rows.into_iter().map(|(_, hit)| hit).collect())
     }
 
     /// Project an engine-ranked candidate stream through the production CASS
@@ -7057,6 +7737,19 @@ impl SearchClient {
     /// streams and a wrapped hydration error for SQLite failures.
     #[cfg(any(test, feature = "cass-layer-b-conformance"))]
     pub fn project_cass_lexical_layer_b_page(
+        &self,
+        request: CassLexicalLayerBRequest<'_>,
+    ) -> std::result::Result<CassLexicalLayerBPage, CassLexicalLayerBError> {
+        let privacy = self
+            .lexical_admission_snapshot()
+            .map_err(CassLexicalLayerBError::Hydration)?;
+        let outcome = self.project_cass_lexical_layer_b_page_admitted(request);
+        Self::validate_lexical_privacy(&privacy).map_err(CassLexicalLayerBError::Hydration)?;
+        outcome
+    }
+
+    #[cfg(any(test, feature = "cass-layer-b-conformance"))]
+    fn project_cass_lexical_layer_b_page_admitted(
         &self,
         request: CassLexicalLayerBRequest<'_>,
     ) -> std::result::Result<CassLexicalLayerBPage, CassLexicalLayerBError> {
@@ -7271,10 +7964,11 @@ impl SearchClient {
         let hydrated_candidate_count = hydrated.len();
         let (available_hits, hits) = postprocess_hits_page_core(
             hydrated.into_iter().map(|(_, hit)| hit).collect(),
-            &sanitized_query,
+            Some(&sanitized_query),
             request.session_paths,
             request.limit,
             request.offset,
+            request.field_mask,
         );
         let hits = hits
             .into_iter()
@@ -7308,18 +8002,27 @@ impl SearchClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn postprocess_hits_page(
         &self,
         mut hits: Vec<SearchHit>,
-        query: &str,
+        noise_query: Option<&str>,
         filters: &SearchFilters,
         limit: usize,
         offset: usize,
+        field_mask: FieldMask,
     ) -> (usize, Vec<SearchHit>) {
         if remote_source_filter_is_post_applied(&filters.source_filter) {
             hits.retain(|hit| hit.origin_kind != crate::sources::provenance::LOCAL_SOURCE_ID);
         }
-        postprocess_hits_page_core(hits, query, &filters.session_paths, limit, offset)
+        postprocess_hits_page_core(
+            hits,
+            noise_query,
+            &filters.session_paths,
+            limit,
+            offset,
+            field_mask,
+        )
     }
 
     /// Search with automatic wildcard fallback for sparse results.
@@ -7334,9 +8037,31 @@ impl SearchClient {
         sparse_threshold: usize,
         field_mask: FieldMask,
     ) -> Result<SearchResult> {
+        let privacy = self.lexical_admission_snapshot()?;
+        let outcome = self.search_with_fallback_admitted(
+            query,
+            filters,
+            limit,
+            offset,
+            sparse_threshold,
+            field_mask,
+        );
+        Self::validate_lexical_privacy(&privacy)?;
+        outcome
+    }
+
+    fn search_with_fallback_admitted(
+        &self,
+        query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        sparse_threshold: usize,
+        field_mask: FieldMask,
+    ) -> Result<SearchResult> {
         self.record_wildcard_fallback_skip(None);
         // First, try the normal search
-        let hits = self.search(query, filters.clone(), limit, offset, field_mask)?;
+        let hits = self.search_admitted(query, filters.clone(), limit, offset, field_mask)?;
         let baseline_stats = self.cache_stats();
         // Capture the exact Tantivy total when the query path could collect it cheaply.
         let tantivy_total = self
@@ -7344,6 +8069,24 @@ impl SearchClient {
             .lock()
             .ok()
             .and_then(|guard| *guard);
+
+        if self.lexical_degrade_reason() == Some(LEXICAL_RETRY_QUERY_FUEL_EXHAUSTED) {
+            // A larger native fetch already spent its budget. Do not turn its
+            // retained short page into another automatic dictionary expansion.
+            self.record_wildcard_fallback_skip(Some(
+                WILDCARD_FALLBACK_SKIPPED_QUERY_FUEL_EXHAUSTED,
+            ));
+            return Ok(SearchResult {
+                hits,
+                wildcard_fallback: false,
+                cache_stats: baseline_stats,
+                suggestions: Vec::new(),
+                ann_stats: None,
+                ann_unavailable_reason: None,
+                total_count: None,
+                title_search: None,
+            });
+        }
 
         // Check if we should try wildcard fallback
         let query_has_wildcards = query.contains('*');
@@ -7398,6 +8141,7 @@ impl SearchClient {
                 ann_stats: None,
                 ann_unavailable_reason: None,
                 total_count: tantivy_total,
+                title_search: None,
             });
         }
 
@@ -7416,6 +8160,29 @@ impl SearchClient {
                 ann_stats: None,
                 ann_unavailable_reason: None,
                 total_count: tantivy_total,
+                title_search: None,
+            });
+        }
+
+        // Substring wildcards cannot preserve an analyzed word's fragment
+        // boundaries. The same admission also prevents an empty/unsupported
+        // operand from becoming a broad wildcard retry.
+        if !indexed_terms::allows_automatic_wildcard(query) {
+            self.record_wildcard_fallback_skip(Some(WILDCARD_FALLBACK_SKIPPED_QUERY_NORMALIZATION));
+            let suggestions = if hits.is_empty() {
+                self.generate_suggestions(query, &filters)
+            } else {
+                Vec::new()
+            };
+            return Ok(SearchResult {
+                hits,
+                wildcard_fallback: false,
+                cache_stats: baseline_stats,
+                suggestions,
+                ann_stats: None,
+                ann_unavailable_reason: None,
+                total_count: tantivy_total,
+                title_search: None,
             });
         }
 
@@ -7434,7 +8201,49 @@ impl SearchClient {
         );
 
         let mut fallback_hits =
-            self.search(&wildcard_query, filters.clone(), limit, offset, field_mask)?;
+            match self.search_admitted(&wildcard_query, filters.clone(), limit, offset, field_mask)
+            {
+                Ok(fallback_hits) => fallback_hits,
+                // The retry only refines a search that already succeeded. A
+                // `*term*` dictionary walk can exhaust the query fuel the plain
+                // query fit in (GH #518); that refusal must not discard the
+                // plain query's hits (coding_agent_session_search-7hvlg).
+                // Other failures still fail the search.
+                Err(error) if crate::search::quill_bridge::is_query_fuel_exhausted(&error) => {
+                    tracing::warn!(
+                        original_query = query,
+                        wildcard_query,
+                        original_count = hits.len(),
+                        error = %format_args!("{error:#}"),
+                        "wildcard_fallback ran out of query fuel; returning the original results"
+                    );
+                    self.record_wildcard_fallback_skip(Some(
+                        WILDCARD_FALLBACK_SKIPPED_QUERY_FUEL_EXHAUSTED,
+                    ));
+                    // The original page, not the unsuccessful wildcard request,
+                    // owns the diagnostics exposed with this response.
+                    self.record_lexical_degrade_reason(None);
+                    if let Ok(mut total) = self.last_tantivy_total_count.lock() {
+                        *total = tantivy_total;
+                    }
+                    let suggestions = if hits.is_empty() {
+                        self.generate_suggestions(query, &filters)
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(SearchResult {
+                        hits,
+                        wildcard_fallback: false,
+                        cache_stats: baseline_stats,
+                        suggestions,
+                        ann_stats: None,
+                        ann_unavailable_reason: None,
+                        total_count: tantivy_total,
+                        title_search: None,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
         let fallback_stats = self.cache_stats();
         // Re-capture total_count after wildcard search (may have changed)
         let fallback_tantivy_total = self
@@ -7463,9 +8272,15 @@ impl SearchClient {
                 ann_stats: None,
                 ann_unavailable_reason: None,
                 total_count: fallback_tantivy_total,
+                title_search: None,
             })
         } else {
-            // Keep original results even if sparse
+            // Keep original results even if sparse. A shorter wildcard page
+            // must not leave its retry-refusal metadata on the selected page.
+            self.record_lexical_degrade_reason(None);
+            if let Ok(mut total) = self.last_tantivy_total_count.lock() {
+                *total = tantivy_total;
+            }
             // Generate suggestions if zero hits
             let suggestions = if hits.is_empty() {
                 self.generate_suggestions(query, &filters)
@@ -7480,6 +8295,7 @@ impl SearchClient {
                 ann_stats: None,
                 ann_unavailable_reason: None,
                 total_count: tantivy_total,
+                title_search: None,
             })
         }
     }
@@ -7525,39 +8341,130 @@ impl SearchClient {
         approximate: bool,
         semantic_tier_mode: SemanticTierMode,
     ) -> Result<SearchResult> {
+        self.search_hybrid_with_tier_and_coverage(
+            lexical_query,
+            semantic_query,
+            filters,
+            limit,
+            offset,
+            sparse_threshold,
+            field_mask,
+            approximate,
+            semantic_tier_mode,
+        )
+        .map(|(result, _)| result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hybrid_with_coverage(
+        &self,
+        lexical_query: &str,
+        semantic_query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        sparse_threshold: usize,
+        field_mask: FieldMask,
+        approximate: bool,
+    ) -> Result<(SearchResult, Option<SemanticCoverageSnapshot>)> {
+        self.search_hybrid_with_tier_and_coverage(
+            lexical_query,
+            semantic_query,
+            filters,
+            limit,
+            offset,
+            sparse_threshold,
+            field_mask,
+            approximate,
+            SemanticTierMode::Single,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hybrid_with_tier_and_coverage(
+        &self,
+        lexical_query: &str,
+        semantic_query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        sparse_threshold: usize,
+        field_mask: FieldMask,
+        approximate: bool,
+        semantic_tier_mode: SemanticTierMode,
+    ) -> Result<(SearchResult, Option<SemanticCoverageSnapshot>)> {
+        // Bind both legs to the original admission. Neither forget repair nor
+        // a reidentity rebuild/context reload between the two legs can renew
+        // the authority of lexical hits already collected by this request.
+        // A purely lexical request does not depend on an attached semantic
+        // generation, but still observes its own current privacy fence.
+        let lexical_privacy = self.lexical_admission_snapshot()?;
+        let admission = if semantic_query.trim().is_empty() {
+            SemanticAdmissionSnapshot::capture(self, &[], None)?
+        } else {
+            self.semantic_admission_snapshot()?
+        };
+        let result = self.search_hybrid_page(
+            lexical_query,
+            semantic_query,
+            filters,
+            limit,
+            offset,
+            sparse_threshold,
+            field_mask,
+            approximate,
+            semantic_tier_mode,
+        );
+        // Validate error paths too, preserving typed privacy refusals before
+        // outer callers consider lexical fallback. This is a fresh canonical
+        // snapshot after all hydration transactions have ended.
+        Self::validate_lexical_privacy(&lexical_privacy)?;
+        admission.validate(self)?;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_hybrid_page(
+        &self,
+        lexical_query: &str,
+        semantic_query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        offset: usize,
+        sparse_threshold: usize,
+        field_mask: FieldMask,
+        approximate: bool,
+        semantic_tier_mode: SemanticTierMode,
+    ) -> Result<(SearchResult, Option<SemanticCoverageSnapshot>)> {
+        if semantic_query.trim().is_empty() {
+            return self
+                .search_with_fallback(
+                    lexical_query,
+                    filters,
+                    limit,
+                    offset,
+                    sparse_threshold,
+                    field_mask,
+                )
+                .map(|result| (result, None));
+        }
+
+        self.refresh_lexical_generation()?;
         let requested_limit = limit;
-        let total_docs = self.total_docs().max(1);
+        // Independent publications may cover different messages. A smaller
+        // lexical generation cannot bound the fused output or semantic leg.
+        let lexical_docs = if self.has_tantivy() {
+            self.total_docs()
+        } else {
+            no_limit_result_cap()
+        };
         let limit = if requested_limit == 0 {
-            total_docs.min(no_limit_result_cap()).max(1)
+            no_limit_result_cap()
         } else {
             requested_limit
         };
-        let fetch = limit.saturating_add(offset);
-        if fetch == 0 {
-            return Ok(SearchResult {
-                hits: Vec::new(),
-                wildcard_fallback: false,
-                cache_stats: self.cache_stats(),
-                suggestions: Vec::new(),
-                ann_stats: None,
-                ann_unavailable_reason: None,
-                total_count: None,
-            });
-        }
-
-        if semantic_query.trim().is_empty() {
-            return self.search_with_fallback(
-                lexical_query,
-                filters,
-                limit,
-                offset,
-                sparse_threshold,
-                field_mask,
-            );
-        }
-
         let budget =
-            hybrid_candidate_budget(semantic_query, requested_limit, limit, offset, total_docs);
+            hybrid_candidate_budget(semantic_query, requested_limit, limit, offset, lexical_docs);
         self.record_lexical_degrade_reason(None);
         let lexical = match self.search_with_fallback(
             lexical_query,
@@ -7588,12 +8495,18 @@ impl SearchClient {
                     ann_stats: None,
                     ann_unavailable_reason: None,
                     total_count: None,
+                    title_search: None,
                 }
             }
             Err(err) => return Err(err),
         };
         let session_scoped = !filters.session_paths.is_empty();
-        let (semantic_hits, semantic_ann_stats) = self.search_semantic_with_tier(
+        let SemanticSearchOutcome {
+            hits: semantic_hits,
+            ann_stats: semantic_ann_stats,
+            coverage,
+            titles: title_search,
+        } = self.search_semantic_with_metadata(
             semantic_query,
             filters,
             budget.semantic_candidates,
@@ -7609,21 +8522,32 @@ impl SearchClient {
         } else {
             None
         };
-        let fused = rrf_fuse_hits(&lexical.hits, &semantic_hits, semantic_query, limit, offset);
+        let fused = rrf_fuse_hits_with_coverage(
+            &lexical.hits,
+            &semantic_hits,
+            semantic_query,
+            limit,
+            offset,
+            coverage.as_ref(),
+        );
         let suggestions = if fused.is_empty() {
             lexical.suggestions.clone()
         } else {
             Vec::new()
         };
-        Ok(SearchResult {
-            hits: fused,
-            wildcard_fallback: lexical.wildcard_fallback,
-            cache_stats: lexical.cache_stats,
-            suggestions,
-            ann_stats: semantic_ann_stats,
-            ann_unavailable_reason: semantic_ann_unavailable_reason,
-            total_count: None,
-        })
+        Ok((
+            SearchResult {
+                hits: fused,
+                wildcard_fallback: lexical.wildcard_fallback,
+                cache_stats: lexical.cache_stats,
+                suggestions,
+                ann_stats: semantic_ann_stats,
+                ann_unavailable_reason: semantic_ann_unavailable_reason,
+                total_count: None,
+                title_search,
+            },
+            coverage,
+        ))
     }
 
     /// Generate "did-you-mean" suggestions for zero-hit queries.
@@ -7632,7 +8556,10 @@ impl SearchClient {
         let query_lower = query.to_lowercase();
 
         // 1. Suggest wildcard search if query doesn't have wildcards
-        if !query.contains('*') && query.len() >= 2 {
+        if !query.contains('*')
+            && query.len() >= 2
+            && indexed_terms::allows_automatic_wildcard(query)
+        {
             suggestions.push(QuerySuggestion::wildcard(query).with_shortcut(1));
         }
 
@@ -7813,6 +8740,9 @@ impl SearchClient {
                     served_fallback: false,
                 });
             if let Ok(mut cache) = self.prefix_cache.lock() {
+                // A search already using the prior generation must not refill
+                // this cache after its invalidation.
+                self.reload_epoch.fetch_add(1, Ordering::SeqCst);
                 cache.clear();
             }
         }
@@ -7966,8 +8896,9 @@ impl SearchClient {
         limit: usize,
         offset: usize,
         field_mask: FieldMask,
-    ) -> Result<(Vec<SearchHit>, Option<usize>)> {
+    ) -> Result<LexicalCandidates> {
         struct PendingTantivyHit {
+            rank: usize,
             score: f32,
             title: String,
             stored_content: String,
@@ -7986,7 +8917,6 @@ impl SearchClient {
         }
 
         let wants_snippet = field_mask.wants_snippet();
-        let needs_content = field_mask.needs_content() || wants_snippet;
 
         // Delegate cass-compatible query parsing + Tantivy clause construction to frankensearch.
         // cass retains ownership of paging/fallback orchestration and stored-field hydration.
@@ -8015,14 +8945,14 @@ impl SearchClient {
 
         // NOTE: session_paths filtering is applied post-search since source_path
         // is STORED but not indexed. See apply_session_paths_filter().
-        // Quill parses CASS's query language natively; the parsed tree is the
-        // engine-neutral form its executor takes.
+        // Keep the released index generation while aligning affected Unicode
+        // operands with its actual tokenizer. Counts and ranked pages share
+        // this one engine-neutral query.
         let parser = frankensearch::quill::query::CassQueryParser::new(
             frankensearch::quill::schema::CASS_SEMANTIC_SCHEMA,
         )
         .map_err(|error| anyhow::anyhow!("building the CASS query parser: {error}"))?;
-        let parsed = parser.parse(raw_query, &fs_filters);
-        let q = parsed.query;
+        let q = indexed_terms::parse(&parser, raw_query, &fs_filters);
 
         let prefix_only = is_prefix_only(sanitized_query);
         let top_docs = execute_query_with_bounded_exact_count(reader, &q, limit, offset)?;
@@ -8034,11 +8964,12 @@ impl SearchClient {
             top_docs.total_count
         };
         let query_match_type = dominant_match_type(sanitized_query);
-        let mut pending_hits = Vec::with_capacity(top_docs.hits.len());
+        let fetched_count = top_docs.hits.len();
+        let mut pending_hits = Vec::with_capacity(fetched_count);
         let mut missing_exact_content_keys = Vec::new();
         let mut missing_fallback_content_keys = Vec::new();
 
-        for ranked_hit in top_docs.hits {
+        for (rank, ranked_hit) in top_docs.hits.into_iter().enumerate() {
             let score = ranked_hit.bm25_score;
             let global_docid = ranked_hit.global_docid;
             let title = if field_mask.wants_title() {
@@ -8100,19 +9031,16 @@ impl SearchClient {
                 origin_host.as_deref(),
             );
 
-            let preview_satisfies_bounded_content =
-                field_mask.preview_content_limit().is_some() && !stored_preview.is_empty();
-            let preview_satisfies_full_content = field_mask.needs_content()
-                && field_mask.preview_content_limit().is_none()
-                && stored_preview_is_complete_content(&stored_preview);
-            if needs_content
-                && let Some(line_idx) = line_number
-                    .and_then(|line| line.checked_sub(1))
-                    .and_then(|line| i64::try_from(line).ok())
+            // Classification must use the same source text for every field
+            // projection. Complete stored previews avoid a database read;
+            // truncated previews cannot decide whether a tool bracket closes
+            // or an instruction marker occurs later in the message. Hydrate
+            // only those candidates, even when a snippet can render early.
+            if let Some(line_idx) = line_number
+                .and_then(|line| line.checked_sub(1))
+                .and_then(|line| i64::try_from(line).ok())
                 && stored_content.is_empty()
-                && !preview_satisfies_bounded_content
-                && !preview_satisfies_full_content
-                && stored_preview_snippet.is_none()
+                && !stored_preview_is_complete_content(&stored_preview)
             {
                 if let Some(conversation_id) = conversation_id {
                     missing_exact_content_keys.push((conversation_id, line_idx));
@@ -8126,6 +9054,7 @@ impl SearchClient {
             }
 
             pending_hits.push(PendingTantivyHit {
+                rank,
                 score,
                 title,
                 stored_content,
@@ -8144,8 +9073,9 @@ impl SearchClient {
             });
         }
 
-        let (hydrated_contents, hydrated_fallback_contents) = if needs_content
-            && (!missing_exact_content_keys.is_empty() || !missing_fallback_content_keys.is_empty())
+        let (hydrated_contents, hydrated_fallback_contents) = if !missing_exact_content_keys
+            .is_empty()
+            || !missing_fallback_content_keys.is_empty()
         {
             self.hydrate_tantivy_hit_contents(
                 &missing_exact_content_keys,
@@ -8194,20 +9124,28 @@ impl SearchClient {
                             .cloned()
                     }
                 });
-            let preview_satisfies_effective_content = !pending.stored_preview.is_empty()
-                && (field_mask.preview_content_limit().is_some()
-                    || (field_mask.needs_content()
-                        && field_mask.preview_content_limit().is_none()
-                        && stored_preview_is_complete_content(&pending.stored_preview)));
+            let content_is_complete = !pending.stored_content.is_empty()
+                || hydrated_content.is_some()
+                || stored_preview_is_complete_content(&pending.stored_preview);
             let effective_content = if !pending.stored_content.is_empty() {
-                pending.stored_content.clone()
-            } else if preview_satisfies_effective_content {
-                pending.stored_preview.clone()
+                pending.stored_content
             } else if let Some(content) = hydrated_content {
                 content
             } else {
-                pending.stored_preview.clone()
+                pending.stored_preview
             };
+            // Index-only callers (notably cass serve) intentionally have no
+            // archive to hydrate. A truncated source prefix cannot prove that
+            // a tool marker is malformed, or that the entire message is noise.
+            // Keep uncertain candidates and classify only complete source text.
+            // The lexical reducer must preserve this decision, including when
+            // the caller asks for a content field containing only that prefix.
+            if content_is_complete
+                && (is_search_noise_text(&effective_content, sanitized_query)
+                    || is_tool_invocation_noise(&effective_content))
+            {
+                continue;
+            }
             let snippet = if wants_snippet {
                 if let Some(snippet) = pending.stored_preview_snippet.clone() {
                     snippet
@@ -8217,9 +9155,7 @@ impl SearchClient {
                     // buffers — it reads the config and term weights and keeps
                     // no state between calls — so one generator serves every
                     // hit and the per-hit clone was pure allocation.
-                    let rendered = if !pending.stored_content.is_empty() {
-                        generator.snippet(&pending.stored_content)
-                    } else if !effective_content.is_empty() {
+                    let rendered = if !effective_content.is_empty() {
                         generator.snippet(&effective_content)
                     } else {
                         None
@@ -8240,11 +9176,6 @@ impl SearchClient {
             } else {
                 String::new()
             };
-            let content = if field_mask.needs_content() {
-                effective_content.clone()
-            } else {
-                String::new()
-            };
             let content_hash = stable_hit_hash(
                 &effective_content,
                 &pending.source_path,
@@ -8256,26 +9187,36 @@ impl SearchClient {
                 pending.raw_origin_kind.as_deref(),
             )
             .to_string();
-            hits.push(SearchHit {
-                title: pending.title,
-                snippet,
-                content,
-                content_hash,
-                conversation_id: pending.conversation_id,
-                score: pending.score,
-                source_path: pending.source_path,
-                agent: pending.agent,
-                workspace: pending.workspace,
-                workspace_original: pending.workspace_original,
-                created_at: pending.created_at,
-                line_number: pending.line_number,
-                match_type: query_match_type,
-                source_id: pending.source_id,
-                origin_kind,
-                origin_host: pending.origin_host,
+            hits.push(RankedLexicalHit {
+                rank: pending.rank,
+                hit: SearchHit {
+                    title: pending.title,
+                    snippet,
+                    // Keep source text for deduplication and project only
+                    // after admission, source filtering, and pagination.
+                    content: effective_content,
+                    content_hash,
+                    conversation_id: pending.conversation_id,
+                    score: pending.score,
+                    source_path: pending.source_path,
+                    agent: pending.agent,
+                    workspace: pending.workspace,
+                    workspace_original: pending.workspace_original,
+                    created_at: pending.created_at,
+                    line_number: pending.line_number,
+                    match_type: query_match_type,
+                    source_id: pending.source_id,
+                    origin_kind,
+                    origin_host: pending.origin_host,
+                },
             });
         }
-        Ok((hits, tantivy_total_count))
+        Ok(LexicalCandidates {
+            hits,
+            total_count: tantivy_total_count,
+            fetched_count,
+            window_saturated: limit != 0 && fetched_count == limit,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8287,12 +9228,14 @@ impl SearchClient {
         filters: SearchFilters,
         limit: usize,
         field_mask: FieldMask,
-    ) -> Result<(Vec<SearchHit>, Option<usize>)> {
+    ) -> Result<LexicalCandidates> {
         let mut ranked_hits = Vec::new();
         let mut total_count = Some(0usize);
+        let mut fetched_count = 0usize;
+        let mut window_saturated = false;
 
         for (shard_index, shard) in readers.iter().enumerate() {
-            let (shard_hits, shard_total_count) = self.search_tantivy(
+            let candidates = self.search_tantivy(
                 &shard.reader,
                 &shard.fields,
                 raw_query,
@@ -8302,11 +9245,17 @@ impl SearchClient {
                 0,
                 field_mask,
             )?;
-            total_count = match (total_count, shard_total_count) {
+            fetched_count = fetched_count.saturating_add(candidates.fetched_count);
+            window_saturated |= candidates.window_saturated;
+            total_count = match (total_count, candidates.total_count) {
                 (Some(total), Some(shard_total)) => Some(total.saturating_add(shard_total)),
                 _ => None,
             };
-            for (shard_rank, hit) in shard_hits.into_iter().enumerate() {
+            for RankedLexicalHit {
+                rank: shard_rank,
+                hit,
+            } in candidates.hits
+            {
                 ranked_hits.push(FederatedRankedHit {
                     hit,
                     shard_index,
@@ -8316,7 +9265,6 @@ impl SearchClient {
             }
         }
 
-        let raw_hit_count = ranked_hits.len();
         let generation_signature = self.federated_generation_signature(readers);
         self.track_generation(generation_signature);
         let combined_hits = merge_federated_ranked_hits(ranked_hits);
@@ -8324,31 +9272,43 @@ impl SearchClient {
             generation_signature,
             shard_count = readers.len(),
             total_count,
-            raw_hit_count,
+            raw_hit_count = fetched_count,
             returned_hit_count = combined_hits.len(),
             merge_policy = "rrf_rank_then_stable_hit_key",
             "federated lexical search merged shard results"
         );
 
-        Ok((combined_hits, total_count))
+        Ok(LexicalCandidates {
+            hits: combined_hits
+                .into_iter()
+                .enumerate()
+                .map(|(rank, hit)| RankedLexicalHit { rank, hit })
+                .collect(),
+            total_count,
+            fetched_count,
+            window_saturated,
+        })
     }
 
-    fn sqlite_fts_uses_message_id_column(conn: &SearchSqliteConnection) -> Result<bool> {
-        let params: [ParamValue; 0] = [];
-        let ddl_rows: Vec<String> = franken_query_map_collect_retry(
-            conn,
+    fn sqlite_fts_schema(snapshot: &SearchReadTransaction<'_>) -> Result<SqliteFtsSchema> {
+        let ddl_rows: Vec<String> = snapshot.query_map_collect(
             "SELECT COALESCE(sql, '')
              FROM sqlite_master
              WHERE name = 'fts_messages'
              ORDER BY rowid DESC
              LIMIT 1",
-            &params,
-            |row: &crate::franken_sync::Row| row.get_typed::<String>(0),
+            &[],
+            |row| row.get_typed(0),
         )?;
-        Ok(ddl_rows
-            .first()
-            .map(|sql| sql.to_ascii_lowercase().contains("message_id"))
-            .unwrap_or(false))
+        let ddl = ddl_rows.first().context("missing FTS schema")?;
+        let normalized = ddl
+            .split_whitespace()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        Ok(SqliteFtsSchema {
+            uses_message_id: normalized.contains("message_id"),
+            stores_text: !normalized.contains("content=''") && !normalized.contains("content=\"\""),
+        })
     }
 
     fn sqlite_fts_match_mode(conn: &SearchSqliteConnection) -> Result<SqliteFtsMatchMode> {
@@ -8391,7 +9351,9 @@ impl SearchClient {
     fn sqlite_fts5_match_clause(match_mode: SqliteFtsMatchMode) -> &'static str {
         match match_mode {
             SqliteFtsMatchMode::Table => "fts_messages MATCH ?",
-            SqliteFtsMatchMode::IndexedColumns => "(content MATCH ? OR title MATCH ?)",
+            SqliteFtsMatchMode::IndexedColumns => {
+                "(fts_messages.content MATCH ? OR fts_messages.title MATCH ?)"
+            }
         }
     }
 
@@ -8425,63 +9387,44 @@ impl SearchClient {
 
     fn sqlite_fts5_rank_query(
         fts_query: &str,
-        _filters: &SearchFilters,
         limit: usize,
         offset: usize,
-        _uses_message_id: bool,
+        schema: SqliteFtsSchema,
         match_mode: SqliteFtsMatchMode,
     ) -> (String, Vec<ParamValue>) {
         let match_clause = Self::sqlite_fts5_match_clause(match_mode);
-        let mut sql = format!(
-            "SELECT rowid,
-                    bm25(fts_messages)
+        // FTS is a derived ranking index. A shadow row has no independent
+        // authority to disclose a deleted message or its conversation. Check
+        // both canonical keys before applying the visible page boundary.
+        let message_key = if schema.uses_message_id {
+            "fts_messages.message_id"
+        } else {
+            "fts_messages.rowid"
+        };
+        // Older content-bearing indexes can keep posting lists for text that
+        // has since been cleared or edited. A NULL key tells the caller to
+        // retry the entire query against canonical text. Current contentless
+        // indexes never read either payload during the ranking phase.
+        let checked_id = if schema.stores_text {
+            "CASE WHEN COALESCE(fts_messages.content, '') = COALESCE(m.content, '') \
+                  AND COALESCE(fts_messages.title, '') = COALESCE(c.title, '') \
+             THEN m.id END"
+        } else {
+            "m.id"
+        };
+        let sql = format!(
+            "SELECT {checked_id}, bm25(fts_messages)
              FROM fts_messages
-             WHERE {match_clause}"
+             JOIN messages m ON m.id = {message_key}
+             JOIN conversations c ON c.id = m.conversation_id
+             WHERE {match_clause}
+             ORDER BY bm25(fts_messages), fts_messages.rowid LIMIT ? OFFSET ?"
         );
-        let mut params = Vec::with_capacity(9);
+        let mut params = Vec::with_capacity(4);
         Self::push_sqlite_fts5_match_params(&mut params, fts_query, match_mode);
-
-        sql.push_str(" ORDER BY bm25(fts_messages), rowid LIMIT ? OFFSET ?");
-        params.push(ParamValue::from(limit as i64));
-        params.push(ParamValue::from(offset as i64));
-
+        params.push(ParamValue::from(i64::try_from(limit).unwrap_or(i64::MAX)));
+        params.push(ParamValue::from(i64::try_from(offset).unwrap_or(i64::MAX)));
         (sql, params)
-    }
-
-    fn sqlite_fts5_hydrate_query(
-        row_count: usize,
-        field_mask: FieldMask,
-        uses_message_id: bool,
-    ) -> String {
-        let title_expr = if field_mask.wants_title() {
-            "fts_messages.title"
-        } else {
-            "NULL"
-        };
-        let content_expr = if field_mask.needs_content() || field_mask.wants_snippet() {
-            "fts_messages.content"
-        } else {
-            "NULL"
-        };
-        let message_key_expr = if uses_message_id {
-            "CAST(fts_messages.message_id AS INTEGER)"
-        } else {
-            "rowid"
-        };
-        let placeholders = sql_placeholders(row_count);
-
-        format!(
-            "SELECT rowid,
-                    {message_key_expr},
-                    {title_expr},
-                    {content_expr},
-                    fts_messages.agent,
-                    fts_messages.workspace,
-                    fts_messages.source_path,
-                    CAST(fts_messages.created_at AS INTEGER)
-             FROM fts_messages
-             WHERE rowid IN ({placeholders})"
-        )
     }
 
     fn sqlite_fts5_message_hydrate_query(message_ids: &[i64], field_mask: FieldMask) -> String {
@@ -8490,11 +9433,7 @@ impl SearchClient {
         } else {
             "''"
         };
-        let content_expr = if field_mask.needs_content() || field_mask.wants_snippet() {
-            "COALESCE(m.content, '')"
-        } else {
-            "''"
-        };
+        let content_expr = "COALESCE(m.content, '')";
         let normalized_source_sql =
             normalized_search_source_id_sql_expr("c.source_id", "s.kind", "c.origin_host");
         // Literal rowid list: avoids the parameterized IN scan used by
@@ -8515,7 +9454,7 @@ impl SearchClient {
                     c.origin_host,
                     s.kind
              FROM messages m
-             LEFT JOIN conversations c ON m.conversation_id = c.id
+             JOIN conversations c ON m.conversation_id = c.id
              LEFT JOIN sources s ON c.source_id = s.id
              LEFT JOIN agents a ON c.agent_id = a.id
              LEFT JOIN workspaces w ON c.workspace_id = w.id
@@ -8602,7 +9541,11 @@ impl SearchClient {
                     let parts = normalize_phrase_terms(phrase);
                     (!parts.is_empty()).then_some(SqliteMessageScanOperand::Phrase(parts))
                 }
-                FsCassQueryToken::And | FsCassQueryToken::Or | FsCassQueryToken::Not => None,
+                FsCassQueryToken::And
+                | FsCassQueryToken::Or
+                | FsCassQueryToken::Not
+                | FsCassQueryToken::LParen
+                | FsCassQueryToken::RParen => None,
             })
         })
         .ok()??;
@@ -8679,7 +9622,6 @@ impl SearchClient {
 
     #[cfg(test)]
     fn sqlite_message_scan_query_sql(
-        field_mask: FieldMask,
         filters: &SearchFilters,
         scan_page_rows: usize,
     ) -> (String, Vec<ParamValue>) {
@@ -8690,7 +9632,6 @@ impl SearchClient {
             .collect::<Vec<_>>();
         session_paths.sort_unstable();
         Self::sqlite_message_scan_query_sql_for_session_paths(
-            field_mask,
             filters,
             session_paths.as_slice(),
             None,
@@ -8699,29 +9640,18 @@ impl SearchClient {
     }
 
     fn sqlite_message_scan_query_sql_for_session_paths(
-        field_mask: FieldMask,
         filters: &SearchFilters,
         session_paths: &[&str],
         after_message_id: Option<i64>,
         scan_page_rows: usize,
     ) -> (String, Vec<ParamValue>) {
-        let title_expr = if field_mask.wants_title() {
-            "COALESCE(c.title, '')"
-        } else {
-            "''"
-        };
-        let content_expr = if field_mask.needs_content() || field_mask.wants_snippet() {
-            "COALESCE(m.content, '')"
-        } else {
-            "''"
-        };
         let normalized_source_sql =
             normalized_search_source_id_sql_expr("c.source_id", "s.kind", "c.origin_host");
 
         let mut sql = format!(
             "SELECT m.id,
-                    {title_expr},
-                    {content_expr},
+                    COALESCE(c.title, ''),
+                    COALESCE(m.content, ''),
                     COALESCE(a.slug, ''),
                     COALESCE(w.path, ''),
                     COALESCE(c.source_path, ''),
@@ -8730,11 +9660,9 @@ impl SearchClient {
                     c.id,
                     {normalized_source_sql},
                     c.origin_host,
-                    s.kind,
-                    COALESCE(m.content, ''),
-                    COALESCE(c.title, '')
+                    s.kind
              FROM messages m
-             LEFT JOIN conversations c ON m.conversation_id = c.id
+             JOIN conversations c ON m.conversation_id = c.id
              LEFT JOIN sources s ON c.source_id = s.id
              LEFT JOIN agents a ON c.agent_id = a.id
              LEFT JOIN workspaces w ON c.workspace_id = w.id
@@ -8809,34 +9737,30 @@ impl SearchClient {
     }
 
     fn sqlite_message_scan_row_to_hit(
-        row: (SqliteFtsMessageRow, String, String),
+        row: SqliteFtsMessageRow,
         scan_query: &SqliteMessageScanQuery,
         request: SqliteMessageScanRequest<'_>,
     ) -> Option<(i64, SearchHit)> {
         let (
-            (
-                message_id,
-                title,
-                raw_content,
-                agent,
-                workspace,
-                source_path,
-                created_at,
-                idx,
-                conversation_id,
-                raw_source_id,
-                origin_host,
-                raw_origin_kind,
-            ),
-            scan_content,
-            scan_title,
+            message_id,
+            title,
+            content,
+            agent,
+            workspace,
+            source_path,
+            created_at,
+            idx,
+            conversation_id,
+            raw_source_id,
+            origin_host,
+            raw_origin_kind,
         ) = row;
 
         // The primary CASS lexical query targets title/content; agent,
         // workspace, and source are filters rather than searchable text.
         // Keep the two text fields separate so a quoted phrase cannot
         // accidentally bridge the content/title boundary.
-        let scan_haystacks = [scan_content.to_lowercase(), scan_title.to_lowercase()];
+        let scan_haystacks = [content.to_lowercase(), title.to_lowercase()];
         let score = Self::sqlite_message_scan_score(&scan_haystacks, scan_query);
         if score <= 0.0 {
             return None;
@@ -8854,12 +9778,7 @@ impl SearchClient {
             .and_then(|i| usize::try_from(i).ok())
             .map(|i| i.saturating_add(1));
         let snippet = if request.field_mask.wants_snippet() {
-            snippet_from_content(&scan_content)
-        } else {
-            String::new()
-        };
-        let content = if request.field_mask.needs_content() {
-            raw_content
+            snippet_from_content(&content)
         } else {
             String::new()
         };
@@ -8870,7 +9789,11 @@ impl SearchClient {
         };
 
         let hit = SearchHit {
-            title,
+            title: if request.field_mask.wants_title() {
+                title
+            } else {
+                String::new()
+            },
             snippet,
             content,
             content_hash,
@@ -8975,42 +9898,37 @@ impl SearchClient {
             let mut after_message_id = None;
             loop {
                 let (sql, params) = Self::sqlite_message_scan_query_sql_for_session_paths(
-                    request.field_mask,
                     request.filters,
                     session_path_chunk,
                     after_message_id,
                     request.scan_page_rows,
                 );
+                // Drop decoded nonmatches while mapping the engine's page.
+                // Keep their IDs for keyset progress through empty pages.
                 let page_rows = franken_query_map_collect_retry(conn, &sql, &params, |row| {
+                    let message_id = row.get_typed(0)?;
+                    let message = (
+                        message_id,
+                        row.get_typed(1)?,
+                        row.get_typed(2)?,
+                        row.get_typed(3)?,
+                        row.get_typed(4)?,
+                        row.get_typed(5)?,
+                        row.get_typed(6)?,
+                        row.get_typed(7)?,
+                        row.get_typed(8)?,
+                        row.get_typed(9)?,
+                        row.get_typed(10)?,
+                        row.get_typed(11)?,
+                    );
                     Ok((
-                        (
-                            row.get_typed(0)?,
-                            row.get_typed(1)?,
-                            row.get_typed(2)?,
-                            row.get_typed(3)?,
-                            row.get_typed(4)?,
-                            row.get_typed(5)?,
-                            row.get_typed(6)?,
-                            row.get_typed(7)?,
-                            row.get_typed(8)?,
-                            row.get_typed::<Option<String>>(9)?,
-                            row.get_typed(10)?,
-                            row.get_typed(11)?,
-                        ),
-                        row.get_typed(12)?,
-                        row.get_typed(13)?,
+                        message_id,
+                        Self::sqlite_message_scan_row_to_hit(message, &scan_query, request),
                     ))
                 })?;
                 let page_len = page_rows.len();
-                let next_after_message_id = page_rows.last().map(|row| row.0.0);
-
-                for row in page_rows {
-                    if let Some(hit) =
-                        Self::sqlite_message_scan_row_to_hit(row, &scan_query, request)
-                    {
-                        scored_hits.push(hit);
-                    }
-                }
+                let next_after_message_id = page_rows.last().map(|(id, _)| *id);
+                scored_hits.extend(page_rows.into_iter().filter_map(|(_, hit)| hit));
                 if scored_hits.len() > retained_hit_count {
                     Self::trim_sqlite_message_scan_hits(&mut scored_hits, retained_hit_count);
                 }
@@ -9103,15 +10021,6 @@ impl SearchClient {
             );
             return self.search_sqlite_message_scan(conn, scan_request);
         }
-        let uses_message_id =
-            if let Ok(uses_message_id) = Self::sqlite_fts_uses_message_id_column(conn) {
-                uses_message_id
-            } else {
-                tracing::warn!(
-                    "sqlite FTS fallback is present but not queryable; skipping fallback search"
-                );
-                return self.search_sqlite_message_scan(conn, scan_request);
-            };
         let match_mode = match Self::sqlite_fts_match_mode(conn) {
             Ok(match_mode) => match_mode,
             Err(err) => {
@@ -9129,106 +10038,73 @@ impl SearchClient {
             return self.search_sqlite_message_scan(conn, scan_request);
         }
 
-        let post_filter = Self::sqlite_fts5_filters_need_post_hydration(&filters);
-        let target_hits = if post_filter {
-            offset.saturating_add(limit)
-        } else {
-            limit
-        };
-        let rank_batch_limit = if post_filter {
-            target_hits.clamp(1, SQLITE_FTS5_POST_FILTER_SCAN_CHUNK)
-        } else {
-            limit
-        };
-        let mut rank_offset = if post_filter { 0 } else { offset };
-        let mut scanned_rows = 0usize;
-        let mut hits = Vec::with_capacity(target_hits.min(rank_batch_limit));
+        // Keep ranking, authority checks, and canonical hydration on the same
+        // generation. End the transaction before a source-scan retry opens its
+        // own snapshot.
+        let mut snapshot =
+            SearchReadTransaction::begin(conn).context("starting SQLite FTS read snapshot")?;
+        let result = Self::ranked_sqlite_fts5_hits(&snapshot, &fts_query, match_mode, scan_request);
+        snapshot
+            .rollback()
+            .context("closing SQLite FTS read snapshot")?;
+        match result {
+            Ok(hits) if !hits.is_empty() => Ok(hits),
+            Ok(_) => self.search_sqlite_message_scan(conn, scan_request),
+            Err(error) => {
+                tracing::warn!(%error, "SQLite FTS ranking failed; using canonical source scan");
+                self.search_sqlite_message_scan(conn, scan_request)
+            }
+        }
+    }
 
+    fn ranked_sqlite_fts5_hits(
+        snapshot: &SearchReadTransaction<'_>,
+        fts_query: &str,
+        match_mode: SqliteFtsMatchMode,
+        request: SqliteMessageScanRequest<'_>,
+    ) -> Result<Vec<SearchHit>> {
+        let schema = Self::sqlite_fts_schema(snapshot)?;
+        // In a stored-text shadow, a stale or duplicate rank before OFFSET
+        // also changes the requested page. Admit those earlier candidates too.
+        let post_filter =
+            schema.stores_text || Self::sqlite_fts5_filters_need_post_hydration(request.filters);
+        let mut seen_legacy_ids = HashSet::new();
+        let mut skip = if post_filter { request.offset } else { 0 };
+        let mut rank_offset = if post_filter { 0 } else { request.offset };
+        let mut rank_batch_limit = if post_filter {
+            request
+                .limit
+                .saturating_add(skip)
+                .clamp(1, SQLITE_FTS5_POST_FILTER_SCAN_CHUNK)
+        } else {
+            request.limit
+        };
+        let mut hits = Vec::new();
         loop {
             let (rank_sql, rank_params) = Self::sqlite_fts5_rank_query(
-                fts_query.as_str(),
-                &filters,
+                fts_query,
                 rank_batch_limit,
                 rank_offset,
-                uses_message_id,
+                schema,
                 match_mode,
             );
-            let ranked_rows: Vec<(i64, f64)> =
-                match franken_query_map_collect_retry(conn, &rank_sql, &rank_params, |row| {
+            let candidates: Vec<(Option<i64>, f64)> =
+                snapshot.query_map_collect(&rank_sql, &rank_params, |row| {
                     Ok((row.get_typed(0)?, row.get_typed(1)?))
-                }) {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "sqlite FTS fallback rank query failed; returning no fallback hits"
-                        );
-                        return self.search_sqlite_message_scan(conn, scan_request);
-                    }
-                };
-            if ranked_rows.is_empty() {
-                break;
-            }
-
-            scanned_rows = scanned_rows.saturating_add(ranked_rows.len());
-            let bm25_by_rowid: HashMap<i64, f64> = ranked_rows.iter().copied().collect();
-            let mut fts_rows_by_rowid = HashMap::with_capacity(ranked_rows.len());
-            let mut message_ids = Vec::with_capacity(ranked_rows.len());
-            let mut seen_message_ids = HashSet::with_capacity(ranked_rows.len());
-
-            for rank_chunk in Self::sqlite_fts5_hydrate_row_chunks(&ranked_rows) {
-                let hydrate_sql =
-                    Self::sqlite_fts5_hydrate_query(rank_chunk.len(), field_mask, uses_message_id);
-                let hydrate_params = rank_chunk
-                    .iter()
-                    .map(|(fts_rowid, _)| ParamValue::from(*fts_rowid))
-                    .collect::<Vec<_>>();
-                let rows: Vec<SqliteFtsHydratedRow> = match franken_query_map_collect_retry(
-                    conn,
-                    &hydrate_sql,
-                    &hydrate_params,
-                    |row| {
-                        Ok((
-                            row.get_typed(0)?,
-                            row.get_typed(1)?,
-                            row.get_typed(2)?,
-                            row.get_typed(3)?,
-                            row.get_typed(4)?,
-                            row.get_typed(5)?,
-                            row.get_typed(6)?,
-                            row.get_typed(7)?,
-                        ))
-                    },
-                ) {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "sqlite FTS fallback rowid hydration query failed; returning no fallback hits"
-                        );
-                        return self.search_sqlite_message_scan(conn, scan_request);
-                    }
-                };
-
-                for row in rows {
-                    let fts_rowid = row.0;
-                    let message_id = row.1.unwrap_or(fts_rowid);
-                    if seen_message_ids.insert(message_id) {
-                        message_ids.push(message_id);
-                    }
-                    fts_rows_by_rowid.insert(fts_rowid, row);
+                })?;
+            let candidate_count = candidates.len();
+            let mut ranked_rows = Vec::with_capacity(candidate_count);
+            for (id, score) in candidates {
+                let id = id.context("stored FTS text differs from the canonical message")?;
+                if !schema.uses_message_id || seen_legacy_ids.insert(id) {
+                    ranked_rows.push((id, score));
                 }
             }
-
-            let mut metadata_by_message_id = HashMap::with_capacity(message_ids.len());
-            for message_chunk in message_ids.chunks(SQLITE_FTS5_HYDRATE_PARAM_CHUNK) {
-                let metadata_sql =
-                    Self::sqlite_fts5_message_hydrate_query(message_chunk, field_mask);
-                let metadata_rows: Vec<SqliteFtsMessageRow> = match franken_query_map_collect_retry(
-                    conn,
-                    &metadata_sql,
-                    &[],
-                    |row| {
+            for rank_chunk in Self::sqlite_fts5_hydrate_row_chunks(&ranked_rows) {
+                let ids: Vec<i64> = rank_chunk.iter().map(|(id, _)| *id).collect();
+                let hydrate_sql = Self::sqlite_fts5_message_hydrate_query(&ids, request.field_mask);
+                let rows: Vec<SqliteFtsMessageRow> =
+                    snapshot.query_map_collect(&hydrate_sql, &[], |row| {
                         Ok((
                             row.get_typed(0)?,
                             row.get_typed(1)?,
@@ -9239,198 +10115,95 @@ impl SearchClient {
                             row.get_typed(6)?,
                             row.get_typed(7)?,
                             row.get_typed(8)?,
-                            row.get_typed::<Option<String>>(9)?,
+                            row.get_typed(9)?,
                             row.get_typed(10)?,
                             row.get_typed(11)?,
                         ))
-                    },
-                ) {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "sqlite FTS fallback message hydration query failed; returning no fallback hits"
-                        );
-                        return self.search_sqlite_message_scan(conn, scan_request);
-                    }
-                };
-                metadata_by_message_id.extend(metadata_rows.into_iter().map(|row| (row.0, row)));
-            }
-
-            let mut hits_by_rowid = HashMap::with_capacity(ranked_rows.len());
-            for (
-                fts_rowid,
-                fts_message_id,
-                fts_title,
-                fts_content,
-                fts_agent,
-                fts_workspace,
-                fts_source_path,
-                fts_created_at,
-            ) in fts_rows_by_rowid.into_values()
-            {
-                let Some(&bm25_score) = bm25_by_rowid.get(&fts_rowid) else {
-                    continue;
-                };
-                let message_id = fts_message_id.unwrap_or(fts_rowid);
-                let (
-                    title,
-                    raw_content,
-                    agent,
-                    workspace,
-                    source_path,
-                    created_at,
-                    idx,
-                    conversation_id,
-                    raw_source_id,
-                    origin_host,
-                    raw_origin_kind,
-                ) = match metadata_by_message_id.remove(&message_id) {
-                    Some((
+                    })?;
+                let mut canonical: HashMap<_, _> =
+                    rows.into_iter().map(|row| (row.0, row)).collect();
+                for (id, bm25_score) in rank_chunk {
+                    let (
                         _,
-                        metadata_title,
-                        metadata_content,
-                        metadata_agent,
-                        metadata_workspace,
-                        metadata_source_path,
-                        metadata_created_at,
-                        metadata_idx,
-                        metadata_conversation_id,
-                        metadata_raw_source_id,
-                        metadata_origin_host,
-                        metadata_raw_origin_kind,
-                    )) => (
-                        if metadata_title.is_empty() {
-                            fts_title.unwrap_or_default()
+                        title,
+                        content,
+                        agent,
+                        workspace,
+                        source_path,
+                        created_at,
+                        idx,
+                        conversation_id,
+                        raw_source_id,
+                        origin_host,
+                        raw_origin_kind,
+                    ) = canonical
+                        .remove(id)
+                        .context("FTS candidate has no canonical message")?;
+                    let source_id = normalized_search_hit_source_id_parts(
+                        raw_source_id.as_deref().unwrap_or_default(),
+                        raw_origin_kind.as_deref().unwrap_or_default(),
+                        origin_host.as_deref(),
+                    );
+                    let origin_kind =
+                        normalized_search_hit_origin_kind(&source_id, raw_origin_kind.as_deref());
+                    let line_number = idx
+                        .and_then(|i| usize::try_from(i).ok())
+                        .map(|i| i.saturating_add(1));
+                    let snippet = if request.field_mask.wants_snippet() {
+                        snippet_from_content(&content)
+                    } else {
+                        String::new()
+                    };
+                    let content_hash = stable_hit_hash(
+                        if content.is_empty() { &snippet } else { &content },
+                        &source_path,
+                        line_number,
+                        created_at,
+                    );
+                    let hit = SearchHit {
+                        title,
+                        snippet,
+                        content,
+                        content_hash,
+                        conversation_id,
+                        score: (-bm25_score) as f32,
+                        source_path,
+                        agent,
+                        workspace,
+                        workspace_original: None,
+                        created_at,
+                        line_number,
+                        match_type: request.query_match_type,
+                        source_id,
+                        origin_kind,
+                        origin_host,
+                    };
+                    if Self::sqlite_fts5_hit_matches_filters(&hit, request.filters) {
+                        if skip > 0 {
+                            skip -= 1;
                         } else {
-                            metadata_title
-                        },
-                        if metadata_content.is_empty() {
-                            fts_content.unwrap_or_default()
-                        } else {
-                            metadata_content
-                        },
-                        if metadata_agent.is_empty() {
-                            fts_agent.unwrap_or_default()
-                        } else {
-                            metadata_agent
-                        },
-                        // Canonical NULL is authoritative too: a legacy
-                        // content-bearing FTS row can retain an old attribution.
-                        metadata_workspace,
-                        if metadata_source_path.is_empty() {
-                            fts_source_path.unwrap_or_default()
-                        } else {
-                            metadata_source_path
-                        },
-                        metadata_created_at.or(fts_created_at),
-                        metadata_idx,
-                        metadata_conversation_id,
-                        metadata_raw_source_id.unwrap_or_else(default_source_id),
-                        metadata_origin_host,
-                        metadata_raw_origin_kind,
-                    ),
-                    None => (
-                        fts_title.unwrap_or_default(),
-                        fts_content.unwrap_or_default(),
-                        fts_agent.unwrap_or_default(),
-                        fts_workspace.unwrap_or_default(),
-                        fts_source_path.unwrap_or_default(),
-                        fts_created_at,
-                        None,
-                        None,
-                        default_source_id(),
-                        None,
-                        None,
-                    ),
-                };
-
-                let source_id = normalized_search_hit_source_id_parts(
-                    raw_source_id.as_str(),
-                    raw_origin_kind.as_deref().unwrap_or_default(),
-                    origin_host.as_deref(),
-                );
-                let origin_kind = normalized_search_hit_origin_kind(
-                    source_id.as_str(),
-                    raw_origin_kind.as_deref(),
-                );
-                let line_number = idx
-                    .and_then(|i| usize::try_from(i).ok())
-                    .map(|i| i.saturating_add(1));
-                let snippet = if field_mask.wants_snippet() {
-                    snippet_from_content(&raw_content)
-                } else {
-                    String::new()
-                };
-                let content = if field_mask.needs_content() {
-                    raw_content
-                } else {
-                    String::new()
-                };
-                let content_hash = if content.is_empty() {
-                    stable_hit_hash(&snippet, &source_path, line_number, created_at)
-                } else {
-                    stable_hit_hash(&content, &source_path, line_number, created_at)
-                };
-
-                let hit = SearchHit {
-                    title,
-                    snippet,
-                    content,
-                    content_hash,
-                    conversation_id,
-                    score: (-bm25_score) as f32,
-                    source_path,
-                    agent,
-                    workspace,
-                    workspace_original: None,
-                    created_at,
-                    line_number,
-                    match_type: query_match_type,
-                    source_id,
-                    origin_kind,
-                    origin_host,
-                };
-                hits_by_rowid.insert(fts_rowid, hit);
-            }
-
-            for (fts_rowid, _) in &ranked_rows {
-                if let Some(hit) = hits_by_rowid.remove(fts_rowid)
-                    && Self::sqlite_fts5_hit_matches_filters(&hit, &filters)
-                {
-                    hits.push(hit);
-                    if hits.len() >= target_hits {
-                        break;
+                            hits.push(hit);
+                            if hits.len() == request.limit {
+                                return Ok(hits);
+                            }
+                        }
                     }
                 }
             }
 
-            if hits.len() >= target_hits
-                || !post_filter
-                || ranked_rows.len() < rank_batch_limit
-                || scanned_rows >= SQLITE_FTS5_POST_FILTER_SCAN_LIMIT
-            {
+            rank_offset = rank_offset.saturating_add(candidate_count);
+            if !post_filter || candidate_count < rank_batch_limit {
                 break;
             }
-            rank_offset = rank_offset.saturating_add(ranked_rows.len());
-        }
-
-        if post_filter {
-            let hits = hits
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .collect::<Vec<_>>();
-            if hits.is_empty() {
-                self.search_sqlite_message_scan(conn, scan_request)
-            } else {
-                Ok(hits)
+            if rank_offset >= SQLITE_FTS5_POST_FILTER_SCAN_LIMIT {
+                // A partly filled page cannot establish that all lower-ranked
+                // in-scope hits were exhausted. Complete it from the archive.
+                bail!("SQLite FTS post-filter scan limit reached");
             }
-        } else if hits.is_empty() {
-            self.search_sqlite_message_scan(conn, scan_request)
-        } else {
-            Ok(hits)
+            rank_batch_limit = SQLITE_FTS5_POST_FILTER_SCAN_CHUNK
+                .min(SQLITE_FTS5_POST_FILTER_SCAN_LIMIT - rank_offset);
         }
+        Ok(hits)
     }
 
     /// Browse messages ordered by date, without any text query.
@@ -9447,12 +10220,17 @@ impl SearchClient {
         newest_first: bool,
         field_mask: FieldMask,
     ) -> Result<Vec<SearchHit>> {
-        let sqlite_guard = self.sqlite_guard()?;
-        if let Some(conn) = sqlite_guard.as_ref() {
-            self.browse_by_date_sqlite(conn, filters, limit, offset, newest_first, field_mask)
-        } else {
-            Ok(Vec::new())
-        }
+        let privacy = self.lexical_admission_snapshot()?;
+        let outcome = (|| {
+            let sqlite_guard = self.sqlite_guard()?;
+            if let Some(conn) = sqlite_guard.as_ref() {
+                self.browse_by_date_sqlite(conn, filters, limit, offset, newest_first, field_mask)
+            } else {
+                Ok(Vec::new())
+            }
+        })();
+        Self::validate_lexical_privacy(&privacy)?;
+        outcome
     }
 
     fn browse_by_date_sqlite(
@@ -9558,14 +10336,35 @@ impl SearchClient {
             }
         }
 
-        sql.push_str(&format!(
+        // Keep selection and tail hydration in the same archive snapshot.
+        let mut snapshot = SearchReadTransaction::begin(conn)?;
+        let ordering = format!(
             " ORDER BY CASE WHEN {browse_created_at_sql} IS NULL THEN 1 ELSE 0 END, {browse_created_at_sql} {order}, c.id {order} LIMIT ? OFFSET ?"
-        ));
-        params.push(ParamValue::from(limit as i64));
-        params.push(ParamValue::from(offset as i64));
+        );
+        let path_capacity = SQLITE_MAX_VARIABLE_NUMBER
+            .checked_sub(params.len().saturating_add(2))
+            .context("too many parameters for date-browse filters")?;
+        let path_capacity = path_capacity.min(DATE_BROWSE_PATH_BATCH);
+        let mut paths: Vec<_> = filters.session_paths.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        if !paths.is_empty() && path_capacity == 0 {
+            bail!("date-browse filters leave no bind-variable capacity for session paths");
+        }
 
-        let candidates: Vec<ConversationTailCandidate> =
-            conn.query_map_collect(&sql, &params, |row: &crate::franken_sync::Row| {
+        let query_page = |paths: &[&str], limit: usize, offset: usize| {
+            let mut sql = sql.clone();
+            let mut params = params.clone();
+            if !paths.is_empty() {
+                sql.push_str(&format!(
+                    " AND c.source_path COLLATE BINARY IN ({})",
+                    sql_placeholders(paths.len())
+                ));
+                params.extend(paths.iter().map(|path| ParamValue::from(*path)));
+            }
+            sql.push_str(&ordering);
+            params.push(ParamValue::from(i64::try_from(limit).unwrap_or(i64::MAX)));
+            params.push(ParamValue::from(i64::try_from(offset).unwrap_or(i64::MAX)));
+            snapshot.query_map_collect(&sql, &params, |row: &crate::franken_sync::Row| {
                 let conversation_id: i64 = row.get_typed(0)?;
                 let title: String = if field_mask.wants_title() {
                     row.get_typed::<Option<String>>(1)?.unwrap_or_default()
@@ -9604,7 +10403,31 @@ impl SearchClient {
                     origin_kind,
                     origin_host,
                 })
-            })?;
+            })
+        };
+
+        let candidates = if paths.len() <= path_capacity {
+            query_page(&paths, limit, offset)?
+        } else {
+            // Each disjoint path chunk contributes at most offset + limit
+            // candidates. Merge the metadata first, then hydrate one page.
+            let window = limit.saturating_add(offset);
+            let mut merged = Vec::new();
+            for chunk in paths.chunks(path_capacity) {
+                merged.extend(query_page(chunk, window, 0)?);
+                merged.sort_unstable_by(|left, right| {
+                    let date = left.browse_created_at.cmp(&right.browse_created_at);
+                    let id = left.conversation_id.cmp(&right.conversation_id);
+                    left.browse_created_at
+                        .is_none()
+                        .cmp(&right.browse_created_at.is_none())
+                        .then(if newest_first { date.reverse() } else { date })
+                        .then(if newest_first { id.reverse() } else { id })
+                });
+                merged.truncate(window);
+            }
+            merged.into_iter().skip(offset).collect()
+        };
 
         let mut hits = Vec::with_capacity(candidates.len());
         for candidate in candidates {
@@ -9627,15 +10450,16 @@ impl SearchClient {
                  WHERE conversation_id = ?1
                  ORDER BY idx DESC
                  LIMIT 1";
-            let mut tail_rows: Vec<(String, Option<i64>, Option<i64>)> = conn.query_map_collect(
-                exact_tail_sql.unwrap_or(fallback_tail_sql),
-                &tail_params,
-                |row: &crate::franken_sync::Row| {
-                    Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?))
-                },
-            )?;
+            let mut tail_rows: Vec<(String, Option<i64>, Option<i64>)> = snapshot
+                .query_map_collect(
+                    exact_tail_sql.unwrap_or(fallback_tail_sql),
+                    &tail_params,
+                    |row: &crate::franken_sync::Row| {
+                        Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?))
+                    },
+                )?;
             if tail_rows.is_empty() && exact_tail_sql.is_some() {
-                tail_rows = conn.query_map_collect(
+                tail_rows = snapshot.query_map_collect(
                     fallback_tail_sql,
                     &[ParamValue::from(candidate.conversation_id)],
                     |row: &crate::franken_sync::Row| {
@@ -9686,6 +10510,7 @@ impl SearchClient {
                 origin_host: candidate.origin_host,
             });
         }
+        snapshot.rollback()?;
         Ok(hits)
     }
 }
@@ -9741,7 +10566,11 @@ fn transpile_to_fts5(raw_query: &str) -> Option<String> {
             let phrase_parts = normalize_phrase_terms(p);
             Ok((!phrase_parts.is_empty()).then(|| format!("\"{}\"", phrase_parts.join(" "))))
         }
-        FsCassQueryToken::And | FsCassQueryToken::Or | FsCassQueryToken::Not => Ok(None),
+        FsCassQueryToken::And
+        | FsCassQueryToken::Or
+        | FsCassQueryToken::Not
+        | FsCassQueryToken::LParen
+        | FsCassQueryToken::RParen => Ok(None),
     })
     .ok()?;
     match expr {
@@ -9965,7 +10794,8 @@ fn maybe_spawn_warm_worker(
                 // incumbent hand-built here, so this warms the identical
                 // posting lists. Limit 1 doc.
                 if !job.query.trim().is_empty() {
-                    let parsed = warm_parser.parse(
+                    let query = indexed_terms::parse(
+                        &warm_parser,
                         &job.query,
                         &frankensearch::quill::query::CassQueryFilters::default(),
                     );
@@ -9974,13 +10804,9 @@ fn maybe_spawn_warm_worker(
                     // swallowing it entirely makes a persistently broken warm
                     // path invisible. Log at debug so it is diagnosable without
                     // being noisy.
-                    if let Err(err) = crate::search::quill_bridge::search_paginated(
-                        &reader,
-                        &parsed.query,
-                        1,
-                        0,
-                        false,
-                    ) {
+                    if let Err(err) =
+                        crate::search::quill_bridge::search_paginated(&reader, &query, 1, 0, false)
+                    {
                         tracing::debug!(
                             error = %err,
                             query = %job.query,
@@ -9995,165 +10821,7 @@ fn maybe_spawn_warm_worker(
 }
 
 fn cached_hit_from(hit: &SearchHit) -> CachedHit {
-    let cache_text = if hit.content.is_empty() {
-        hit.snippet.as_str()
-    } else {
-        hit.content.as_str()
-    };
-    let lc_content = cache_text.to_lowercase();
-    let lc_title = (!hit.title.is_empty()).then(|| hit.title.to_lowercase());
-    // Snippet is derived from content, so we don't index/bloom it separately
-    let bloom64 = bloom_from_text(&lc_content, &lc_title);
-    CachedHit {
-        hit: hit.clone(),
-        lc_content,
-        lc_title,
-        bloom64,
-    }
-}
-
-fn bloom_from_text(content: &str, title: &Option<String>) -> u64 {
-    let mut bits = 0u64;
-    for token in token_stream(content) {
-        bits |= hash_token(token);
-    }
-    if let Some(t) = title {
-        for token in token_stream(t) {
-            bits |= hash_token(token);
-        }
-    }
-    bits
-}
-
-fn token_stream(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-}
-
-fn hash_token(tok: &str) -> u64 {
-    // Simple 64-bit djb2-style hash mapped to bit position 0..63
-    let mut h: u64 = 5381;
-    for b in tok.as_bytes() {
-        h = ((h << 5).wrapping_add(h)).wrapping_add(u64::from(*b));
-    }
-    1u64 << (h % 64)
-}
-
-// ============================================================================
-// QueryTermsLower: Pre-computed lowercase query tokens (Opt 2.4)
-// ============================================================================
-//
-// Avoids repeated to_lowercase() calls when filtering many cached hits.
-// The query is lowercased once and tokens extracted once, then reused.
-
-/// Pre-computed lowercase query terms for efficient hit matching.
-/// Call `from_query` once, then reuse for all hits in a search.
-struct QueryTermsLower {
-    /// The lowercased query string (owned to keep tokens valid)
-    query_lower: String,
-    /// Pre-computed token positions (start, end) into query_lower
-    token_ranges: Vec<(usize, usize)>,
-    /// Pre-computed bloom bits for fast rejection
-    bloom_mask: u64,
-}
-
-impl QueryTermsLower {
-    /// Create from a query string, pre-computing lowercase and tokens.
-    fn from_query(query: &str) -> Self {
-        if query.is_empty() {
-            return Self {
-                query_lower: String::new(),
-                token_ranges: Vec::new(),
-                bloom_mask: 0,
-            };
-        }
-
-        let query_lower = query.to_lowercase();
-        let mut token_ranges = Vec::new();
-        let mut bloom_mask = 0u64;
-
-        // Extract token positions
-        let mut start = None;
-        for (i, c) in query_lower.char_indices() {
-            if c.is_alphanumeric() {
-                if start.is_none() {
-                    start = Some(i);
-                }
-            } else if let Some(s) = start.take() {
-                let token = &query_lower[s..i];
-                bloom_mask |= hash_token(token);
-                token_ranges.push((s, i));
-            }
-        }
-        // Handle trailing token
-        if let Some(s) = start {
-            let token = &query_lower[s..];
-            bloom_mask |= hash_token(token);
-            token_ranges.push((s, query_lower.len()));
-        }
-
-        Self {
-            query_lower,
-            token_ranges,
-            bloom_mask,
-        }
-    }
-
-    /// Check if this query is empty (no tokens).
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.token_ranges.is_empty()
-    }
-
-    /// Iterate over the pre-computed lowercase tokens.
-    #[inline]
-    fn tokens(&self) -> impl Iterator<Item = &str> {
-        self.token_ranges
-            .iter()
-            .map(|(s, e)| &self.query_lower[*s..*e])
-    }
-
-    /// Get the bloom mask for fast rejection.
-    #[inline]
-    fn bloom_mask(&self) -> u64 {
-        self.bloom_mask
-    }
-}
-
-/// Check if a cached hit matches the pre-computed query terms.
-/// This is the optimized version that avoids repeated to_lowercase() calls.
-fn hit_matches_query_cached_precomputed(hit: &CachedHit, terms: &QueryTermsLower) -> bool {
-    if terms.is_empty() {
-        return true;
-    }
-
-    // Bloom gate: all query tokens must have bits set
-    if hit.bloom64 & terms.bloom_mask() != terms.bloom_mask() {
-        return false;
-    }
-
-    // Verify each token matches as a prefix of a word in at least one field (implicit AND)
-    terms.tokens().all(|t| {
-        // Check content tokens
-        if token_stream(&hit.lc_content).any(|word| word.starts_with(t)) {
-            return true;
-        }
-        // Check title tokens
-        if let Some(title) = &hit.lc_title
-            && token_stream(title).any(|word| word.starts_with(t))
-        {
-            return true;
-        }
-        false
-    })
-}
-
-/// Legacy function for backward compatibility with tests.
-/// Prefer `hit_matches_query_cached_precomputed` with `QueryTermsLower` for batch operations.
-#[cfg(test)]
-fn hit_matches_query_cached(hit: &CachedHit, query: &str) -> bool {
-    let terms = QueryTermsLower::from_query(query);
-    hit_matches_query_cached_precomputed(hit, &terms)
+    CachedHit { hit: hit.clone() }
 }
 
 fn is_prefix_only(query: &str) -> bool {
@@ -10342,6 +11010,106 @@ impl SearchClient {
         self.reader.is_some() || self.federated_readers().is_some()
     }
 
+    fn validate_lexical_privacy(privacy: &[PrivacySnapshot]) -> Result<()> {
+        for snapshot in privacy {
+            snapshot.validate()?;
+        }
+        Ok(())
+    }
+
+    fn capture_lexical_privacy(&self) -> Result<Vec<PrivacySnapshot>> {
+        let mut privacy = Vec::new();
+        if self.reader.observes_index_privacy
+            && let Some(path) = &self.reader.index_path
+        {
+            privacy.push(PrivacySnapshot::for_index(path)?);
+        }
+        if let Some(path) = &self.sqlite_path {
+            privacy.push(PrivacySnapshot::for_database(path)?);
+        }
+        Self::validate_lexical_privacy(&privacy)?;
+        Ok(privacy)
+    }
+
+    /// Privacy revocation outranks the ordinary reload throttle and pinned
+    /// cache policy. Pending or unreadable fences always refuse. A reloading
+    /// client may renew an expired epoch only by reopening its complete
+    /// lexical generation and discarding retained hydration/cache state.
+    fn lexical_admission_snapshot(&self) -> Result<Vec<PrivacySnapshot>> {
+        let privacy = self.reader.privacy.read().clone();
+        let Err(error) = Self::validate_lexical_privacy(&privacy) else {
+            return Ok(privacy);
+        };
+        if !self.reload_on_search
+            || !matches!(
+                error.downcast_ref::<crate::search::privacy::PrivacyError>(),
+                Some(crate::search::privacy::PrivacyError::SnapshotInvalidated { .. })
+            )
+        {
+            return Err(error);
+        }
+
+        // Ordinary generation reloads hold this same lock. Publishing new
+        // readers, clearing caches and renewing their admission must not
+        // interleave with another reopen from a different privacy epoch.
+        let mut reloaded = self.last_reload.lock().unwrap_or_else(|e| e.into_inner());
+        let privacy = self.reader.privacy.read().clone();
+        if Self::validate_lexical_privacy(&privacy).is_ok() {
+            return Ok(privacy);
+        }
+        if self.has_tantivy() {
+            self.reopen_republished_lexical_index()?;
+        } else {
+            let privacy = self.capture_lexical_privacy()?;
+            self.clear_retained_lexical_state()?;
+            Self::validate_lexical_privacy(&privacy)?;
+            *self.reader.privacy.write() = privacy;
+        }
+        *reloaded = Some(Instant::now());
+        let privacy = self.reader.privacy.read().clone();
+        Self::validate_lexical_privacy(&privacy)?;
+        Ok(privacy)
+    }
+
+    fn clear_retained_lexical_state(&self) -> Result<()> {
+        if let Some(mut connection) = self
+            .sqlite
+            .lock()
+            .map_err(|_| anyhow!("sqlite lock poisoned"))?
+            .take()
+        {
+            connection
+                .close_without_checkpoint_sync()
+                .map_err(|error| anyhow!("closing invalidated search hydration owner: {error}"))?;
+        }
+        self.reload_epoch.fetch_add(1, Ordering::SeqCst);
+        self.prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self
+            .last_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
+    fn refresh_lexical_generation(&self) -> Result<()> {
+        if let Some((reader, _)) = self.reader.get() {
+            // A reload can replace the reader after a generation directory
+            // exchange, so track the reader that is current afterwards.
+            self.maybe_reload_reader(&reader)?;
+            if let Some((reader, _)) = self.reader.get() {
+                self.track_generation(reader.keeper_generation());
+            }
+        } else if let Some(readers) = self.federated_readers()
+            && let Some(signature) = self.maybe_reload_federated_readers(readers.as_ref())?
+        {
+            self.track_generation(signature);
+        }
+        Ok(())
+    }
+
     fn maybe_reload_reader(&self, reader: &frankensearch::quill::QuillSearchIndex) -> Result<()> {
         if !self.reload_on_search {
             return Ok(());
@@ -10409,6 +11177,7 @@ impl SearchClient {
     /// number, so the prefix cache is cleared here rather than left to
     /// `track_generation`.
     fn reopen_republished_lexical_index(&self) -> Result<()> {
+        let privacy = self.capture_lexical_privacy()?;
         let Some(index_path) = self.reader.index_path.clone() else {
             return Err(anyhow!(
                 "the lexical index was republished and this search client has no path to reopen it from"
@@ -10455,6 +11224,7 @@ impl SearchClient {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| anyhow!("the lexical reopen worker returned no readers"))?;
+        Self::validate_lexical_privacy(&privacy)?;
         *self.reader.current.write() = single.map(|reader| {
             (
                 reader,
@@ -10473,13 +11243,12 @@ impl SearchClient {
                     .remove(&self.cache_namespace);
             }
         }
-        if let Ok(mut cache) = self.prefix_cache.lock() {
-            cache.clear();
-        }
-        *self
-            .last_generation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        // Advance the cache epoch after replacing readers. An overlapping
+        // request that still holds an old reader must never populate the
+        // newly admitted cache, even if its final privacy check will refuse.
+        self.clear_retained_lexical_state()?;
+        Self::validate_lexical_privacy(&privacy)?;
+        *self.reader.privacy.write() = privacy;
         Ok(())
     }
 
@@ -10511,14 +11280,15 @@ impl SearchClient {
         );
     }
 
-    /// Generate an interned cache key for the given query and filters.
+    /// Generate an interned result key for the exact query, filters and fields.
     /// Returns Arc<str> to enable memory sharing for repeated queries.
-    fn cache_key(&self, query: &str, filters: &SearchFilters) -> Arc<str> {
+    fn cache_key(&self, query: &str, filters: &SearchFilters, field_mask: FieldMask) -> Arc<str> {
         let key_str = format!(
-            "{}|{}::{}",
+            "{}|{query:?}::{}|fields:{}:{:?}",
             self.cache_namespace,
-            query,
-            filters_fingerprint(filters)
+            filters_fingerprint(filters),
+            field_mask.flags,
+            field_mask.preview_content_chars,
         );
         intern_cache_key(&key_str)
     }
@@ -10553,6 +11323,7 @@ impl SearchClient {
         shard: &LruCache<Arc<str>, Vec<CachedHit>>,
         query: &str,
         filters: &SearchFilters,
+        field_mask: FieldMask,
     ) -> bool {
         let mut byte_indices: Vec<usize> = query.char_indices().map(|(i, _)| i).collect();
         byte_indices.push(query.len());
@@ -10561,7 +11332,7 @@ impl SearchClient {
             if end == 0 || end == query_len {
                 continue;
             }
-            let key = self.cache_key(&query[..end], filters);
+            let key = self.cache_key(&query[..end], filters, field_mask);
             if shard.contains(&key) {
                 return true;
             }
@@ -10569,7 +11340,12 @@ impl SearchClient {
         false
     }
 
-    fn maybe_schedule_adaptive_query_prewarm(&self, query: &str, filters: &SearchFilters) {
+    fn maybe_schedule_adaptive_query_prewarm(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        field_mask: FieldMask,
+    ) {
         if query.is_empty() {
             return;
         }
@@ -10581,7 +11357,7 @@ impl SearchClient {
         let decision = match self.prefix_cache.lock() {
             Ok(cache) => {
                 let hot_prefix = cache.shard_opt(&shard_name).is_some_and(|shard| {
-                    self.cached_prefix_key_exists_in_shard(shard, query, filters)
+                    self.cached_prefix_key_exists_in_shard(shard, query, filters, field_mask)
                 });
                 if !hot_prefix {
                     AdaptivePrewarmDecision::SkipCold
@@ -10614,36 +11390,39 @@ impl SearchClient {
         }
     }
 
-    fn cached_prefix_hits(&self, query: &str, filters: &SearchFilters) -> Option<Vec<CachedHit>> {
+    fn cached_query_hits(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        field_mask: FieldMask,
+    ) -> Option<Vec<CachedHit>> {
         if query.is_empty() {
             return None;
         }
         let cache = self.prefix_cache.lock().ok()?;
         let shard_name = self.shard_name(filters);
         let shard = cache.shard_opt(&shard_name)?;
-        // Iterate over character boundaries to avoid slicing mid-codepoint.
-        let mut byte_indices: Vec<usize> = query.char_indices().map(|(i, _)| i).collect();
-        byte_indices.push(query.len());
-        for &end in byte_indices.iter().rev() {
-            if end == 0 {
-                continue;
-            }
-            let key = self.cache_key(&query[..end], filters);
-            // LruCache.peek() accepts &Q where Arc<str>: Borrow<Q>, so &Arc<str> works
-            if let Some(hits) = shard.peek(&key) {
-                return Some(hits.clone());
-            }
-        }
-        None
+        let key = self.cache_key(query, filters, field_mask);
+        shard.peek(&key).cloned()
     }
 
-    fn put_cache(&self, query: &str, filters: &SearchFilters, hits: &[SearchHit]) {
+    fn put_cache(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        field_mask: FieldMask,
+        expected_epoch: u64,
+        hits: &[SearchHit],
+    ) {
         if query.is_empty() || hits.is_empty() {
             return;
         }
         if let Ok(mut cache) = self.prefix_cache.lock() {
+            if self.reload_epoch.load(Ordering::SeqCst) != expected_epoch {
+                return;
+            }
             let shard_name = self.shard_name(filters);
-            let key = self.cache_key(query, filters);
+            let key = self.cache_key(query, filters, field_mask);
             let cached_hits: Vec<CachedHit> = hits.iter().map(cached_hit_from).collect();
             cache.put(&shard_name, key, cached_hits);
         }
@@ -10655,8 +11434,10 @@ impl SearchClient {
         }
     }
 
-    /// Why the most recent hybrid search dropped its lexical leg, if it did.
-    /// See [`LEXICAL_DEGRADE_QUERY_FUEL_EXHAUSTED`] (GH #441).
+    /// Why the most recent lexical request degraded, if it did.
+    /// [`LEXICAL_DEGRADE_QUERY_FUEL_EXHAUSTED`] means a hybrid lexical leg was lost;
+    /// [`LEXICAL_RETRY_QUERY_FUEL_EXHAUSTED`] means a usable but incomplete native
+    /// page survived a larger-fetch refusal. Neither code denotes an exact total.
     #[must_use]
     pub fn lexical_degrade_reason(&self) -> Option<&'static str> {
         self.last_lexical_degrade_reason
@@ -10798,6 +11579,7 @@ mod tests {
             message_id,
             chunk_idx: 0,
             score,
+            identity: None,
         }
     }
 
@@ -10821,6 +11603,326 @@ mod tests {
             last_lexical_degrade_reason: Mutex::new(None),
             last_wildcard_fallback_skip: Mutex::new(None),
         }
+    }
+
+    fn pack_context_fixture_connection() -> Result<SearchSqliteFixture> {
+        let connection = SearchSqliteFixture::in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE sources (id TEXT PRIMARY KEY, kind TEXT);
+             CREATE TABLE agents (id INTEGER PRIMARY KEY, slug TEXT);
+             CREATE TABLE workspaces (id INTEGER PRIMARY KEY, path TEXT);
+             CREATE TABLE conversations (
+                 id INTEGER PRIMARY KEY, agent_id INTEGER, workspace_id INTEGER,
+                 source_id TEXT, origin_host TEXT, title TEXT, source_path TEXT,
+                 started_at INTEGER
+             );
+             CREATE TABLE messages (
+                 id INTEGER PRIMARY KEY, conversation_id INTEGER, idx INTEGER,
+                 role TEXT, content TEXT, created_at INTEGER,
+                 UNIQUE(conversation_id, idx)
+             );
+             INSERT INTO sources VALUES ('local', 'local'), ('laptop', 'ssh');
+             INSERT INTO agents VALUES (1, 'codex'), (2, 'claude_code');
+             INSERT INTO workspaces VALUES (1, '/work/csv'), (2, '/work/other');
+             INSERT INTO conversations VALUES
+                 (1, 1, 1, 'local', NULL, 'CSV decision', '/archive/shared.sqlite', 1000),
+                 (2, 1, 1, 'local', NULL, 'Other session', '/archive/shared.sqlite', 1000),
+                 (3, 1, 1, 'laptop', 'laptop.invalid', 'Remote session', '/archive/shared.sqlite', 1000);
+             INSERT INTO messages VALUES
+                 (11, 1, 0, 'user', 'What did we decide about the CSV format for Excel?', 1000),
+                 (12, 1, 1, 'assistant', 'We chose UTF-8 with a BOM because the customer opens the CSV in Excel.', 2000),
+                 (13, 1, 2, 'tool', 'CSV compatibility verification passed.', 3000),
+                 (14, 1, 3, 'assistant', 'I will check and get back to you.', 4000),
+                 (15, 1, 4, 'user', 'Which XML format should we use?', 5000),
+                 (16, 1, 5, 'assistant', 'We chose a different format because this is another question.', 6000),
+                 (21, 2, 0, 'user', 'What did we decide about the CSV format for Excel?', 1000),
+                 (22, 2, 1, 'assistant', 'I will check and get back to you.', 2000),
+                 (31, 3, 0, 'user', 'What did we decide about the CSV format for Excel?', 1000),
+                 (32, 3, 1, 'assistant', 'This remote conversation chose a different CSV format.', 2000);",
+        )?;
+        Ok(connection)
+    }
+
+    fn pack_context_anchor(client: &SearchClient, message_id: u64) -> Result<SearchHit> {
+        let guard = client.sqlite_guard()?;
+        let connection = guard.as_ref().context("fixture archive connection")?;
+        let mut snapshot = SearchReadTransaction::begin(connection)?;
+        let mut hits = client.hydrate_ranked_message_hits_in_transaction(
+            &snapshot,
+            &[RankedMessageHydrationCandidate {
+                message_id,
+                score: 9.0,
+            }],
+            FieldMask::FULL,
+            MatchType::Exact,
+        )?;
+        snapshot.rollback()?;
+        hits.pop()
+            .map(|(_, hit)| hit)
+            .context("fixture canonical anchor")
+    }
+
+    #[test]
+    fn pack_answer_context_preserves_canonical_identity_roles_and_turn_boundary() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let question = pack_context_anchor(&client, 11)?;
+        let answer = pack_context_anchor(&client, 12)?;
+        let other_question = pack_context_anchor(&client, 21)?;
+        let before_user = pack_context_anchor(&client, 14)?;
+        let context = client.pack_answer_context(
+            &[
+                question.clone(),
+                question,
+                answer,
+                other_question,
+                before_user,
+            ],
+            &SearchFilters::default(),
+        )?;
+
+        let identities = context
+            .iter()
+            .map(|(hit, role)| (hit.conversation_id, hit.line_number, role.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            identities,
+            vec![
+                (Some(1), Some(2), "assistant"),
+                (Some(1), Some(3), "tool"),
+                (Some(2), Some(2), "assistant"),
+            ],
+            "overlapping anchors deduplicate canonical rows; a shared path never merges sessions"
+        );
+        assert_eq!(
+            context[0].0.content,
+            "We chose UTF-8 with a BOM because the customer opens the CSV in Excel."
+        );
+        assert!(context.iter().all(|(hit, _)| hit.score == 0.0));
+        assert!(context.iter().all(|(hit, _)| hit.source_id == "local"));
+        assert!(
+            context
+                .iter()
+                .all(|(hit, _)| !hit.content.contains("another question")),
+            "follow-ups stop at the next user turn"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_rejects_stale_or_incomplete_anchor_identity() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let anchor = pack_context_anchor(&client, 11)?;
+        let mutations: [(&str, fn(&mut SearchHit)); 13] = [
+            ("conversation", |hit| hit.conversation_id = Some(999)),
+            ("missing conversation", |hit| hit.conversation_id = None),
+            ("message", |hit| hit.line_number = Some(0)),
+            ("missing message", |hit| hit.line_number = None),
+            ("path", |hit| hit.source_path.push_str(".other")),
+            ("source", |hit| hit.source_id = "laptop".into()),
+            ("agent", |hit| hit.agent = "claude_code".into()),
+            ("workspace", |hit| hit.workspace.push_str("/other")),
+            ("origin kind", |hit| hit.origin_kind = "ssh".into()),
+            ("origin host", |hit| {
+                hit.origin_host = Some("other.invalid".into())
+            }),
+            ("time", |hit| hit.created_at = Some(999)),
+            ("hash", |hit| hit.content_hash ^= 1),
+            ("content", |hit| hit.content.clear()),
+        ];
+        for (field, mutate) in mutations {
+            let mut stale = anchor.clone();
+            mutate(&mut stale);
+            assert!(
+                client
+                    .pack_answer_context(&[stale], &SearchFilters::default())?
+                    .is_empty(),
+                "changed {field} must not attach an answer"
+            );
+        }
+        {
+            let guard = client.sqlite_guard()?;
+            guard
+                .as_ref()
+                .context("fixture archive connection")?
+                .execute_sync(
+                    "UPDATE messages SET content = 'A replacement question' WHERE id = 11",
+                )?;
+        }
+        assert!(
+            client
+                .pack_answer_context(&[anchor], &SearchFilters::default())?
+                .is_empty(),
+            "an index hit from before a canonical overwrite is not an expansion anchor"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_reapplies_every_filter_to_context() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let anchor = pack_context_anchor(&client, 11)?;
+        let allowed = SearchFilters {
+            agents: HashSet::from(["codex".to_string()]),
+            workspaces: HashSet::from(["/work/csv".to_string()]),
+            created_from: Some(500),
+            created_to: Some(2500),
+            source_filter: SourceFilter::Local,
+            session_paths: HashSet::from(["/archive/shared.sqlite".to_string()]),
+        };
+        let context = client.pack_answer_context(std::slice::from_ref(&anchor), &allowed)?;
+        assert_eq!(
+            context.len(),
+            1,
+            "message time must trim the following window"
+        );
+        assert_eq!(context[0].0.line_number, Some(2));
+
+        let mut wrong_agent = allowed.clone();
+        wrong_agent.agents = HashSet::from(["claude_code".to_string()]);
+        let mut wrong_workspace = allowed.clone();
+        wrong_workspace.workspaces = HashSet::from(["/work/other".to_string()]);
+        let mut wrong_source = allowed.clone();
+        wrong_source.source_filter = SourceFilter::SourceId("laptop".to_string());
+        let mut wrong_session = allowed.clone();
+        wrong_session.session_paths = HashSet::from(["/archive/other.sqlite".to_string()]);
+        let mut only_question_time = allowed.clone();
+        only_question_time.created_to = Some(1999);
+        let mut after_question = allowed.clone();
+        after_question.created_from = Some(1500);
+        for filters in [
+            wrong_agent,
+            wrong_workspace,
+            wrong_source,
+            wrong_session,
+            only_question_time,
+            after_question,
+        ] {
+            assert!(
+                client
+                    .pack_answer_context(std::slice::from_ref(&anchor), &filters)?
+                    .is_empty()
+            );
+        }
+
+        let remote_anchor = pack_context_anchor(&client, 31)?;
+        assert!(
+            client
+                .pack_answer_context(std::slice::from_ref(&remote_anchor), &allowed)?
+                .is_empty()
+        );
+        let mut remote = allowed;
+        remote.source_filter = SourceFilter::Remote;
+        let context = client.pack_answer_context(&[remote_anchor], &remote)?;
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].0.conversation_id, Some(3));
+        assert_eq!(context[0].0.source_id, "laptop");
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_bounds_anchors_and_following_ordinals() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        for conversation in 100_i64..133 {
+            connection.execute_compat(
+                "INSERT INTO conversations
+                 VALUES (?, 1, 1, 'local', NULL, 'Bounded fixture', '/archive/bounded.sqlite', 1000)",
+                &[ParamValue::from(conversation)],
+            )?;
+            for index in 0_i64..3 {
+                connection.execute_compat(
+                    "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)",
+                    &[
+                        ParamValue::from(conversation * 100 + index),
+                        ParamValue::from(conversation),
+                        ParamValue::from(index),
+                        ParamValue::from(if index == 0 { "user" } else { "assistant" }),
+                        ParamValue::from(format!("Bounded message {conversation}/{index}")),
+                        ParamValue::from(1000 + index),
+                    ],
+                )?;
+            }
+        }
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let anchors = (100_u64..133)
+            .map(|conversation| pack_context_anchor(&client, conversation * 100))
+            .collect::<Result<Vec<_>>>()?;
+        let context = client.pack_answer_context(&anchors, &SearchFilters::default())?;
+        assert_eq!(context.len(), 32);
+        assert!(
+            context.iter().all(|(hit, _)| {
+                hit.conversation_id
+                    .is_some_and(|id| (100..132).contains(&id))
+                    && hit.line_number == Some(2)
+            }),
+            "the thirty-third anchor and second following message must stay outside the bound"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_skips_large_bodies_without_crossing_large_user_turns() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        let oversized = "x".repeat(256 * 1024);
+        for message_id in [12_i64, 15] {
+            connection.execute_compat(
+                "UPDATE messages SET content = ? WHERE id = ?",
+                &[
+                    ParamValue::from(oversized.as_str()),
+                    ParamValue::from(message_id),
+                ],
+            )?;
+        }
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let anchor = pack_context_anchor(&client, 11)?;
+        let before_user = pack_context_anchor(&client, 14)?;
+        let tool = pack_context_anchor(&client, 13)?;
+        let context =
+            client.pack_answer_context(&[anchor, before_user, tool], &SearchFilters::default())?;
+        assert_eq!(
+            context
+                .iter()
+                .map(|(hit, _)| hit.line_number)
+                .collect::<Vec<_>>(),
+            vec![Some(4)],
+            "body limits must not erase the next user-turn boundary"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_refuses_pending_forget_even_without_anchors() -> Result<()> {
+        use crate::search::privacy::{PrivacyError, begin_forget};
+
+        let directory = TempDir::new()?;
+        let database = directory.path().join("agent_search.db");
+        let mut empty_client = cass_layer_b_test_client(None);
+        empty_client.sqlite_path = Some(directory.path().join("missing-archive.db"));
+        assert!(
+            empty_client
+                .pack_answer_context(&[], &SearchFilters::default())?
+                .is_empty(),
+            "empty input must not open an archive solely for context"
+        );
+        assert!(empty_client.sqlite.lock().unwrap().is_none());
+
+        let connection = pack_context_fixture_connection()?;
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let anchor = pack_context_anchor(&client, 11)?;
+        *client.reader.privacy.write() = vec![PrivacySnapshot::for_database(&database)?];
+        begin_forget(&database)?;
+        for anchors in [vec![anchor], Vec::new()] {
+            let error = client
+                .pack_answer_context(&anchors, &SearchFilters::default())
+                .expect_err("context hydration must honor a pending privacy fence");
+            assert!(matches!(
+                error.downcast_ref::<PrivacyError>(),
+                Some(PrivacyError::RepairPending { .. })
+            ));
+        }
+        Ok(())
     }
 
     fn cass_layer_b_test_request<'a>(
@@ -11268,32 +12370,132 @@ mod tests {
         assert!(!hit.content.is_empty(), "precondition: content populated");
     }
 
-    /// Third probe: if `content` is empty but `snippet` is populated
-    /// (e.g., a lexical projection that kept the snippet but dropped the
-    /// full content), `hit_content_for_noise_check` must fall through to
-    /// the snippet and the noise classifier must run normally. This
-    /// guards the less-common projection path from accidentally being
-    /// swallowed by the same empty-content early return.
+    /// A projected hit was classified before its raw content was removed.
+    /// Snippet boundaries must not reverse that decision (GH #564).
     #[test]
-    fn hit_is_noise_uses_snippet_when_content_empty_but_snippet_populated() {
+    fn gh564_noise_filter_never_reclassifies_rendered_snippets() {
         let mut hit = projected_minimal_fields_search_hit(
             "Real authentication hit",
             "/tmp/sessions/real-auth.jsonl",
         );
         hit.content = String::new();
-        hit.snippet = "The user asked about authentication flow options.".into();
-        // Snippet has real English content unrelated to noise heuristics,
-        // so the hit must survive the filter.
-        assert!(
-            !hit_is_noise(&hit, "authentication"),
-            "snippet-only hits with real content must survive the noise filter"
-        );
+        for snippet in ["[Tool: Bash - **deploy** check", "Acknowledged.", "[Tool:]"] {
+            hit.snippet = snippet.into();
+            assert!(!hit_is_noise(&hit, "deploy"), "{snippet}");
+        }
     }
 
     #[test]
     fn search_client_is_send_sync_without_phantom_filters() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<SearchClient>();
+    }
+
+    fn install_controlled_query_embedder(
+        client: &SearchClient,
+        embedder: Arc<embedding::tests::ControlledEmbedder>,
+    ) -> Result<()> {
+        let (artifacts, quality_artifact, filter_maps, roles) = {
+            let guard = client
+                .semantic
+                .lock()
+                .map_err(|_| anyhow!("semantic lock poisoned"))?;
+            let state = guard.as_ref().ok_or_else(|| anyhow!("semantic fixture"))?;
+            (
+                state.artifacts.as_ref().clone(),
+                state.quality_artifact.clone(),
+                state.filter_maps.clone(),
+                state.roles.clone(),
+            )
+        };
+        client.set_semantic_artifacts_context(
+            embedder,
+            artifacts,
+            quality_artifact,
+            filter_maps,
+            roles,
+        )
+    }
+
+    #[test]
+    fn semantic_embedding_cache_refuses_same_id_producer_drift() -> Result<()> {
+        let fixture = build_semantic_test_fixture()?;
+        let embedder = Arc::new(embedding::tests::ControlledEmbedder::new());
+        install_controlled_query_embedder(&fixture.client, Arc::clone(&embedder))?;
+        let first = fixture.client.semantic_query_embedding("cache identity")?;
+        let repeated = fixture.client.semantic_query_embedding("cache identity")?;
+        assert_eq!(first.vector, repeated.vector);
+        assert_eq!(
+            embedder.calls(),
+            1,
+            "unchanged producer should reuse its query"
+        );
+
+        embedder.change_identity();
+        assert!(
+            fixture
+                .client
+                .semantic_query_embedding("cache identity")
+                .is_err()
+        );
+        assert!(
+            fixture
+                .client
+                .semantic_query_embedding("another query")
+                .is_err()
+        );
+        assert_eq!(
+            embedder.calls(),
+            1,
+            "neither cache nor inference may bypass drift"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_embedding_identity_is_pinned_at_context_admission() -> Result<()> {
+        let fixture = build_semantic_test_fixture()?;
+        let embedder = Arc::new(embedding::tests::ControlledEmbedder::new());
+        install_controlled_query_embedder(&fixture.client, Arc::clone(&embedder))?;
+        embedder.change_identity();
+        assert!(
+            fixture
+                .client
+                .semantic_query_embedding("first query")
+                .is_err()
+        );
+        assert_eq!(embedder.calls(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_embedding_invalid_bound_response_never_poisoned_the_cache() -> Result<()> {
+        let fixture = build_semantic_test_fixture()?;
+        for mode in [1, 2, 3, 4, 7] {
+            let embedder = Arc::new(embedding::tests::ControlledEmbedder::new());
+            install_controlled_query_embedder(&fixture.client, Arc::clone(&embedder))?;
+            embedder.mode(mode);
+            assert!(
+                fixture
+                    .client
+                    .semantic_query_embedding("response integrity")
+                    .is_err()
+            );
+            embedder.mode(0);
+            let valid = fixture
+                .client
+                .semantic_query_embedding("response integrity")?;
+            let repeated = fixture
+                .client
+                .semantic_query_embedding("response integrity")?;
+            assert_eq!(valid.vector, repeated.vector);
+            assert_eq!(
+                embedder.calls(),
+                2,
+                "invalid response must not enter the cache"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -11318,9 +12520,9 @@ mod tests {
                 unblock_rx,
             ));
             state.query_cache = QueryCache::new(
-                "test-fixed-2d",
+                state.embedder.as_ref(),
                 NonZeroUsize::new(100).expect("cache capacity"),
-            );
+            )?;
         }
 
         let search_client = Arc::clone(&client);
@@ -11382,9 +12584,9 @@ mod tests {
                 unblock_rx,
             ));
             state.query_cache = QueryCache::new(
-                "test-fixed-2d",
+                state.embedder.as_ref(),
                 NonZeroUsize::new(100).expect("cache capacity"),
-            );
+            )?;
         }
 
         let embedding_client = Arc::clone(&client);
@@ -11406,9 +12608,9 @@ mod tests {
             state.context_token = Arc::new(());
             state.embedder = Arc::new(FixedTestEmbedder::new("test-fixed-2d", &[0.0, 1.0]));
             state.query_cache = QueryCache::new(
-                "test-fixed-2d",
+                state.embedder.as_ref(),
                 NonZeroUsize::new(100).expect("cache capacity"),
-            );
+            )?;
         }
 
         unblock_tx.send(()).expect("unblock embedder");
@@ -12200,7 +13402,12 @@ mod tests {
                 )
             });
         let client = SearchClient {
-            reader: LexicalReaderSlot::new(dir.path().to_path_buf(), reader),
+            reader: LexicalReaderSlot::new(
+                dir.path().to_path_buf(),
+                reader,
+                Some(PrivacySnapshot::for_index(dir.path())?),
+                None,
+            ),
             sqlite: Mutex::new(Some(conn.into_connection())),
             sqlite_path: None,
             prefix_cache: Mutex::new(CacheShards::new(*CACHE_TOTAL_CAP, *CACHE_BYTE_CAP)),
@@ -12439,94 +13646,6 @@ mod tests {
             let s2 = interner.intern(query);
             assert!(Arc::ptr_eq(&s1, &s2));
         }
-    }
-
-    // ==========================================================================
-    // QueryTermsLower Tests (Opt 2.4)
-    // ==========================================================================
-
-    #[test]
-    fn query_terms_lower_basic() {
-        let terms = QueryTermsLower::from_query("Hello World");
-
-        assert_eq!(terms.query_lower, "hello world");
-        let tokens: Vec<&str> = terms.tokens().collect();
-        assert_eq!(tokens, vec!["hello", "world"]);
-    }
-
-    #[test]
-    fn query_terms_lower_empty() {
-        let terms = QueryTermsLower::from_query("");
-
-        assert!(terms.is_empty());
-        assert_eq!(terms.tokens().count(), 0);
-    }
-
-    #[test]
-    fn query_terms_lower_single_term() {
-        let terms = QueryTermsLower::from_query("TEST");
-
-        let tokens: Vec<&str> = terms.tokens().collect();
-        assert_eq!(tokens, vec!["test"]);
-    }
-
-    #[test]
-    fn query_terms_lower_with_punctuation() {
-        let terms = QueryTermsLower::from_query("hello, world! how's it?");
-
-        let tokens: Vec<&str> = terms.tokens().collect();
-        assert_eq!(tokens, vec!["hello", "world", "how", "s", "it"]);
-    }
-
-    #[test]
-    fn query_terms_lower_unicode() {
-        let terms = QueryTermsLower::from_query("Héllo Wörld");
-
-        assert_eq!(terms.query_lower, "héllo wörld");
-        let tokens: Vec<&str> = terms.tokens().collect();
-        assert_eq!(tokens, vec!["héllo", "wörld"]);
-    }
-
-    #[test]
-    fn query_terms_lower_bloom_mask() {
-        let terms = QueryTermsLower::from_query("test");
-
-        // Bloom mask should be non-zero for non-empty query
-        assert_ne!(terms.bloom_mask(), 0);
-
-        // Same query should produce same bloom mask
-        let terms2 = QueryTermsLower::from_query("test");
-        assert_eq!(terms.bloom_mask(), terms2.bloom_mask());
-    }
-
-    #[test]
-    fn hit_matches_with_precomputed_terms() {
-        let hit = SearchHit {
-            title: "Test Title".into(),
-            snippet: "".into(),
-            content: "hello world content".into(),
-            content_hash: stable_content_hash("hello world content"),
-            score: 1.0,
-            source_path: "p".into(),
-            agent: "a".into(),
-            workspace: "w".into(),
-            workspace_original: None,
-            created_at: None,
-            line_number: None,
-            match_type: MatchType::Exact,
-            source_id: "local".into(),
-            origin_kind: "local".into(),
-            origin_host: None,
-            conversation_id: None,
-        };
-        let cached = cached_hit_from(&hit);
-
-        // Test with precomputed terms
-        let terms = QueryTermsLower::from_query("hello");
-        assert!(hit_matches_query_cached_precomputed(&cached, &terms));
-
-        let terms_miss = QueryTermsLower::from_query("missing");
-        assert!(!hit_matches_query_cached_precomputed(&cached, &terms_miss));
     }
 
     // ==========================================================================
@@ -12855,45 +13974,6 @@ mod tests {
     // ==========================================================================
 
     #[test]
-    fn cache_enforces_prefix_matching() {
-        // Hit contains "arrow"
-        let hit = SearchHit {
-            title: "test".into(),
-            snippet: "".into(),
-            content: "arrow".into(),
-            content_hash: stable_content_hash("arrow"),
-            score: 1.0,
-            source_path: "p".into(),
-            agent: "a".into(),
-            workspace: "w".into(),
-            workspace_original: None,
-            created_at: None,
-            line_number: None,
-            match_type: MatchType::Exact,
-            source_id: "local".into(),
-            origin_kind: "local".into(),
-            origin_host: None,
-            conversation_id: None,
-        };
-
-        let cached = CachedHit {
-            hit: hit.clone(),
-            lc_content: "arrow".into(),
-            lc_title: Some("test".into()),
-            bloom64: u64::MAX, // Bypass bloom filter
-        };
-
-        // Query "row" is contained in "arrow" but is NOT a prefix.
-        // It should NOT match if we are enforcing prefix semantics.
-        let matched = hit_matches_query_cached(&cached, "row");
-
-        assert!(
-            !matched,
-            "Query 'row' should NOT match content 'arrow' (prefix match required)"
-        );
-    }
-
-    #[test]
     fn search_deduplication_across_pages_repro() {
         // Distinct sessions with identical content should remain visible across
         // pages. Global pagination still has to happen after deduplication, but
@@ -12971,27 +14051,255 @@ mod tests {
         assert_ne!(page1[0].source_path, page2[0].source_path);
     }
 
+    fn lexical_cache_fixture() -> Result<TempDir> {
+        lexical_cache_fixture_with_limit(usize::MAX)
+    }
+
+    fn lexical_cache_fixture_with_limit(count: usize) -> Result<TempDir> {
+        let dir = TempDir::new()?;
+        let mut index = TantivyIndex::open_or_create(dir.path())?;
+        for (id, content) in [
+            "cacheword cacheword cacheword cacheword cacheword cacheword rareword",
+            "cacheword rareword rareword rareword rareword rareword rareword",
+            "cacheword fillerword one two three four five six seven eight nine ten",
+            "cacheword fillerword eleven twelve thirteen fourteen fifteen sixteen seventeen",
+            "cacheword fillerword eighteen nineteen twenty twentyone twentytwo twentythree",
+            "cacheword fillerword twentyfour twentyfive twentysix twentyseven twentyeight",
+        ]
+        .into_iter()
+        .take(count)
+        .enumerate()
+        {
+            index.add_conversation(&NormalizedConversation {
+                agent_slug: "codex".into(),
+                external_id: Some(format!("cache-session-{id}")),
+                title: Some(format!("Cache fixture {id}")),
+                workspace: Some("/cache-fixture".into()),
+                source_path: dir.path().join(format!("session-{id}.jsonl")),
+                started_at: Some(1_700_000_000_000 + id as i64),
+                ended_at: None,
+                metadata: json!({}),
+                messages: vec![NormalizedMessage {
+                    idx: 0,
+                    role: "user".into(),
+                    author: None,
+                    created_at: Some(1_700_000_000_000 + id as i64),
+                    content: content.into(),
+                    extra: json!({}),
+                    snippets: vec![],
+                    invocations: vec![],
+                }],
+            })?;
+        }
+        index.commit()?;
+        Ok(dir)
+    }
+
+    fn open_cache_test_client(path: &Path) -> Result<SearchClient> {
+        // Background prewarming has its own tests. Keep publication and
+        // epoch changes synchronous in these cache-equivalence regressions.
+        SearchClient::open_with_options(
+            path,
+            None,
+            SearchClientOptions {
+                enable_reload: true,
+                enable_warm: false,
+                strict_read_only: true,
+            },
+        )?
+        .ok_or_else(|| anyhow!("cache fixture must have a lexical reader"))
+    }
+
     #[test]
-    fn cache_skips_complex_queries() {
-        let client = SearchClient {
-            reader: LexicalReaderSlot::default(),
-            sqlite: Mutex::new(None),
-            sqlite_path: None,
-            prefix_cache: Mutex::new(CacheShards::new(*CACHE_TOTAL_CAP, *CACHE_BYTE_CAP)),
-            reload_on_search: true,
-            strict_read_only: false,
-            last_reload: Mutex::new(None),
-            last_generation: Mutex::new(None),
-            reload_epoch: Arc::new(AtomicU64::new(0)),
-            warm_tx: None,
-            _warm_handle: None,
-            metrics: Metrics::default(),
-            cache_namespace: format!("v{CACHE_KEY_VERSION}|schema:test"),
-            semantic: Mutex::new(None),
-            last_tantivy_total_count: Mutex::new(None),
-            last_lexical_degrade_reason: Mutex::new(None),
-            last_wildcard_fallback_skip: Mutex::new(None),
+    fn result_cache_unlimited_search_uses_reloaded_document_count() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut index = TantivyIndex::open_or_create(dir.path())?;
+        let conversation = |id: i64| NormalizedConversation {
+            agent_slug: "codex".into(),
+            external_id: Some(format!("reload-session-{id}")),
+            title: Some(format!("Reload fixture {id}")),
+            workspace: Some("/cache-fixture".into()),
+            source_path: dir.path().join(format!("reload-session-{id}.jsonl")),
+            started_at: Some(1_700_000_000_000 + id),
+            ended_at: None,
+            metadata: json!({}),
+            messages: vec![NormalizedMessage {
+                idx: 0,
+                role: "user".into(),
+                author: None,
+                created_at: Some(1_700_000_000_000 + id),
+                content: format!("cacheword newly visible message {id}"),
+                extra: json!({}),
+                snippets: vec![],
+                invocations: vec![],
+            }],
         };
+        index.add_conversation(&conversation(0))?;
+        index.commit()?;
+        let warm = open_cache_test_client(dir.path())?;
+        let initial = warm.search("cacheword", SearchFilters::default(), 0, 0, FieldMask::FULL)?;
+        assert_eq!(initial.len(), 1);
+
+        for id in 1..3 {
+            index.add_conversation(&conversation(id))?;
+        }
+        index.commit()?;
+        assert_eq!(
+            warm.total_docs(),
+            1,
+            "the retained reader has not reloaded yet"
+        );
+
+        // Admit the next reload deterministically. The old ordering computed
+        // an unlimited request's cap from the one-document reader before this
+        // reload and silently truncated the newly admitted generation to one.
+        *warm.last_reload.lock().unwrap() = None;
+        let actual = warm.search("cacheword", SearchFilters::default(), 0, 0, FieldMask::FULL)?;
+        assert_eq!(
+            actual.len(),
+            3,
+            "all newly published messages must be returned"
+        );
+        let cold = open_cache_test_client(dir.path())?;
+        let expected = cold.search("cacheword", SearchFilters::default(), 0, 0, FieldMask::FULL)?;
+        assert_eq!(
+            serde_json::to_value(&actual)?,
+            serde_json::to_value(&expected)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn result_cache_query_extension_matches_cold_ranking_and_repeats_exactly() -> Result<()> {
+        let dir = lexical_cache_fixture()?;
+        let warm = open_cache_test_client(dir.path())?;
+        let cold = open_cache_test_client(dir.path())?;
+        let prefix = warm.search("cacheword", SearchFilters::default(), 1, 0, FieldMask::FULL)?;
+        assert_eq!(prefix.len(), 1);
+        assert!(
+            prefix[0].content.contains("rareword"),
+            "cached hit survives the extended query"
+        );
+        let expected = cold.search(
+            "cacheword rareword",
+            SearchFilters::default(),
+            1,
+            0,
+            FieldMask::FULL,
+        )?;
+        assert_eq!(expected.len(), 1);
+        assert_ne!(
+            prefix[0].source_path, expected[0].source_path,
+            "the new term changes the winner"
+        );
+        let actual = warm.search(
+            "cacheword rareword",
+            SearchFilters::default(),
+            1,
+            0,
+            FieldMask::FULL,
+        )?;
+        assert_eq!(
+            serde_json::to_value(&actual)?,
+            serde_json::to_value(&expected)?
+        );
+        let hits_before = warm.cache_stats().cache_hits;
+        let repeated = warm.search(
+            "cacheword rareword",
+            SearchFilters::default(),
+            1,
+            0,
+            FieldMask::FULL,
+        )?;
+        assert_eq!(
+            serde_json::to_value(&repeated)?,
+            serde_json::to_value(&expected)?
+        );
+        assert_eq!(warm.cache_stats().cache_hits, hits_before + 1);
+
+        // A short cached page cannot certify a larger request or its offset.
+        for (limit, offset) in [(2, 0), (1, 1)] {
+            let expected = cold.search(
+                "cacheword rareword",
+                SearchFilters::default(),
+                limit,
+                offset,
+                FieldMask::new(true, true, true, false),
+            )?;
+            let actual = warm.search(
+                "cacheword rareword",
+                SearchFilters::default(),
+                limit,
+                offset,
+                FieldMask::FULL,
+            )?;
+            assert_eq!(
+                serde_json::to_value(&actual)?,
+                serde_json::to_value(&expected)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn result_cache_keeps_field_projections_independent_in_both_orders() -> Result<()> {
+        let dir = lexical_cache_fixture()?;
+        let projected = FieldMask::new(false, true, false, true);
+        for masks in [[projected, FieldMask::FULL], [FieldMask::FULL, projected]] {
+            let warm = open_cache_test_client(dir.path())?;
+            for mask in masks {
+                let cold = open_cache_test_client(dir.path())?;
+                let expected = cold.search("cacheword", SearchFilters::default(), 1, 0, mask)?;
+                let actual = warm.search("cacheword", SearchFilters::default(), 1, 0, mask)?;
+                assert_eq!(actual.len(), 1);
+                assert_eq!(actual[0].content.is_empty(), !mask.needs_content());
+                assert_eq!(actual[0].title.is_empty(), !mask.wants_title());
+                assert_eq!(
+                    serde_json::to_value(&actual)?,
+                    serde_json::to_value(&expected)?
+                );
+                let hits_before = warm.cache_stats().cache_hits;
+                let repeated = warm.search("cacheword", SearchFilters::default(), 1, 0, mask)?;
+                assert_eq!(
+                    serde_json::to_value(&repeated)?,
+                    serde_json::to_value(&expected)?
+                );
+                assert_eq!(warm.cache_stats().cache_hits, hits_before + 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn result_cache_rejects_late_publication_from_an_invalidated_generation() -> Result<()> {
+        let dir = lexical_cache_fixture()?;
+        let client = open_cache_test_client(dir.path())?;
+        let hits = client.search("cacheword", SearchFilters::default(), 1, 0, FieldMask::FULL)?;
+        let epoch = client.reload_epoch.load(Ordering::SeqCst);
+        let generation = client
+            .cache_stats()
+            .reader_generation
+            .expect("tracked generation");
+        client.track_generation(generation + 1);
+        client.put_cache(
+            "cacheword",
+            &SearchFilters::default(),
+            FieldMask::FULL,
+            epoch,
+            &hits,
+        );
+        assert!(
+            client
+                .cached_query_hits("cacheword", &SearchFilters::default(), FieldMask::FULL)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_skips_complex_queries() -> Result<()> {
+        let dir = lexical_cache_fixture()?;
+        let client = open_cache_test_client(dir.path())?;
 
         // Wildcard query should skip cache logic entirely (no miss recorded)
         let _ = client.search("foo*", SearchFilters::default(), 10, 0, FieldMask::FULL);
@@ -13022,10 +14330,11 @@ mod tests {
             stats.cache_miss, 1,
             "Simple query should trigger cache miss"
         );
+        Ok(())
     }
 
     #[test]
-    fn cache_prefix_lookup_handles_utf8_boundaries() {
+    fn cache_query_lookup_preserves_utf8_and_requires_exact_text() {
         let client = SearchClient {
             reader: LexicalReaderSlot::default(),
             sqlite: Mutex::new(None),
@@ -13065,39 +14374,22 @@ mod tests {
             conversation_id: None,
         }];
 
-        client.put_cache("こん", &SearchFilters::default(), &hits);
+        client.put_cache("こん", &SearchFilters::default(), FieldMask::FULL, 0, &hits);
 
         let cached = client
-            .cached_prefix_hits("こんにちは", &SearchFilters::default())
+            .cached_query_hits("こん", &SearchFilters::default(), FieldMask::FULL)
             .unwrap();
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].hit.title, "こんにちは");
+        assert!(
+            client
+                .cached_query_hits("こんにちは", &SearchFilters::default(), FieldMask::FULL)
+                .is_none()
+        );
     }
 
     #[test]
-    fn bloom_gate_rejects_missing_terms() {
-        let hit = SearchHit {
-            title: "hello world".into(),
-            snippet: "hello world".into(),
-            content: "hello world".into(),
-            content_hash: stable_content_hash("hello world"),
-            score: 1.0,
-            source_path: "p".into(),
-            agent: "a".into(),
-            workspace: "w".into(),
-            workspace_original: None,
-            created_at: None,
-            line_number: None,
-            match_type: MatchType::Exact,
-            source_id: "local".into(),
-            origin_kind: "local".into(),
-            origin_host: None,
-            conversation_id: None,
-        };
-        let cached = cached_hit_from(&hit);
-        assert!(hit_matches_query_cached(&cached, "hello"));
-        assert!(!hit_matches_query_cached(&cached, "missing"));
-
+    fn cache_metrics_count_each_outcome() {
         let metrics = Metrics::default();
         metrics.inc_cache_hits();
         metrics.inc_cache_miss();
@@ -13982,6 +15274,107 @@ mod tests {
         assert_eq!(hits[0].workspace, "/legacy");
         assert_eq!(hits[0].line_number, Some(5));
         assert_eq!(hits[0].content, "legacy auth token failure");
+
+        // The FTS projection outlives a canonical edit and deletion. Neither
+        // a cleared field nor an orphan has authority to expose shadow text.
+        {
+            let guard = client.sqlite_guard()?;
+            let conn = guard.as_ref().expect("legacy fixture");
+            conn.execute_batch_sync(
+                "UPDATE messages SET content='', created_at=NULL WHERE id=42;
+                 UPDATE conversations SET title='auth current', source_path='' WHERE id=1;
+                 INSERT INTO fts_messages(
+                    rowid, content, title, agent, workspace, source_path, created_at, message_id
+                 ) VALUES(2,'auth privateorphan','privateorphan','codex','/legacy','/stale',99,88);
+                 INSERT INTO messages(id, conversation_id, idx, content)
+                   VALUES(88,9999,0,'auth privateorphan');",
+            )?;
+        }
+        let live = client.search_sqlite_fts5(
+            Path::new(":memory:"),
+            "auth",
+            SearchFilters::default(),
+            5,
+            0,
+            FieldMask::FULL,
+        )?;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].title, "auth current");
+        assert!(live[0].content.is_empty());
+        assert!(live[0].snippet.is_empty());
+        assert!(live[0].source_path.is_empty());
+        assert_eq!(live[0].created_at, None);
+        for retired in ["privateorphan", "failure"] {
+            assert!(
+                client
+                    .search(retired, SearchFilters::default(), 5, 0, FieldMask::FULL)?
+                    .is_empty(),
+                "retired text must not identify a live conversation"
+            );
+        }
+        Ok(())
+    }
+
+    // Exercise the actual FTS5 rank statement even on FrankenSQLite versions
+    // whose MATCH emulation routes the public search through the source scan.
+    #[test]
+    fn sqlite_fts5_ranks_only_live_owners_before_offset() -> Result<()> {
+        for stores_text in [false, true] {
+            let db = rusqlite::Connection::open_in_memory()?;
+            let virtual_columns = if stores_text {
+                "message_id UNINDEXED"
+            } else {
+                "content=''"
+            };
+            db.execute_batch(&format!(
+                "CREATE TABLE conversations(id INTEGER PRIMARY KEY, title TEXT);
+                 CREATE TABLE messages(id INTEGER PRIMARY KEY, conversation_id INTEGER, content TEXT);
+                 CREATE VIRTUAL TABLE fts_messages USING fts5(content, title, {virtual_columns});
+                 INSERT INTO conversations VALUES(1,'topic');
+                 INSERT INTO messages VALUES(10,1,'needle'), (20,1,'needle'), (30,999,'needle');"
+            ))?;
+            // Identical match text makes FTS rowid the stable tie breaker.
+            // The first row names a deleted message, the second an absent
+            // conversation. Explicit legacy message IDs differ from rowids.
+            for (legacy_row, message_id) in [(1, 5), (2, 30), (3, 10), (4, 20)] {
+                if stores_text {
+                    db.execute(
+                        "INSERT INTO fts_messages(rowid,content,title,message_id)
+                         VALUES(?1,'needle','topic',?2)",
+                        rusqlite::params![legacy_row, message_id],
+                    )?;
+                } else {
+                    db.execute(
+                        "INSERT INTO fts_messages(rowid,content,title) VALUES(?1,'needle','topic')",
+                        [message_id],
+                    )?;
+                }
+            }
+
+            let (rank, _) = SearchClient::sqlite_fts5_rank_query(
+                "needle",
+                1,
+                1,
+                SqliteFtsSchema {
+                    uses_message_id: stores_text,
+                    stores_text,
+                },
+                SqliteFtsMatchMode::Table,
+            );
+            let page = |offset: i64| -> rusqlite::Result<Option<i64>> {
+                db.query_row(
+                    &rank,
+                    rusqlite::params!["{content title} : (needle)", 1, offset],
+                    |row| row.get(0),
+                )
+            };
+            assert_eq!(page(0)?, Some(10));
+            assert_eq!(page(1)?, Some(20));
+            if stores_text {
+                db.execute("UPDATE messages SET content='revised' WHERE id=10", [])?;
+                assert_eq!(page(0)?, None, "stale legacy rank requires a source scan");
+            }
+        }
         Ok(())
     }
 
@@ -14061,7 +15454,12 @@ mod tests {
         )?;
 
         let client = SearchClient {
-            reader: LexicalReaderSlot::new(dir.path().to_path_buf(), reader),
+            reader: LexicalReaderSlot::new(
+                dir.path().to_path_buf(),
+                reader,
+                Some(PrivacySnapshot::for_index(dir.path())?),
+                None,
+            ),
             sqlite: Mutex::new(Some(conn.into_connection())),
             sqlite_path: None,
             prefix_cache: Mutex::new(CacheShards::new(*CACHE_TOTAL_CAP, *CACHE_BYTE_CAP)),
@@ -14788,46 +16186,28 @@ mod tests {
     fn sqlite_fts5_ranked_phase_defers_content_decode_until_after_limit() {
         let (rank_sql, params) = SearchClient::sqlite_fts5_rank_query(
             "auth",
-            &SearchFilters::default(),
             50,
             0,
-            false,
+            SqliteFtsSchema {
+                uses_message_id: false,
+                stores_text: false,
+            },
             SqliteFtsMatchMode::Table,
         );
-        let hydrate_sql = SearchClient::sqlite_fts5_hydrate_query(
-            2,
-            FieldMask::new(true, true, true, true),
-            false,
-        );
+        let hydrate_sql = SearchClient::sqlite_fts5_message_hydrate_query(&[1, 2], FieldMask::FULL);
 
         assert!(
-            !rank_sql.contains("fts_messages.content"),
-            "rank query must not decode large content rows before LIMIT"
+            !rank_sql.contains("fts_messages.content") && !rank_sql.contains("m.content"),
+            "a contentless index ranks keys without decoding canonical message bodies"
         );
-        assert!(
-            hydrate_sql.contains("fts_messages.content"),
-            "hydration query should still provide requested content"
-        );
-        assert!(
-            rank_sql.contains("LIMIT ? OFFSET ?"),
-            "rank query must apply page bounds before hydration"
-        );
+        assert!(hydrate_sql.contains("m.content"));
+        assert!(!hydrate_sql.contains("fts_messages"));
+        assert!(rank_sql.contains("LIMIT ? OFFSET ?"));
         assert_eq!(params.len(), 3, "fts query plus limit and offset params");
     }
 
     #[test]
     fn sqlite_fts5_hydration_chunks_stay_below_bind_variable_limit() {
-        let oversized_row_count = SQLITE_MAX_VARIABLE_NUMBER + 1;
-        let unchunked_sql = SearchClient::sqlite_fts5_hydrate_query(
-            oversized_row_count,
-            FieldMask::new(true, true, true, true),
-            false,
-        );
-        assert!(
-            unchunked_sql.matches('?').count() > SQLITE_MAX_VARIABLE_NUMBER,
-            "the pre-fix one-shot hydration query would exceed frankensqlite's bind limit"
-        );
-
         let ranked_rows: Vec<(i64, f64)> = (0..(SQLITE_FTS5_HYDRATE_PARAM_CHUNK + 17))
             .map(|idx| (idx as i64, idx as f64))
             .collect();
@@ -14835,16 +16215,11 @@ mod tests {
             .map(<[(i64, f64)]>::len)
             .collect();
 
-        assert_eq!(
-            chunk_sizes,
-            vec![SQLITE_FTS5_HYDRATE_PARAM_CHUNK, 17],
-            "large fallback pages must hydrate in bounded chunks while preserving rank windows"
-        );
+        assert_eq!(chunk_sizes, vec![SQLITE_FTS5_HYDRATE_PARAM_CHUNK, 17]);
         assert!(
             chunk_sizes
                 .iter()
-                .all(|chunk_size| *chunk_size <= SQLITE_MAX_VARIABLE_NUMBER),
-            "every hydration chunk must fit under frankensqlite's bind-variable ceiling"
+                .all(|size| *size <= SQLITE_MAX_VARIABLE_NUMBER)
         );
     }
 
@@ -15186,6 +16561,39 @@ mod tests {
         assert_eq!(remote_hits.len(), 1);
         assert_eq!(remote_hits[0].source_id, "local");
         assert_eq!(remote_hits[0].origin_kind, "local");
+
+        // The remote conversation sorts first. An out-of-scope row must
+        // never occupy the requested page or be hydrated for display.
+        let mut filters = SearchFilters {
+            session_paths: HashSet::from(["/tmp/local.jsonl".to_owned()]),
+            ..SearchFilters::default()
+        };
+        let local_page = client.browse_by_date(filters.clone(), 1, 0, true, FieldMask::FULL)?;
+        assert_eq!(local_page.len(), 1);
+        assert_eq!(local_page[0].source_path, "/tmp/local.jsonl");
+        assert!(
+            client
+                .browse_by_date(filters.clone(), 1, 1, true, FieldMask::FULL)?
+                .is_empty()
+        );
+
+        // Put the local and remote paths in different batches. Both batches
+        // must share a global order/offset and compare paths exactly.
+        filters
+            .session_paths
+            .extend((0..DATE_BROWSE_PATH_BATCH).map(|i| format!("/tmp/missing-{i}.jsonl")));
+        filters.session_paths.insert("/tmp/REMOTE.jsonl".into());
+        assert!(
+            client
+                .browse_by_date(filters.clone(), 1, 1, false, FieldMask::FULL)?
+                .is_empty()
+        );
+        filters.session_paths.insert("/tmp/remote.jsonl".into());
+        for (newest, expected) in [(true, "/tmp/local.jsonl"), (false, "/tmp/remote.jsonl")] {
+            let page = client.browse_by_date(filters.clone(), 1, 1, newest, FieldMask::FULL)?;
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].source_path, expected);
+        }
 
         Ok(())
     }
@@ -15947,8 +17355,9 @@ mod tests {
             source_filter: SourceFilter::SourceId("remote-a".to_string()),
             session_paths: HashSet::from(["/tmp/session.jsonl".to_string()]),
         };
-        let (sql, params) =
-            SearchClient::sqlite_message_scan_query_sql(FieldMask::FULL, &filters, 7);
+        let (sql, params) = SearchClient::sqlite_message_scan_query_sql(&filters, 7);
+        assert_eq!(sql.matches("COALESCE(m.content, '')").count(), 1);
+        assert_eq!(sql.matches("COALESCE(c.title, '')").count(), 1);
         let limit_pos = sql
             .find(" ORDER BY m.id LIMIT ?")
             .expect("bounded scan limit");
@@ -15970,7 +17379,6 @@ mod tests {
         assert_eq!(params.len(), 7, "six filter values plus scan limit");
 
         let (local_sql, _) = SearchClient::sqlite_message_scan_query_sql(
-            FieldMask::FULL,
             &SearchFilters {
                 source_filter: SourceFilter::Local,
                 ..SearchFilters::default()
@@ -15978,7 +17386,6 @@ mod tests {
             7,
         );
         let (remote_sql, _) = SearchClient::sqlite_message_scan_query_sql(
-            FieldMask::FULL,
             &SearchFilters {
                 source_filter: SourceFilter::Remote,
                 ..SearchFilters::default()
@@ -16148,6 +17555,28 @@ mod tests {
         )?;
         assert_eq!(offset_hit.len(), 1);
         assert_eq!(offset_hit[0].content, "needle");
+
+        // Titles still participate in matching when projected out. Content
+        // remains available to downstream noise classification and hashing.
+        let masked = client.search_sqlite_message_scan(
+            conn.connection(),
+            SqliteMessageScanRequest {
+                raw_query: "fallback",
+                filters: &filters,
+                limit: 3,
+                offset: 0,
+                scan_page_rows: 1,
+                field_mask: FieldMask::new(true, false, false, false),
+                query_match_type: MatchType::Exact,
+            },
+        )?;
+        assert_eq!(masked.len(), 3);
+        assert!(
+            masked
+                .iter()
+                .all(|hit| hit.title.is_empty() && hit.snippet.is_empty())
+        );
+        assert_eq!(masked[0].content, "prefix noise");
         Ok(())
     }
 
@@ -16491,19 +17920,33 @@ mod tests {
                     message_id: 1,
                     chunk_idx: 0,
                     score: 0.9,
+                    identity: None,
                 },
                 VectorSearchResult {
                     message_id: 2,
                     chunk_idx: 0,
                     score: 0.8,
+                    identity: None,
                 },
             ],
             FieldMask::new(false, true, true, true),
         )?;
         assert_eq!(hits.len(), 2);
-        assert!(hits.iter().all(|(_, hit)| hit.content.is_empty()));
+        assert_eq!(hits[0].1.content, first);
+        assert_eq!(hits[1].1.content, second);
         assert!(hits.iter().all(|(_, hit)| !hit.snippet.is_empty()));
         assert_ne!(hits[0].1.content_hash, hits[1].1.content_hash);
+
+        let (_, projected) = client.postprocess_hits_page(
+            hits.into_iter().map(|(_, hit)| hit).collect(),
+            Some("semantic"),
+            &SearchFilters::default(),
+            2,
+            0,
+            FieldMask::new(false, true, true, true),
+        );
+        assert_eq!(projected.len(), 2);
+        assert!(projected.iter().all(|hit| hit.content.is_empty()));
 
         Ok(())
     }
@@ -16935,6 +18378,7 @@ mod tests {
                 message_id: 1,
                 chunk_idx: 0,
                 score: 0.9,
+                identity: None,
             }],
             FieldMask::new(false, true, true, true),
         )?;
@@ -17010,6 +18454,7 @@ mod tests {
                 message_id: 1,
                 chunk_idx: 0,
                 score: 0.9,
+                identity: None,
             }],
             FieldMask::new(false, true, true, true),
         )?;
@@ -17220,6 +18665,7 @@ mod tests {
                 message_id: 1,
                 chunk_idx: 0,
                 score: 0.9,
+                identity: None,
             }],
             FieldMask::new(false, true, true, true),
         )?;
@@ -17836,7 +19282,11 @@ mod tests {
             let cache = client.prefix_cache.lock().unwrap();
             let shard = cache.shard_opt("global").unwrap();
             // "app" should be in cache
-            assert!(shard.contains(&client.cache_key("app", &SearchFilters::default())));
+            assert!(shard.contains(&client.cache_key(
+                "app",
+                &SearchFilters::default(),
+                FieldMask::FULL
+            )));
         }
 
         // 4. Add new doc with "apricot"
@@ -17928,7 +19378,13 @@ mod tests {
         };
         let hits = vec![hit];
 
-        client.put_cache("hello", &SearchFilters::default(), &hits);
+        client.put_cache(
+            "hello",
+            &SearchFilters::default(),
+            FieldMask::FULL,
+            0,
+            &hits,
+        );
         {
             let cache = client.prefix_cache.lock().unwrap();
             assert!(!cache.shards.is_empty());
@@ -17994,13 +19450,13 @@ mod tests {
 
         let mut filters = SearchFilters::default();
         filters.agents.insert("agent1".into());
-        client.put_cache("a", &filters, &hits);
+        client.put_cache("a", &filters, FieldMask::FULL, 0, &hits);
         filters.agents.clear();
         filters.agents.insert("agent2".into());
-        client.put_cache("b", &filters, &hits);
+        client.put_cache("b", &filters, FieldMask::FULL, 0, &hits);
         filters.agents.clear();
         filters.agents.insert("agent3".into());
-        client.put_cache("c", &filters, &hits);
+        client.put_cache("c", &filters, FieldMask::FULL, 0, &hits);
 
         let stats = client.cache_stats();
         assert!(stats.total_cost <= stats.total_cap);
@@ -18074,7 +19530,7 @@ mod tests {
         let mut filters = SearchFilters::default();
         filters.workspaces.insert("/tmp/cass-workspace".into());
 
-        client.maybe_schedule_adaptive_query_prewarm("hel", &filters);
+        client.maybe_schedule_adaptive_query_prewarm("hel", &filters, FieldMask::FULL);
         assert!(
             rx.try_recv().is_err(),
             "cold prefixes should not schedule adaptive prewarm"
@@ -18084,15 +19540,21 @@ mod tests {
         hit.snippet = "hello".into();
         hit.content = "hello world".into();
         hit.content_hash = stable_content_hash(&hit.content);
-        client.put_cache("hel", &filters, std::slice::from_ref(&hit));
+        client.put_cache(
+            "hel",
+            &filters,
+            FieldMask::FULL,
+            0,
+            std::slice::from_ref(&hit),
+        );
 
         let total_cost_before = client.cache_stats().total_cost;
-        client.maybe_schedule_adaptive_query_prewarm("hel", &filters);
+        client.maybe_schedule_adaptive_query_prewarm("hel", &filters, FieldMask::FULL);
         assert!(
             rx.try_recv().is_err(),
             "an exact cached query should not schedule redundant prewarm"
         );
-        client.maybe_schedule_adaptive_query_prewarm("hello", &filters);
+        client.maybe_schedule_adaptive_query_prewarm("hello", &filters, FieldMask::FULL);
 
         let job = rx
             .try_recv()
@@ -18139,15 +19601,21 @@ mod tests {
         };
         let filters = SearchFilters::default();
 
-        client.put_cache("hel", &filters, std::slice::from_ref(&hit));
-        client.maybe_schedule_adaptive_query_prewarm("zebra", &filters);
+        client.put_cache(
+            "hel",
+            &filters,
+            FieldMask::FULL,
+            0,
+            std::slice::from_ref(&hit),
+        );
+        client.maybe_schedule_adaptive_query_prewarm("zebra", &filters, FieldMask::FULL);
         assert_eq!(
             client.cache_stats().prewarm_skipped_pressure,
             0,
             "cold queries should not be counted as pressure-skipped prewarm jobs"
         );
 
-        client.maybe_schedule_adaptive_query_prewarm("hello", &filters);
+        client.maybe_schedule_adaptive_query_prewarm("hello", &filters, FieldMask::FULL);
 
         assert!(
             rx.try_recv().is_err(),
@@ -18205,16 +19673,22 @@ mod tests {
         client.put_cache(
             "query1",
             &SearchFilters::default(),
+            FieldMask::FULL,
+            0,
             std::slice::from_ref(&hit),
         );
         client.put_cache(
             "query2",
             &SearchFilters::default(),
+            FieldMask::FULL,
+            0,
             std::slice::from_ref(&hit),
         );
         client.put_cache(
             "query3",
             &SearchFilters::default(),
+            FieldMask::FULL,
+            0,
             std::slice::from_ref(&hit),
         );
 
@@ -18418,9 +19892,27 @@ mod tests {
         };
 
         // Put 3 large entries - should trigger byte-based evictions
-        client.put_cache("q1", &SearchFilters::default(), std::slice::from_ref(&hit));
-        client.put_cache("q2", &SearchFilters::default(), std::slice::from_ref(&hit));
-        client.put_cache("q3", &SearchFilters::default(), std::slice::from_ref(&hit));
+        client.put_cache(
+            "q1",
+            &SearchFilters::default(),
+            FieldMask::FULL,
+            0,
+            std::slice::from_ref(&hit),
+        );
+        client.put_cache(
+            "q2",
+            &SearchFilters::default(),
+            FieldMask::FULL,
+            0,
+            std::slice::from_ref(&hit),
+        );
+        client.put_cache(
+            "q3",
+            &SearchFilters::default(),
+            FieldMask::FULL,
+            0,
+            std::slice::from_ref(&hit),
+        );
 
         let stats = client.cache_stats();
         assert!(
@@ -19488,6 +20980,130 @@ mod tests {
         );
     }
 
+    /// coding_agent_session_search-7hvlg (GH #518 follow-up): the automatic
+    /// `*term*` retry only refines a search that already succeeded. Its
+    /// dictionary walk can run out of the query fuel the plain lookup fit in;
+    /// the plain query's hits must come back, with `wildcard_fallback_skipped`
+    /// naming the cause, instead of the whole search failing.
+    #[test]
+    fn search_with_fallback_keeps_exact_hits_when_the_wildcard_retry_runs_out_of_fuel() -> Result<()>
+    {
+        let dir = TempDir::new()?;
+        let mut index = TantivyIndex::open_or_create(dir.path())?;
+        let conversation = |id: usize, content: String| NormalizedConversation {
+            agent_slug: "codex".into(),
+            external_id: None,
+            title: Some(format!("doc-{id}")),
+            workspace: Some(std::path::PathBuf::from("/ws")),
+            source_path: dir.path().join(format!("{id}.jsonl")),
+            started_at: Some(100),
+            ended_at: None,
+            metadata: serde_json::json!({}),
+            messages: vec![NormalizedMessage {
+                idx: 0,
+                role: "user".into(),
+                author: None,
+                created_at: Some(100),
+                content,
+                extra: serde_json::json!({}),
+                snippets: vec![],
+                invocations: Vec::new(),
+            }],
+        };
+        // Many distinct terms over a few segments give the retry's
+        // dictionary walk real work; one document holds the needle.
+        for id in 0..400 {
+            let words = (0..16)
+                .map(|word| format!("filler{id}x{word}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            index.add_conversation(&conversation(id, words))?;
+            if id % 100 == 99 {
+                index.commit()?;
+            }
+        }
+        index.add_conversation(&conversation(400, "needleword appears once".into()))?;
+        index.commit()?;
+
+        let client_with_budget = |budget: u64| -> Result<SearchClient> {
+            let reader = crate::search::quill_bridge::open_cass_reader_with_query_fuel_budget(
+                dir.path(),
+                budget,
+            )?;
+            SearchClient::from_opened_lexical_index(
+                crate::search::tantivy::OpenedLexicalIndex {
+                    path: dir.path().to_path_buf(),
+                    reader: Some((
+                        reader,
+                        crate::search::quill_bridge::QuillCassFields::compiled(),
+                    )),
+                    federated_readers: None,
+                    privacy: PrivacySnapshot::for_index(dir.path()).map(Some),
+                },
+                None,
+                SearchClientOptions::default(),
+            )?
+            .context("a reader is present")
+        };
+        let plain = |budget: u64| {
+            client_with_budget(budget)?.search(
+                "needleword",
+                SearchFilters::default(),
+                10,
+                0,
+                FieldMask::FULL,
+            )
+        };
+        let budget = (0..40)
+            .map(|shift| 1_u64 << shift)
+            .find(|budget| plain(*budget).is_ok())
+            .expect("the plain lookup fits some budget");
+        // Precondition: at that budget the retry's walk does not fit.
+        let refused = client_with_budget(budget)?
+            .search(
+                "*needleword*",
+                SearchFilters::default(),
+                10,
+                0,
+                FieldMask::FULL,
+            )
+            .expect_err("`*needleword*` must cost more fuel than the plain lookup");
+        assert!(
+            crate::search::quill_bridge::is_query_fuel_exhausted(&refused),
+            "{refused:#}"
+        );
+
+        let client = client_with_budget(budget)?;
+        let result = client.search_with_fallback(
+            "needleword",
+            SearchFilters::default(),
+            10,
+            0,
+            5,
+            FieldMask::FULL,
+        )?;
+        assert_eq!(result.hits.len(), 1, "budget {budget}: the plain hit");
+        assert!(!result.wildcard_fallback);
+        assert_eq!(
+            client.wildcard_fallback_skipped_reason(),
+            Some(WILDCARD_FALLBACK_SKIPPED_QUERY_FUEL_EXHAUSTED)
+        );
+
+        // Control: with fuel to spare the retry runs and nothing is skipped.
+        let client = client_with_budget(budget.saturating_mul(1 << 20))?;
+        let result = client.search_with_fallback(
+            "needleword",
+            SearchFilters::default(),
+            10,
+            0,
+            5,
+            FieldMask::FULL,
+        )?;
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(client.wildcard_fallback_skipped_reason(), None);
+        Ok(())
+    }
+
     #[test]
     fn search_with_fallback_skips_when_query_has_wildcards() -> Result<()> {
         let dir = TempDir::new()?;
@@ -20162,6 +21778,333 @@ mod tests {
     // ============================================================
 
     #[test]
+    fn gh564_all_noise_first_window_retries_for_a_lower_ranked_valid_hit() -> Result<()> {
+        use frankensearch::quill::cass::CassDocument;
+
+        let directory = TempDir::new()?;
+        let query = "deploy cache stall";
+        let documents = [
+            (1, "[Tool: deploy cache stall"),
+            (2, "[Tool: deploy cache stall"),
+            (
+                3,
+                "We checked the deploy and found the cache stall after restarting the worker. The diagnostic details explain the configuration and retained logs.",
+            ),
+        ]
+        .into_iter()
+        .map(|(id, content)| CassDocument {
+            agent: "claude_code".into(),
+            workspace: Some("/work".into()),
+            workspace_original: None,
+            source_path: format!("/history/retry-{id}.jsonl"),
+            msg_idx: 0,
+            created_at: Some(1_700_000_000_000 + id),
+            title: Some("retry fixture".into()),
+            content: content.into(),
+            source_id: "local".into(),
+            origin_kind: "local".into(),
+            origin_host: None,
+            conversation_id: Some(id),
+        })
+        .collect::<Vec<_>>();
+        let mut writer = TantivyIndex::open_or_create(directory.path())?;
+        writer.add_prebuilt_documents_slice(&documents)?;
+        writer.commit()?;
+        drop(writer);
+        let client = SearchClient::open(directory.path(), None)?.expect("native reader");
+        let (reader, fields) = client.reader.get().expect("single native reader");
+        let parser = frankensearch::quill::query::CassQueryParser::new(
+            frankensearch::quill::schema::CASS_SEMANTIC_SCHEMA,
+        )
+        .map_err(|error| anyhow!("query parser: {error}"))?;
+        let parsed = indexed_terms::parse(&parser, query, &FsCassQueryFilters::default());
+        let raw = execute_query_with_bounded_exact_count(&reader, &parsed, 3, 0)?;
+        let ranked_ids = raw
+            .hits
+            .iter()
+            .map(|hit| {
+                crate::search::quill_bridge::stored_i64(
+                    &reader,
+                    fields.conversation_id,
+                    hit.global_docid,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(ranked_ids.len(), 3);
+        assert!(ranked_ids[..2].iter().all(|id| matches!(id, Some(1 | 2))));
+        assert_eq!(ranked_ids[2], Some(3));
+
+        // A page of one first fetches two candidates, both confirmed noise.
+        // The valid third candidate is reachable only through the existing
+        // bounded retry; admission must not erase its saturation evidence.
+        for mask in [
+            FieldMask::new(false, false, false, false),
+            FieldMask::new(false, true, true, false),
+            FieldMask::new(true, true, true, false),
+        ] {
+            let hits = client.search(query, SearchFilters::default(), 1, 0, mask)?;
+            assert_eq!(hits.len(), 1, "{mask:?}");
+            assert_eq!(hits[0].conversation_id, Some(3), "{mask:?}");
+            assert_eq!(hits[0].content.is_empty(), !mask.needs_content());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gh564_federated_noise_filter_preserves_original_shard_ranks() -> Result<()> {
+        use frankensearch::quill::cass::CassDocument;
+
+        let directory = TempDir::new()?;
+        let shard_a = directory.path().join("shard-a");
+        let shard_b = directory.path().join("shard-b");
+        let query = "deploy cache stall";
+        let document = |id: i64, source_path: &str, content: &str| CassDocument {
+            agent: "claude_code".into(),
+            workspace: Some("/work".into()),
+            workspace_original: None,
+            source_path: source_path.into(),
+            msg_idx: 0,
+            created_at: Some(1_700_000_000_000 + id),
+            title: Some("federated fixture".into()),
+            content: content.into(),
+            source_id: "local".into(),
+            origin_kind: "local".into(),
+            origin_host: None,
+            conversation_id: Some(id),
+        };
+        let mut writer_a = TantivyIndex::open_or_create(&shard_a)?;
+        writer_a.add_prebuilt_documents_slice(&[
+            document(1, "/history/noise.jsonl", "[Tool: deploy cache stall"),
+            document(
+                2,
+                "/history/a.jsonl",
+                "We checked the deploy and found the cache stall after restarting the worker. The diagnostic details explain the configuration and retained logs.",
+            ),
+        ])?;
+        writer_a.commit()?;
+        drop(writer_a);
+        let mut writer_b = TantivyIndex::open_or_create(&shard_b)?;
+        writer_b.add_prebuilt_documents_slice(&[document(
+            3,
+            "/history/z.jsonl",
+            "The deploy cache stall was resolved.",
+        )])?;
+        writer_b.commit()?;
+        drop(writer_b);
+
+        let reader_a = crate::search::quill_bridge::open_cass_reader(&shard_a)?;
+        let reader_b = crate::search::quill_bridge::open_cass_reader(&shard_b)?;
+        let fields = crate::search::quill_bridge::QuillCassFields::compiled();
+        let parser = frankensearch::quill::query::CassQueryParser::new(
+            frankensearch::quill::schema::CASS_SEMANTIC_SCHEMA,
+        )
+        .map_err(|error| anyhow!("query parser: {error}"))?;
+        let parsed = indexed_terms::parse(&parser, query, &FsCassQueryFilters::default());
+        let raw = execute_query_with_bounded_exact_count(&reader_a, &parsed, 2, 0)?;
+        let ranked_ids = raw
+            .hits
+            .iter()
+            .map(|hit| {
+                crate::search::quill_bridge::stored_i64(
+                    &reader_a,
+                    fields.conversation_id,
+                    hit.global_docid,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(ranked_ids, vec![Some(1), Some(2)]);
+
+        // Admit real Quill shard readers directly: the legacy bundle
+        // publisher used by the older federated fixture is Tantivy-only.
+        let client = SearchClient::from_opened_lexical_index(
+            crate::search::tantivy::OpenedLexicalIndex {
+                path: directory.path().to_path_buf(),
+                reader: None,
+                federated_readers: Some(vec![(reader_a, fields), (reader_b, fields)]),
+                privacy: PrivacySnapshot::for_index(directory.path()).map(Some),
+            },
+            None,
+            SearchClientOptions {
+                enable_reload: false,
+                enable_warm: false,
+                strict_read_only: true,
+            },
+        )?
+        .expect("federated native reader");
+        assert!(client.reader.get().is_none());
+        assert_eq!(client.total_docs(), 3);
+
+        for mask in [
+            FieldMask::new(false, true, true, false),
+            FieldMask::new(true, true, true, false),
+        ] {
+            let hits = client.search(query, SearchFilters::default(), 2, 0, mask)?;
+            let ids = hits
+                .iter()
+                .map(|hit| hit.conversation_id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, vec![Some(3), Some(2)], "{mask:?}");
+            // If admission compacted shard A's ranks, both would score as
+            // rank zero and the /history/a.jsonl tie-break would win instead.
+            assert_eq!(hits[0].score, federated_rrf_score(0));
+            assert_eq!(hits[1].score, federated_rrf_score(1));
+            assert!(hits[0].score > hits[1].score);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gh564_noise_filter_precedes_all_lexical_projections() -> Result<()> {
+        use frankensearch::quill::cass::CassDocument;
+
+        let dir = TempDir::new()?;
+        let index_path = dir.path().join("noise-index");
+        let mut index = TantivyIndex::open_or_create(&index_path)?;
+        let conn = SearchSqliteFixture::in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                id INTEGER PRIMARY KEY,
+                conversation_id INTEGER NOT NULL,
+                idx INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                UNIQUE(conversation_id, idx)
+             );",
+        )?;
+        let query = "deploy cache stall";
+        let mut contents: Vec<String> = (1..=24)
+            .map(|step| format!("[Tool: Bash - deploy check {step}: did the cache stall]"))
+            .collect();
+        contents.extend((1..=4).map(|step| {
+            format!(
+                "note {step}: {} After the deploy the cache had a stall.",
+                "ordinary prose ".repeat(30)
+            )
+        }));
+        // Neither a long, valid wrapper nor a hidden prompt marker can be
+        // classified from the stored prefix. Both need the same bounded
+        // candidate hydration for minimal, snippet, full, and preview masks.
+        contents.push(format!(
+            "[Tool: Bash - deploy cache stall {}]",
+            "工具 ".repeat(1000)
+        ));
+        contents.push(format!(
+            "deploy cache stall {} follow the AGENTS.md instructions",
+            "ordinary prose ".repeat(1000)
+        ));
+        contents.extend([
+            "[Tool: Bash - deploy cache stall".into(),
+            "[Tool:]".into(),
+            "[Tool: ]".into(),
+            "Acknowledged.".into(),
+        ]);
+
+        let documents: Vec<_> = contents
+            .iter()
+            .enumerate()
+            .map(|(index, content)| CassDocument {
+                agent: "claude_code".into(),
+                workspace: Some("/work".into()),
+                workspace_original: None,
+                source_path: "/history/noise.jsonl".into(),
+                msg_idx: index as u64,
+                created_at: Some(1_700_000_000_000 + index as i64),
+                title: Some(query.into()),
+                content: content.clone(),
+                source_id: "local".into(),
+                origin_kind: "local".into(),
+                origin_host: None,
+                conversation_id: Some(1),
+            })
+            .collect();
+        for (index, content) in contents.iter().enumerate() {
+            conn.execute_with_params(
+                "INSERT INTO messages(id, conversation_id, idx, content) VALUES(?1, 1, ?2, ?3)",
+                &[
+                    fsqlite_types::value::SqliteValue::Integer(index as i64 + 1),
+                    fsqlite_types::value::SqliteValue::Integer(index as i64),
+                    fsqlite_types::value::SqliteValue::Text(content.clone().into()),
+                ],
+            )?;
+        }
+        index.add_prebuilt_documents_slice(&documents)?;
+        index.commit()?;
+        drop(index);
+        let client = SearchClient::open(&index_path, None)?.expect("lexical client");
+        *client.sqlite.lock().unwrap() = Some(conn.into_connection());
+
+        let expected = client.search(query, SearchFilters::default(), 100, 0, FieldMask::FULL)?;
+        assert_eq!(expected.len(), 29);
+        assert!(expected.iter().all(|hit| hit.line_number.unwrap() <= 29));
+        let identity = |hits: &[SearchHit]| {
+            hits.iter()
+                .map(|hit| (hit.conversation_id, hit.line_number, hit.content_hash))
+                .collect::<Vec<_>>()
+        };
+        for mask in [
+            FieldMask::new(false, false, false, false),
+            FieldMask::new(false, false, true, false),
+            FieldMask::new(false, true, true, true),
+            FieldMask::new(true, false, false, true),
+            FieldMask::FULL,
+            FieldMask::FULL.with_preview_content_limit(Some(32)),
+        ] {
+            for (limit, offset) in [(100, 0), (5, 0), (5, 3)] {
+                let baseline = client.search(
+                    query,
+                    SearchFilters::default(),
+                    limit,
+                    offset,
+                    FieldMask::new(true, true, true, false),
+                )?;
+                for _ in 0..2 {
+                    let hits =
+                        client.search(query, SearchFilters::default(), limit, offset, mask)?;
+                    assert_eq!(
+                        identity(&hits),
+                        identity(&baseline),
+                        "{mask:?}, {limit}/{offset}"
+                    );
+                    assert!(
+                        hits.iter()
+                            .all(|hit| hit.content.is_empty() == !mask.needs_content())
+                    );
+                    assert!(
+                        hits.iter()
+                            .all(|hit| hit.snippet.is_empty() == !mask.wants_snippet())
+                    );
+                    assert!(
+                        hits.iter()
+                            .all(|hit| hit.title.is_empty() == !mask.wants_title())
+                    );
+                    if let Some(bound) = mask.preview_content_limit() {
+                        assert!(hits.iter().all(|hit| hit.content.chars().count() <= bound));
+                    }
+                    let fused = rrf_fuse_hits(&hits, &[], query, limit, 0);
+                    assert_eq!(
+                        identity(&fused),
+                        identity(&hits),
+                        "fusion reclassified a projection"
+                    );
+                }
+            }
+        }
+        let prompt_hits = client.search(
+            "AGENTS.md instructions",
+            SearchFilters::default(),
+            10,
+            0,
+            FieldMask::new(false, true, false, false),
+        )?;
+        assert_eq!(
+            prompt_hits.len(),
+            1,
+            "explicit prompt queries retain instruction text"
+        );
+        assert_eq!(prompt_hits[0].line_number, Some(30));
+        Ok(())
+    }
+
+    #[test]
     fn tantivy_search_hydrates_long_content_when_content_field_is_not_stored() -> Result<()> {
         let dir = TempDir::new()?;
         let db_path = dir.path().join("cass.db");
@@ -20289,8 +22232,9 @@ mod tests {
             !bounded_hits[0]
                 .content
                 .contains("needle appears past the preview boundary"),
-            "bounded preview content should not hydrate the full sqlite row"
+            "bounded output must omit the tail even when classification hydrates it"
         );
+        assert_eq!(bounded_hits[0].content.chars().count(), 200);
 
         let short_client =
             SearchClient::open(&index_path, Some(&db_path))?.expect("db-backed client");
@@ -20991,9 +22935,9 @@ mod tests {
         let mut filters_ws = SearchFilters::default();
         filters_ws.workspaces.insert("/ws".into());
 
-        let key_empty = client.cache_key("test", &filters_empty);
-        let key_agent = client.cache_key("test", &filters_agent);
-        let key_ws = client.cache_key("test", &filters_ws);
+        let key_empty = client.cache_key("test", &filters_empty, FieldMask::FULL);
+        let key_agent = client.cache_key("test", &filters_agent, FieldMask::FULL);
+        let key_ws = client.cache_key("test", &filters_ws, FieldMask::FULL);
 
         // All keys should be different
         assert_ne!(
@@ -21012,7 +22956,7 @@ mod tests {
         // Same filter should produce same key
         let mut filters_agent2 = SearchFilters::default();
         filters_agent2.agents.insert("codex".into());
-        let key_agent2 = client.cache_key("test", &filters_agent2);
+        let key_agent2 = client.cache_key("test", &filters_agent2, FieldMask::FULL);
         assert_eq!(key_agent, key_agent2, "Same filter should produce same key");
     }
 
@@ -21160,6 +23104,70 @@ mod tests {
     }
 
     #[test]
+    fn empty_groups_are_refused_by_reading_and_both_sqlite_query_lanes() {
+        for raw in [
+            "backup AND ()",
+            "backup OR ()",
+            "NOT (backup AND ())",
+            "backup OR (NOT)",
+            "backup OR (AND OR)",
+            "backup AND (( ))",
+            "backup OR (",
+            "backup OR (NOT",
+            "kérlek OR ()",
+            "NOT (kérlek AND ())",
+        ] {
+            let tokens = cass_bool_tokens(raw);
+            assert!(!cass_bool_groups_have_operands(&tokens), "{raw:?}");
+            assert!(read_query(raw).structure.is_none(), "{raw:?}");
+            assert!(transpile_to_fts5(raw).is_none(), "{raw:?}");
+            assert!(
+                SearchClient::sqlite_message_scan_query(raw).is_none(),
+                "{raw:?}"
+            );
+        }
+        // Syntactic operands can also disappear during a lane's own
+        // normalization. An entered group must not be dropped afterward.
+        for raw in ["backup AND (!!!)", "backup OR (\"\")"] {
+            assert!(transpile_to_fts5(raw).is_none(), "{raw:?}");
+            assert!(
+                SearchClient::sqlite_message_scan_query(raw).is_none(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonempty_groups_keep_recovery_and_opaque_parentheses() {
+        for raw in [
+            "(backup)",
+            "((backup))",
+            "backup AND (restore",
+            "\"backup () restore\"",
+            "backup()",
+            "backup(foo)",
+        ] {
+            let tokens = cass_bool_tokens(raw);
+            assert!(cass_bool_groups_have_operands(&tokens), "{raw:?}");
+            assert!(read_query(raw).structure.is_some(), "{raw:?}");
+            assert!(transpile_to_fts5(raw).is_some(), "{raw:?}");
+            assert!(
+                SearchClient::sqlite_message_scan_query(raw).is_some(),
+                "{raw:?}"
+            );
+        }
+        let accepted = format!("{}backup{}", "(".repeat(128), ")".repeat(128));
+        assert!(read_query(&accepted).structure.is_some());
+        let rejected = format!("{}backup{}", "(".repeat(129), ")".repeat(129));
+        assert!(read_query(&rejected).structure.is_none());
+        assert!(transpile_to_fts5(&rejected).is_none());
+        assert!(SearchClient::sqlite_message_scan_query(&rejected).is_none());
+        for raw in ["", " \t\n ", "\u{2003}"] {
+            assert!(cass_bool_groups_have_operands(&cass_bool_tokens(raw)));
+        }
+    }
+
+    #[test]
     fn transpile_to_fts5_ignores_leading_or() {
         assert_eq!(transpile_to_fts5("OR test"), Some("test".to_string()));
         assert_eq!(
@@ -21194,6 +23202,491 @@ mod tests {
             transpile_to_fts5("foo OR bar NOT baz"),
             Some("foo OR (bar NOT baz)".to_string())
         );
+    }
+
+    #[test]
+    fn sqlite_only_unlimited_search_returns_all_matches_and_offset_suffixes() -> Result<()> {
+        let fixture = build_semantic_test_fixture()?;
+        assert!(!fixture.client.has_tantivy());
+        assert_eq!(fixture.client.total_docs(), 0);
+        assert!(transpile_to_fts5("*mantic").is_none());
+
+        // Exercise both the ordinary SQLite query and the source-table scan
+        // needed for a leading wildcard that FTS5 cannot represent.
+        for query in ["semantic", "*mantic"] {
+            let expected = fixture.client.search(
+                query,
+                SearchFilters::default(),
+                fixture.doc_ids.len(),
+                0,
+                FieldMask::FULL,
+            )?;
+            assert_eq!(expected.len(), fixture.doc_ids.len(), "{query}");
+            let mut expected_paths = expected
+                .iter()
+                .map(|hit| hit.source_path.clone())
+                .collect::<Vec<_>>();
+            expected_paths.sort();
+            assert_eq!(expected_paths, fixture.source_paths, "{query}");
+
+            for offset in [0, 1, expected.len()] {
+                let actual = fixture.client.search(
+                    query,
+                    SearchFilters::default(),
+                    0,
+                    offset,
+                    FieldMask::FULL,
+                )?;
+                assert_eq!(
+                    serde_json::to_value(&actual)?,
+                    serde_json::to_value(&expected[offset..])?,
+                    "{query} with offset {offset} must retain the unlimited result suffix"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_only_hybrid_preserves_complete_windows_and_empty_semantic_delegation() -> Result<()> {
+        let fixture = build_semantic_test_fixture()?;
+        assert!(!fixture.client.has_tantivy());
+        let row_count = fixture.doc_ids.len();
+
+        for semantic_query in ["semantic fixture query", ""] {
+            let expected = fixture
+                .client
+                .search_hybrid(
+                    "semantic",
+                    semantic_query,
+                    SearchFilters::default(),
+                    row_count,
+                    0,
+                    0,
+                    FieldMask::FULL,
+                    false,
+                )?
+                .hits;
+            assert_eq!(
+                expected.len(),
+                row_count,
+                "semantic query {semantic_query:?}"
+            );
+            let mut expected_paths = expected
+                .iter()
+                .map(|hit| hit.source_path.clone())
+                .collect::<Vec<_>>();
+            expected_paths.sort();
+            assert_eq!(expected_paths, fixture.source_paths);
+
+            if semantic_query.is_empty() {
+                let lexical = fixture.client.search(
+                    "semantic",
+                    SearchFilters::default(),
+                    row_count,
+                    0,
+                    FieldMask::FULL,
+                )?;
+                assert_eq!(
+                    serde_json::to_value(&expected)?,
+                    serde_json::to_value(&lexical)?,
+                    "an empty semantic query must preserve the lexical result"
+                );
+            }
+
+            for limit in [row_count, 0] {
+                for offset in [0, 1, row_count] {
+                    let actual = fixture
+                        .client
+                        .search_hybrid(
+                            "semantic",
+                            semantic_query,
+                            SearchFilters::default(),
+                            limit,
+                            offset,
+                            0,
+                            FieldMask::FULL,
+                            false,
+                        )?
+                        .hits;
+                    assert_eq!(
+                        serde_json::to_value(&actual)?,
+                        serde_json::to_value(&expected[offset..])?,
+                        "semantic query {semantic_query:?}, limit {limit}, offset {offset}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_keeps_vector_matches_beyond_a_partial_lexical_publication() -> Result<()> {
+        let lexical = lexical_cache_fixture_with_limit(1)?;
+        for sharded in [false, true] {
+            let fixture =
+                build_semantic_test_fixture_with_options(sharded, SemanticAnnFixtureMode::Missing)?;
+            let client = SearchClient::open(lexical.path(), fixture.client.sqlite_path.as_deref())?
+                .expect("one-document lexical reader");
+            assert_eq!(client.total_docs(), 1);
+            {
+                let guard = fixture.client.semantic.lock().unwrap();
+                let state = guard.as_ref().expect("semantic fixture");
+                client.set_semantic_artifacts_context(
+                    Arc::clone(&state.embedder),
+                    state.artifacts.as_ref().clone(),
+                    None,
+                    state.filter_maps.clone(),
+                    None,
+                )?;
+            }
+
+            // The lexical query has no matches. All three independently
+            // ranked semantic messages should remain eligible for fusion.
+            for limit in [0, 1, fixture.source_paths.len()] {
+                for offset in [0, 1, fixture.source_paths.len()] {
+                    let result = client.search_hybrid(
+                        "absentlexicalterm",
+                        "semantic fixture query",
+                        SearchFilters::default(),
+                        limit,
+                        offset,
+                        0,
+                        FieldMask::FULL,
+                        false,
+                    )?;
+                    let paths: Vec<_> = result
+                        .hits
+                        .iter()
+                        .map(|hit| hit.source_path.as_str())
+                        .collect();
+                    let expected: Vec<_> = fixture
+                        .source_paths
+                        .iter()
+                        .skip(offset)
+                        .take(if limit == 0 { usize::MAX } else { limit })
+                        .map(String::as_str)
+                        .collect();
+                    assert_eq!(
+                        paths, expected,
+                        "sharded={sharded} limit={limit} offset={offset}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_only_result_cache_never_replays_forgotten_canonical_rows() -> Result<()> {
+        let fixture = build_semantic_test_fixture()?;
+        assert!(!fixture.client.has_tantivy());
+        let db_path = fixture
+            .client
+            .sqlite_path
+            .as_ref()
+            .expect("fixture configured archive");
+        let storage = FrankenStorage::open(db_path)?;
+        let first =
+            fixture
+                .client
+                .search("semantic", SearchFilters::default(), 1, 0, FieldMask::FULL)?;
+        assert_eq!(first.len(), 1);
+        let forgotten_path = first[0].source_path.clone();
+        let forgotten = storage.forget_conversations_by_source_glob(&forgotten_path, false)?;
+        assert_eq!(forgotten.conversations_deleted, 1);
+        assert_eq!(forgotten.messages_matched, 1);
+        storage.rebuild_fts()?;
+
+        // Storage deletion deliberately leaves the privacy fence pending.
+        // Rebuilding FTS alone does not finish every derived obligation, so
+        // both fresh and already-open readers must refuse until full repair.
+        let cold_error = SearchClient::open_with_options(
+            fixture._dir.path(),
+            Some(db_path),
+            SearchClientOptions {
+                enable_reload: false,
+                enable_warm: false,
+                strict_read_only: true,
+            },
+        )
+        .err()
+        .expect("fresh canonical readers must not admit a partial forget repair");
+        assert!(matches!(
+            cold_error.downcast_ref::<crate::search::privacy::PrivacyError>(),
+            Some(crate::search::privacy::PrivacyError::RepairPending { .. })
+        ));
+        for _ in 0..2 {
+            let error = fixture
+                .client
+                .search("semantic", SearchFilters::default(), 1, 0, FieldMask::FULL)
+                .expect_err("an old SQLite reader must never return forgotten cached rows");
+            assert!(matches!(
+                error.downcast_ref::<crate::search::privacy::PrivacyError>(),
+                Some(crate::search::privacy::PrivacyError::RepairPending { .. })
+            ));
+            assert_eq!(fixture.client.cache_stats().cache_hits, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lexical_privacy_seals_opened_owners_and_fences_empty_results() -> Result<()> {
+        use crate::search::privacy::{PrivacyError, begin_forget, complete_forget};
+
+        let directory = TempDir::new()?;
+        let database = directory.path().join("agent_search.db");
+        let index_path = crate::search::tantivy::index_dir(directory.path())?;
+        let mut index = TantivyIndex::open_or_create(&index_path)?;
+        index.commit()?;
+        drop(index);
+        let options = SearchClientOptions {
+            enable_reload: false,
+            enable_warm: false,
+            strict_read_only: true,
+        };
+        let pinned = SearchClient::open_with_options(&index_path, None, options)?
+            .context("the empty lexical generation must be usable")?;
+        assert!(
+            pinned
+                .search("", SearchFilters::default(), 0, 0, FieldMask::FULL)?
+                .is_empty()
+        );
+        let preopened = crate::search::tantivy::open_validated_lexical_index(&index_path)?;
+
+        begin_forget(&database)?;
+        let error = pinned
+            .search("", SearchFilters::default(), 0, 0, FieldMask::FULL)
+            .expect_err("an empty generation must not bypass a pending forget fence");
+        assert!(matches!(
+            error.downcast_ref::<PrivacyError>(),
+            Some(PrivacyError::RepairPending { .. })
+        ));
+        let error = SearchClient::open_with_options(&index_path, None, options)
+            .err()
+            .context("fresh database-free readers must refuse pending repair")?;
+        assert!(matches!(
+            error.downcast_ref::<PrivacyError>(),
+            Some(PrivacyError::RepairPending { .. })
+        ));
+        // Forget needs structural validation before it can clear its fence.
+        // Such an open may validate bytes but must not become a search owner.
+        let during_repair = crate::search::tantivy::open_validated_lexical_index(&index_path)?;
+        complete_forget(&database)?;
+        for (opened, expected_kind) in [
+            (preopened, "privacy-snapshot-invalidated"),
+            (during_repair, "forget-repair-pending"),
+        ] {
+            let error = SearchClient::from_opened_lexical_index(opened, None, options)
+                .err()
+                .context("handoff must preserve the owner's original privacy admission")?;
+            assert_eq!(
+                error.downcast_ref::<PrivacyError>().map(PrivacyError::kind),
+                Some(expected_kind)
+            );
+        }
+        let error = pinned
+            .search(
+                "absentcanary",
+                SearchFilters::default(),
+                1,
+                0,
+                FieldMask::FULL,
+            )
+            .expect_err("completed repair must not revive the pinned empty generation");
+        assert!(matches!(
+            error.downcast_ref::<PrivacyError>(),
+            Some(PrivacyError::SnapshotInvalidated { .. })
+        ));
+        let fresh = SearchClient::open_with_options(&index_path, None, options)?
+            .context("fresh post-repair admission must succeed")?;
+        assert!(
+            fresh
+                .search("", SearchFilters::default(), 0, 0, FieldMask::FULL)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn configured_archive_corruption_reaches_sqlite_search_and_date_browse() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db_path = dir.path().join("corrupt-archive.db");
+        let corrupt_bytes = vec![0xa5; 8192];
+        std::fs::write(&db_path, &corrupt_bytes)?;
+
+        for strict_read_only in [false, true] {
+            let original_error =
+                open_search_hydration_sqlite(&db_path, Duration::from_secs(1), strict_read_only)
+                    .expect_err("a non-SQLite file must fail the actual archive opener");
+            let original_message = original_error.to_string();
+            let original_cause = original_error.root_cause().to_string();
+            let client = SearchClient::open_with_options(
+                &dir.path().join("missing-lexical-index"),
+                Some(&db_path),
+                SearchClientOptions {
+                    enable_reload: false,
+                    enable_warm: false,
+                    strict_read_only,
+                },
+            )?
+            .expect("the configured archive is opened lazily");
+            assert!(!client.has_tantivy());
+
+            let outcomes = [
+                client.search("needle", SearchFilters::default(), 5, 0, FieldMask::FULL),
+                client.search("*needle", SearchFilters::default(), 5, 0, FieldMask::FULL),
+                client.browse_by_date(SearchFilters::default(), 5, 0, true, FieldMask::FULL),
+            ];
+            for outcome in outcomes {
+                let error = outcome.expect_err(
+                    "a configured corrupt archive must not become a successful empty result",
+                );
+                let message = error.to_string();
+                assert!(
+                    message.contains("opening configured search archive"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(&db_path.display().to_string()),
+                    "{message}"
+                );
+                assert!(message.contains(&original_message), "{message}");
+                assert_eq!(error.root_cause().to_string(), original_cause);
+            }
+            assert_eq!(std::fs::read(&db_path)?, corrupt_bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_archive_disappearance_errors_and_a_restored_archive_can_retry() -> Result<()> {
+        let mut fixture = build_semantic_test_fixture()?;
+        fixture.client.strict_read_only = true;
+        assert!(fixture.client.sqlite.lock().unwrap().is_none());
+        let db_path = fixture
+            .client
+            .sqlite_path
+            .as_ref()
+            .expect("fixture configured archive");
+        let original_bytes = std::fs::read(db_path)?;
+        let parked_path = db_path.with_extension("parked");
+        std::fs::rename(db_path, &parked_path)?;
+
+        let outcomes = [
+            fixture.client.search(
+                "semantic fixture query",
+                SearchFilters::default(),
+                5,
+                0,
+                FieldMask::FULL,
+            ),
+            fixture
+                .client
+                .browse_by_date(SearchFilters::default(), 5, 0, true, FieldMask::FULL),
+            fixture
+                .client
+                .search_semantic(
+                    "semantic fixture query",
+                    SearchFilters::default(),
+                    5,
+                    0,
+                    FieldMask::FULL,
+                    false,
+                )
+                .map(|(hits, _)| hits),
+        ];
+        for outcome in outcomes {
+            let error = outcome.expect_err("a disappeared configured archive must remain an error");
+            assert!(
+                error
+                    .to_string()
+                    .contains("opening configured search archive"),
+                "{error}"
+            );
+            assert!(error.chain().count() > 1, "the storage cause must survive");
+        }
+        assert!(
+            !db_path.exists(),
+            "search must not recreate the missing archive"
+        );
+        assert_eq!(std::fs::read(&parked_path)?, original_bytes);
+        std::fs::rename(&parked_path, db_path)?;
+
+        let (hits, _) = fixture.client.search_semantic(
+            "semantic fixture query",
+            SearchFilters::default(),
+            5,
+            0,
+            FieldMask::FULL,
+            false,
+        )?;
+        assert_eq!(hits.len(), fixture.doc_ids.len());
+        assert_eq!(std::fs::read(db_path)?, original_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn configured_archive_failure_keeps_complete_stored_lexical_hits_available() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut index = TantivyIndex::open_or_create(dir.path())?;
+        let content = "retained lexical evidence from the published generation";
+        let conversation = NormalizedConversation {
+            agent_slug: "codex".into(),
+            external_id: None,
+            title: Some("retained evidence".into()),
+            workspace: None,
+            source_path: dir.path().join("retained.jsonl"),
+            started_at: Some(1),
+            ended_at: None,
+            metadata: serde_json::json!({}),
+            messages: vec![NormalizedMessage {
+                idx: 0,
+                role: "user".into(),
+                author: None,
+                created_at: Some(1),
+                content: content.into(),
+                extra: serde_json::json!({}),
+                snippets: vec![],
+                invocations: Vec::new(),
+            }],
+        };
+        index.add_conversation(&conversation)?;
+        index.commit()?;
+        let db_path = dir.path().join("corrupt-archive.db");
+        let corrupt_bytes = vec![0xa5; 8192];
+        std::fs::write(&db_path, &corrupt_bytes)?;
+
+        for configured_db in [None, Some(db_path.as_path())] {
+            let client = SearchClient::open_with_options(
+                dir.path(),
+                configured_db,
+                SearchClientOptions {
+                    enable_reload: false,
+                    enable_warm: false,
+                    strict_read_only: true,
+                },
+            )?
+            .expect("the published lexical index must remain usable");
+            assert!(client.has_tantivy());
+            if configured_db.is_some() {
+                assert!(client.sqlite_guard().is_err());
+                let (exact, fallback) = client.hydrate_tantivy_hit_contents(&[(1, 0)], &[])?;
+                assert!(exact.is_empty() && fallback.is_empty());
+            } else {
+                assert!(client.sqlite_guard()?.is_none());
+            }
+            let hits =
+                client.search("retained", SearchFilters::default(), 5, 0, FieldMask::FULL)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].content, content);
+            assert_eq!(
+                hits[0].source_path,
+                conversation.source_path.to_string_lossy()
+            );
+        }
+        assert_eq!(std::fs::read(&db_path)?, corrupt_bytes);
+        Ok(())
     }
 
     #[test]
@@ -21232,6 +23725,10 @@ mod tests {
             hits.unwrap().is_empty(),
             "unavailable SQLite fallback should keep returning an empty result set"
         );
+        let browse = client
+            .browse_by_date(SearchFilters::default(), 10, 0, true, FieldMask::FULL)
+            .expect("an absent optional SQLite backend stays non-fatal");
+        assert!(browse.is_empty());
     }
 
     /// `coding_agent_session_search-k0e5p` (ibuuh.24.2 sub-bead):
@@ -21897,15 +24394,17 @@ mod tests {
         assert_eq!(structure("").as_deref(), None);
     }
 
-    /// Unbalanced parentheses are recovered, not rejected, and `--explain`
-    /// says how: the grouping shown is the one searched.
+    /// Nonempty unclosed groups recover at the end; empty groups refuse the
+    /// whole query. `--explain` must describe the same decision as execution.
     #[test]
     fn explanation_reports_recovered_parentheses() {
         let explain = |raw: &str| QueryExplanation::analyze(raw, &SearchFilters::default());
         let recovery = |warnings: &[String]| {
             warnings
                 .iter()
-                .filter(|warning| warning.contains("'('") || warning.contains("'()'"))
+                .filter(|warning| {
+                    warning.contains("'('") || warning.contains("parenthesized group")
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -21920,9 +24419,22 @@ mod tests {
             ["1 unclosed '(' closed at the end of the query"]
         );
 
-        let empty = explain("kiwi () lime");
-        assert_eq!(empty.parsed.structure.as_deref(), Some("kiwi AND lime"));
-        assert_eq!(recovery(&empty.warnings), ["1 empty '()' skipped"]);
+        for raw in [
+            "kiwi () lime",
+            "kiwi OR (NOT)",
+            "NOT (kiwi AND ())",
+            "kiwi AND (",
+        ] {
+            let empty = explain(raw);
+            assert_eq!(empty.parsed.structure, None, "{raw:?}");
+            assert_eq!(
+                recovery(&empty.warnings),
+                [
+                    "error: empty or operator-only parenthesized group; the query matches no documents"
+                ],
+                "{raw:?}"
+            );
+        }
 
         // Balanced groups, and parentheses inside a word, recover nothing.
         for balanced in ["(kiwi OR lime) mango", "call foo(bar) now", "kiwi lime)"] {
@@ -21965,6 +24477,54 @@ mod tests {
         assert_eq!(exp.index_strategy, IndexStrategy::FullScan);
         assert_eq!(exp.estimated_cost, QueryCost::High);
         assert!(exp.warnings.iter().any(|w| w.contains("Empty query")));
+    }
+
+    #[test]
+    fn explanation_reports_refused_queries_without_a_browse_warning() {
+        for raw in [
+            "🚀",
+            "!!!",
+            "NOT é",
+            "backup OR \"\"",
+            "*kérlek*",
+            "AND",
+            "()",
+            "\"f*o\"",
+        ] {
+            let explanation = QueryExplanation::analyze(raw, &SearchFilters::default());
+            assert!(
+                explanation
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("error:")),
+                "refused query {raw:?} must be invalid in --dry-run"
+            );
+            assert!(
+                explanation
+                    .warnings
+                    .iter()
+                    .all(|warning| !warning.contains("return all")),
+                "refused query {raw:?} must not be described as browsing"
+            );
+        }
+        for raw in [
+            "",
+            " \t\n",
+            "kérlek",
+            "ke\u{301}rlek",
+            "日本語",
+            "\"*kérlek*\"",
+            "café*",
+        ] {
+            let explanation = QueryExplanation::analyze(raw, &SearchFilters::default());
+            assert!(
+                explanation
+                    .warnings
+                    .iter()
+                    .all(|warning| !warning.starts_with("error:")),
+                "searchable or intentionally blank query {raw:?} must remain valid"
+            );
+        }
     }
 
     #[test]
@@ -22901,6 +25461,131 @@ mod tests {
     }
 
     #[test]
+    fn semantic_no_limit_includes_retained_wal_messages_and_offset_suffixes() -> Result<()> {
+        let identities = |hits: &[SearchHit]| {
+            hits.iter()
+                .map(|hit| {
+                    (
+                        hit.source_path.clone(),
+                        hit.conversation_id,
+                        hit.line_number,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for sharded in [false, true] {
+            let fixture =
+                build_semantic_test_fixture_with_options(sharded, SemanticAnnFixtureMode::Missing)?;
+            assert!(!fixture.client.has_tantivy());
+            let (expected, _) = fixture.client.search_semantic(
+                "semantic fixture query",
+                SearchFilters::default(),
+                fixture.doc_ids.len(),
+                0,
+                FieldMask::FULL,
+                false,
+            )?;
+            assert_eq!(expected.len(), 3);
+            let (embedder, filter_maps, records) = {
+                let guard = fixture.client.semantic.lock().unwrap();
+                let state = guard.as_ref().expect("fixture semantic context");
+                let mut records = Vec::new();
+                for artifact in state.artifacts.iter() {
+                    let index = artifact.index();
+                    for row in 0..index.record_count() {
+                        records.push((index.doc_id_at(row)?.to_owned(), index.vector_at_f32(row)?));
+                    }
+                }
+                (
+                    Arc::clone(&state.embedder),
+                    state.filter_maps.clone(),
+                    records,
+                )
+            };
+
+            // Exercise both a wholly WAL-backed generation and a mixed
+            // main/WAL generation, with the delta in a separate shard too.
+            for main_rows_per_shard in [0_usize, 1] {
+                let mut artifacts = Vec::new();
+                let shard_size = if sharded { 2 } else { records.len() };
+                for (shard, rows) in records.chunks(shard_size).enumerate() {
+                    let path = fixture.vector_dir.join(format!(
+                        "unlimited-wal-{main_rows_per_shard}-shard-{shard}.fsvi"
+                    ));
+                    let main_rows = main_rows_per_shard.min(rows.len());
+                    let mut writer = VectorIndex::create_with_revision(
+                        &path,
+                        embedder.id(),
+                        "rev-1",
+                        embedder.dimension(),
+                        frankensearch::index::Quantization::F16,
+                    )?;
+                    for (doc_id, vector) in &rows[..main_rows] {
+                        writer.write_record(doc_id, vector)?;
+                    }
+                    writer.finish()?;
+                    if main_rows < rows.len() {
+                        let mut writer = VectorIndex::open_writer(&path)?;
+                        writer.append_batch(&rows[main_rows..])?;
+                        assert!(writer.wal_record_count() > 0);
+                    }
+                    artifacts.push(SemanticIndexArtifact::open(&path, None)?);
+                }
+                let main_count: usize = artifacts
+                    .iter()
+                    .map(|artifact| artifact.index().record_count())
+                    .sum();
+                let wal_count: usize = artifacts
+                    .iter()
+                    .map(|artifact| artifact.index().wal_record_count())
+                    .sum();
+                assert!(wal_count > 0, "the reopened delta must remain in WAL");
+                assert_eq!(main_count + wal_count, expected.len());
+                assert!(main_count < expected.len());
+                fixture.client.set_semantic_artifacts_context(
+                    Arc::clone(&embedder),
+                    artifacts,
+                    None,
+                    filter_maps.clone(),
+                    None,
+                )?;
+                let before = semantic_artifact_tree_snapshot(&fixture.vector_dir)?;
+                for approximate in [false, true] {
+                    let (hits, stats) = fixture.client.search_semantic(
+                        "semantic fixture query",
+                        SearchFilters::default(),
+                        0,
+                        0,
+                        FieldMask::FULL,
+                        approximate,
+                    )?;
+                    assert_eq!(
+                        identities(&hits),
+                        identities(&expected),
+                        "unlimited search lost WAL messages: sharded={sharded}, \
+                         main_rows_per_shard={main_rows_per_shard}, approximate={approximate}"
+                    );
+                    assert!(stats.is_none(), "the fixture has no admitted ANN graph");
+                    let (page, _) = fixture.client.search_semantic(
+                        "semantic fixture query",
+                        SearchFilters::default(),
+                        0,
+                        1,
+                        FieldMask::FULL,
+                        approximate,
+                    )?;
+                    assert_eq!(identities(&page), identities(&expected[1..]));
+                }
+                assert_eq!(
+                    semantic_artifact_tree_snapshot(&fixture.vector_dir)?,
+                    before
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn semantic_search_session_paths_filter_retries_past_initial_candidates() -> Result<()> {
         let fixture = build_semantic_test_fixture()?;
         let mut filters = SearchFilters::default();
@@ -23144,12 +25829,12 @@ mod tests {
 
     #[test]
     fn exact_artifact_contract_invalid_optional_ann_falls_back_exact_read_only() -> Result<()> {
-        let mut modes = vec![
+        let modes = [
             SemanticAnnFixtureMode::CorruptMetadata,
             SemanticAnnFixtureMode::CrossRoleAlias,
+            #[cfg(unix)]
+            SemanticAnnFixtureMode::FinalComponentSymlink,
         ];
-        #[cfg(unix)]
-        modes.push(SemanticAnnFixtureMode::FinalComponentSymlink);
 
         for mode in modes {
             let fixture = build_semantic_test_fixture_with_ann(mode)?;
@@ -23480,18 +26165,11 @@ mod tests {
             budget.lexical_candidates
         );
         assert!(budget.semantic_candidates <= HYBRID_NO_LIMIT_SEMANTIC_CAP);
-        // Invariant preserved by the `.min(lexical)` clamp inside
-        // hybrid_candidate_budget: semantic fanout never exceeds
-        // lexical fanout. On typical hosts lexical >> semantic, but
-        // the cheaper `<=` assertion also holds on edge-case tiny
-        // boxes where the overall cap pulls lexical down to the
-        // planning window.
-        assert!(
-            budget.semantic_candidates <= budget.lexical_candidates,
-            "semantic ({}) must not exceed lexical ({}) fanout",
-            budget.semantic_candidates,
-            budget.lexical_candidates
-        );
+        assert!(budget.semantic_candidates <= cap);
+
+        let partial = hybrid_candidate_budget("authentication middleware", 0, cap, 0, 1);
+        assert_eq!(partial.lexical_candidates, 1);
+        assert_eq!(partial.semantic_candidates, budget.semantic_candidates);
     }
 
     #[test]
@@ -23528,6 +26206,247 @@ mod tests {
         assert!(!should_collect_exact_total_count(0, 0));
         assert!(!should_collect_exact_total_count(1, 0));
         assert!(!should_collect_exact_total_count(usize::MAX, 0));
+    }
+
+    fn gh518_page(
+        hits: usize,
+        total_count: Option<usize>,
+        doc_count: usize,
+    ) -> crate::search::quill_bridge::QuillLexicalPage {
+        crate::search::quill_bridge::QuillLexicalPage {
+            hits: (0..hits)
+                .map(|rank| crate::search::quill_bridge::QuillLexicalDocHit {
+                    bm25_score: 1.0,
+                    rank,
+                    global_docid: u32::try_from(rank).expect("fixture rank fits u32"),
+                    document_id: format!("gh518-{rank}"),
+                })
+                .collect(),
+            total_count,
+            doc_count,
+        }
+    }
+
+    /// An error carrying the engine's own Display text, wrapped the way
+    /// `quill_bridge::search_paginated` wraps it.
+    fn gh518_engine_error(error: frankensearch::quill::argus::ArgusError) -> anyhow::Error {
+        anyhow!(
+            "executing a Quill lexical query: {}",
+            frankensearch::quill::QuillIndexError::from(error)
+        )
+    }
+
+    fn gh518_fuel_exhausted() -> anyhow::Error {
+        gh518_engine_error(
+            frankensearch::quill::argus::ArgusError::QueryFuelExhausted {
+                budget: 100,
+                consumed: 100,
+                segments_touched: 1,
+                dictionary_blocks: 2,
+                posting_blocks: 97,
+                position_docs: 0,
+            },
+        )
+    }
+
+    /// GH #518: the exact total is optional. When only the counting pass runs
+    /// out of query fuel, the ranked page is returned and its total is unknown.
+    #[test]
+    fn bounded_exact_count_keeps_the_page_when_only_the_count_runs_out_of_fuel() -> Result<()> {
+        let mut passes = Vec::new();
+        let result = bounded_exact_count_page(4, 0, 1_000, |exact_count| {
+            passes.push(exact_count);
+            if exact_count {
+                Err(gh518_fuel_exhausted())
+            } else {
+                Ok(gh518_page(4, None, 500))
+            }
+        })?;
+        assert_eq!(
+            passes,
+            [false, true],
+            "a saturated page on a small index asks for the exact count"
+        );
+        assert_eq!(result.hits, gh518_page(4, None, 500).hits);
+        assert_eq!(result.total_count, None);
+        Ok(())
+    }
+
+    /// The degrade is keyed to fuel exhaustion of the counting pass alone: a
+    /// cancelled count still fails the query, and the ranked pass is never
+    /// optional (its fuel refusal fails the query before any count is tried).
+    #[test]
+    fn bounded_exact_count_still_fails_on_other_count_errors_and_on_page_fuel() {
+        let cancelled = bounded_exact_count_page(4, 0, 1_000, |exact_count| {
+            if exact_count {
+                Err(gh518_engine_error(
+                    frankensearch::quill::argus::ArgusError::QueryCancelled { phase: "collect" },
+                ))
+            } else {
+                Ok(gh518_page(4, None, 500))
+            }
+        });
+        let error = cancelled
+            .err()
+            .expect("a cancelled counting pass fails the query");
+        assert!(
+            !crate::search::quill_bridge::is_query_fuel_exhausted(&error),
+            "{error:#}"
+        );
+
+        let mut passes = Vec::new();
+        let refused = bounded_exact_count_page(4, 0, 1_000, |exact_count| {
+            passes.push(exact_count);
+            Err(gh518_fuel_exhausted())
+        });
+        let error = refused
+            .err()
+            .expect("a fuel-exhausted ranked pass fails the query");
+        assert!(
+            crate::search::quill_bridge::is_query_fuel_exhausted(&error),
+            "{error:#}"
+        );
+        assert_eq!(passes, [false], "no count is attempted without a page");
+    }
+
+    /// Controls for the unchanged policy: an affordable count is reported, an
+    /// unsaturated page is its own total, and an index over the exact-count
+    /// ceiling is never recounted.
+    #[test]
+    fn bounded_exact_count_reports_affordable_totals_and_skips_unneeded_counts() -> Result<()> {
+        let counted = bounded_exact_count_page(4, 0, 1_000, |exact_count| {
+            Ok(gh518_page(4, exact_count.then_some(37), 500))
+        })?;
+        assert_eq!(counted.total_count, Some(37));
+
+        let mut passes = Vec::new();
+        let unsaturated = bounded_exact_count_page(4, 10, 1_000, |exact_count| {
+            passes.push(exact_count);
+            Ok(gh518_page(3, None, 500))
+        })?;
+        assert_eq!(passes, [false]);
+        assert_eq!(unsaturated.total_count, Some(13));
+
+        let mut passes = Vec::new();
+        let over_ceiling = bounded_exact_count_page(4, 0, 499, |exact_count| {
+            passes.push(exact_count);
+            Ok(gh518_page(4, None, 500))
+        })?;
+        assert_eq!(passes, [false]);
+        assert_eq!(over_ceiling.total_count, None);
+        Ok(())
+    }
+
+    /// GH #518 on the real engine: the ranked page comes from Quill, the
+    /// counting call gets Quill's own typed fuel refusal, and the policy keeps
+    /// the page with an unknown total. With fuel for both, the same call
+    /// reports the exact total and ranks the same page.
+    ///
+    /// The two calls use separate readers, ample fuel for the page and one
+    /// unit for the count, because a count-only refusal under one shared
+    /// budget could not be produced on frankensearch-quill 0.4.1. For CASS's
+    /// parsed queries the counting pass always fit the smallest budget the
+    /// ranked page fit, whether the matches sat in one segment past the first
+    /// 4,096-document scoring window or spread over one segment per ingest
+    /// shard, so no budget fit the page but not the count. The policy stays
+    /// because the total is optional either way; this test pins its wiring to
+    /// real engine errors, and the injected-error tests above pin its
+    /// decisions.
+    #[test]
+    fn bounded_exact_count_survives_a_real_count_fuel_refusal() -> Result<()> {
+        const STRONG: usize = 4;
+        const WEAK: usize = 60;
+        let dir = TempDir::new()?;
+        // Same length, so only the term frequency ranks the strong ones first.
+        let strong = ["needle"; 24].join(" ");
+        let weak = std::iter::once("needle")
+            .chain(std::iter::repeat_n("filler", 23))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut documents = Vec::with_capacity(STRONG + WEAK);
+        for ordinal in 0..STRONG + WEAK {
+            documents.push(frankensearch::quill::cass::CassDocument {
+                agent: "codex".into(),
+                workspace: Some("/ws".into()),
+                workspace_original: None,
+                source_path: format!("/gh518/{ordinal:03}.jsonl"),
+                msg_idx: 0,
+                created_at: Some(100),
+                title: Some("fixture".into()),
+                content: if ordinal < STRONG {
+                    strong.clone()
+                } else {
+                    weak.clone()
+                },
+                source_id: "local".into(),
+                origin_kind: "local".into(),
+                origin_host: None,
+                conversation_id: Some(i64::try_from(ordinal)? + 1),
+            });
+        }
+        let mut writer = crate::search::quill_bridge::QuillCassIndex::open_or_create(dir.path())?;
+        writer.add_cass_documents(&documents)?;
+        writer.commit()?;
+        drop(writer);
+
+        let query = frankensearch::quill::query::CassQueryParser::new(
+            frankensearch::quill::schema::CASS_SEMANTIC_SCHEMA,
+        )
+        .map_err(|error| anyhow!("building the CASS query parser: {error}"))?
+        .parse("needle", &FsCassQueryFilters::default())
+        .query;
+        let open = |budget: u64| {
+            crate::search::quill_bridge::open_cass_reader_with_query_fuel_budget(dir.path(), budget)
+        };
+        let ample = open(crate::search::quill_bridge::cass_quill_config().query_fuel_budget)?;
+        let starved = open(1)?;
+        // Precondition: the starved reader really refuses the counting call
+        // with the engine's typed fuel error, not some other failure.
+        let refusal = match crate::search::quill_bridge::search_paginated(
+            &starved, &query, STRONG, 0, true,
+        ) {
+            Ok(page) => bail!(
+                "a one-unit reader must refuse the count, but it returned {} hits and total {:?}",
+                page.hits.len(),
+                page.total_count
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                refusal.downcast_ref::<frankensearch::quill::QuillIndexError>(),
+                Some(frankensearch::quill::QuillIndexError::QueryFuelExhausted { .. })
+            ),
+            "{refusal:#}"
+        );
+
+        let mut passes = Vec::new();
+        let degraded = bounded_exact_count_page(STRONG, 0, 1_000_000, |exact_count| {
+            passes.push(exact_count);
+            let reader = if exact_count { &starved } else { &ample };
+            crate::search::quill_bridge::search_paginated(reader, &query, STRONG, 0, exact_count)
+        })?;
+        assert_eq!(
+            passes,
+            [false, true],
+            "a saturated small page asks for its count"
+        );
+        assert_eq!(degraded.hits.len(), STRONG, "the ranked page survives");
+        assert_eq!(degraded.total_count, None, "its total is unknown");
+
+        // Control: with fuel for both passes the production entry point
+        // reports the exact total and ranks the same page.
+        let counted = execute_query_with_bounded_exact_count(&ample, &query, STRONG, 0)?;
+        let direct =
+            crate::search::quill_bridge::search_paginated(&ample, &query, STRONG, 0, true)?;
+        assert_eq!(counted.total_count, direct.total_count);
+        assert_eq!(
+            counted.total_count,
+            Some(STRONG + WEAK),
+            "every document matches"
+        );
+        assert_eq!(counted.hits, degraded.hits);
+        Ok(())
     }
 
     #[test]
@@ -24062,17 +26981,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unicode_emoji_query_terms_lower() {
-        let terms = QueryTermsLower::from_query("🚀 LAUNCH");
-        // Emoji becomes space, LAUNCH lowercased
-        let tokens: Vec<&str> = terms.tokens().collect();
-        assert!(
-            tokens.contains(&"launch"),
-            "Should extract 'launch' from emoji query"
-        );
-    }
-
     // --- CJK character queries ---
 
     #[test]
@@ -24107,13 +27015,6 @@ mod tests {
         assert_eq!(terms, vec!["测试", "代码", "search"]);
     }
 
-    #[test]
-    fn unicode_cjk_query_terms_lower() {
-        let terms = QueryTermsLower::from_query("测试 代码");
-        let tokens: Vec<&str> = terms.tokens().collect();
-        assert_eq!(tokens, vec!["测试", "代码"]);
-    }
-
     // --- RTL text queries ---
 
     #[test]
@@ -24137,14 +27038,6 @@ mod tests {
             })
             .collect();
         assert_eq!(terms, vec!["שלום", "עולם"]);
-    }
-
-    #[test]
-    fn unicode_arabic_query_terms_lower() {
-        // Arabic doesn't have case, so lowercasing is a no-op
-        let terms = QueryTermsLower::from_query("مرحبا بالعالم");
-        let tokens: Vec<&str> = terms.tokens().collect();
-        assert_eq!(tokens, vec!["مرحبا", "بالعالم"]);
     }
 
     // --- Mixed script queries ---
@@ -24173,13 +27066,6 @@ mod tests {
         // Emoji stripped, scripts preserved
         let sanitized = sanitize_query("Hello 🌍 世界");
         assert_eq!(sanitized, "Hello   世界");
-    }
-
-    #[test]
-    fn unicode_latin_cyrillic_arabic_query() {
-        let terms = QueryTermsLower::from_query("Hello Мир مرحبا");
-        let tokens: Vec<&str> = terms.tokens().collect();
-        assert_eq!(tokens, vec!["hello", "мир", "مرحبا"]);
     }
 
     // --- Zero-width characters ---
@@ -24241,9 +27127,9 @@ mod tests {
         let san_nfc = sanitize_query(nfc);
         let san_nfd = sanitize_query(nfd);
 
-        // Both produce "café" because nfc_sanitize_query normalizes to NFC
-        // before sanitization, matching the NFC-indexed content from
-        // DefaultCanonicalizer.
+        // The display/SQLite sanitizer normalizes both spellings to "café".
+        // Lexical parsing does not use this transform: the legacy index can
+        // contain different fragments for the original NFC and NFD spellings.
         assert_eq!(san_nfc, "café");
         assert_eq!(san_nfd, "café");
         assert_eq!(san_nfc, san_nfd);
@@ -24390,18 +27276,6 @@ mod tests {
                 "CJK wildcard should produce wildcard or exact pattern"
             );
         }
-    }
-
-    #[test]
-    fn unicode_query_terms_lower_case_folding() {
-        // German sharp s (ß) lowercases to ß (not ss in Rust)
-        let terms = QueryTermsLower::from_query("STRAßE");
-        assert_eq!(terms.query_lower, "straße");
-
-        // Turkish dotless I (İ → i with dot below in some locales, but
-        // Rust uses simple Unicode case mapping)
-        let terms2 = QueryTermsLower::from_query("HELLO");
-        assert_eq!(terms2.query_lower, "hello");
     }
 
     #[test]
@@ -24789,24 +27663,83 @@ mod tests {
         );
     }
 
+    /// frankensearch 0.7's lexer reports grouping parentheses as tokens. The
+    /// fallback lanes split them off first, so a raw paren token (which would
+    /// stall `CassBoolParser`) never reaches the parser, and every lane still
+    /// terminates on unbalanced or code-shaped input.
     #[test]
-    fn special_char_terms_lower_injection() {
-        let qt = QueryTermsLower::from_query("'; DROP TABLE--");
-        let tokens: Vec<&str> = qt.tokens().collect();
-        for token in &tokens {
+    fn cass_bool_tokens_never_pass_a_raw_paren_token() {
+        for query in [
+            "foo(bar)",
+            "a) (b",
+            "x -(y)",
+            "\"p\"(q)",
+            "(a (b) c",
+            "((a))",
+            "a&&(b||c)",
+            "NOT(a)",
+            ")(",
+            "f(x) OR (g(y) h)",
+            "$(rm -rf /)",
+        ] {
+            let tokens = cass_bool_tokens(query);
             assert!(
-                token.chars().all(|c| c.is_alphanumeric()),
-                "Token should only contain alphanumeric characters: {token}"
+                !tokens.iter().any(|token| matches!(
+                    token,
+                    CassBoolToken::Token(FsCassQueryToken::LParen | FsCassQueryToken::RParen)
+                )),
+                "{query:?}: {tokens:?}"
             );
+            let _ = read_query(query);
+            let _ = transpile_to_fts5(query);
         }
+        // Mid-word parentheses stay part of the term.
+        assert_eq!(
+            cass_bool_tokens("foo(bar)"),
+            vec![CassBoolToken::Token(FsCassQueryToken::Term(
+                "foo(bar)".to_string()
+            ))]
+        );
     }
 
+    /// `--explain` lexes the raw query, where grouping parentheses now arrive
+    /// as tokens: they add no term, keep implicit-AND adjacency, and the
+    /// grouping shows in `structure`.
     #[test]
-    fn special_char_terms_lower_null_bytes() {
-        let qt = QueryTermsLower::from_query("test\x00hidden");
-        let tokens: Vec<&str> = qt.tokens().collect();
-        assert!(tokens.contains(&"test"));
-        assert!(tokens.contains(&"hidden"));
+    fn explain_reports_grouped_operands_as_bare_terms() {
+        let filters = SearchFilters::default();
+        let explanation = QueryExplanation::analyze("(alpha OR beta) gamma", &filters);
+        let terms: Vec<&str> = explanation
+            .parsed
+            .terms
+            .iter()
+            .map(|term| term.text.as_str())
+            .collect();
+        assert_eq!(terms, vec!["alpha", "beta", "gamma"]);
+        assert!(explanation.parsed.implicit_and);
+        assert!(
+            explanation
+                .parsed
+                .structure
+                .as_deref()
+                .is_some_and(|structure| structure.contains("(alpha OR beta)")),
+            "{:?}",
+            explanation.parsed.structure
+        );
+
+        // An explicit OR before the group is not an implicit AND.
+        let explanation = QueryExplanation::analyze("alpha OR (beta)", &filters);
+        assert!(!explanation.parsed.implicit_and);
+
+        // A parenthesis inside a word is not a group.
+        let explanation = QueryExplanation::analyze("foo(bar)", &filters);
+        let terms: Vec<&str> = explanation
+            .parsed
+            .terms
+            .iter()
+            .map(|term| term.text.as_str())
+            .collect();
+        assert_eq!(terms, vec!["foo(bar)"]);
     }
 
     #[test]
@@ -24904,19 +27837,6 @@ mod tests {
             .filter(|t| matches!(t, QueryToken::Term(_)))
             .count();
         assert_eq!(parsed_term_count, 1000, "Parser should produce 1000 terms");
-
-        // QueryTermsLower should handle this efficiently
-        let qt = QueryTermsLower::from_query(&query);
-        let tokens_lower: Vec<&str> = qt.tokens().collect();
-        assert_eq!(
-            tokens_lower.len(),
-            1000,
-            "All 1000 identical terms should be preserved"
-        );
-        assert!(
-            tokens_lower.iter().all(|t| *t == "test"),
-            "All tokens should be 'test'"
-        );
     }
 
     #[test]
@@ -25057,11 +27977,6 @@ mod tests {
 
         // Should produce exactly 1 token
         assert_eq!(tokens.len(), 1);
-
-        // QueryTermsLower internal storage should be bounded
-        let qt = QueryTermsLower::from_query(&large_query);
-        let token_count = qt.tokens().count();
-        assert_eq!(token_count, 1, "Should be 1 token of 100k chars");
     }
 
     #[test]
@@ -25078,16 +27993,14 @@ mod tests {
                 thread::spawn(move || {
                     let sanitized = sanitize_query(&query);
                     let tokens = parse_boolean_query(&sanitized);
-                    let qt = QueryTermsLower::from_query(&query);
-                    (tokens.len(), qt.tokens().count())
+                    tokens.len()
                 })
             })
             .collect();
 
         for (i, handle) in handles.into_iter().enumerate() {
-            let (token_len, qt_len) = handle.join().expect("Thread panicked");
+            let token_len = handle.join().expect("Thread panicked");
             assert!(token_len > 0, "Query {} should produce tokens", i);
-            assert!(qt_len > 0, "Query {} QueryTermsLower should have tokens", i);
         }
     }
 
@@ -25253,7 +28166,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let sanitized = sanitize_query(&cjk_chars);
-        let qt = QueryTermsLower::from_query(&sanitized);
+        let tokens = parse_boolean_query(&sanitized);
         let elapsed = start.elapsed();
 
         assert!(
@@ -25261,7 +28174,7 @@ mod tests {
             "Large CJK query took {:?} (>1s)",
             elapsed
         );
-        assert!(!qt.is_empty(), "CJK query should produce tokens");
+        assert!(!tokens.is_empty(), "CJK query should produce tokens");
     }
 
     #[test]
@@ -25301,7 +28214,6 @@ mod tests {
         let start = std::time::Instant::now();
         let sanitized = sanitize_query(&mixed);
         let tokens = parse_boolean_query(&sanitized);
-        let qt = QueryTermsLower::from_query(&mixed);
         let elapsed = start.elapsed();
 
         assert!(
@@ -25310,7 +28222,6 @@ mod tests {
             elapsed
         );
         assert!(!tokens.is_empty());
-        assert!(!qt.is_empty());
     }
 
     // ==========================================================================
@@ -25647,30 +28558,6 @@ mod tests {
         let explanation = QueryExplanation::analyze("日本語 search", &SearchFilters::default());
         // Should classify as Simple (no operators, multiple terms = implicit AND)
         assert!(!explanation.parsed.terms.is_empty());
-    }
-
-    // --- QueryTermsLower edge cases ---
-
-    #[test]
-    fn query_terms_lower_unicode_normalization() {
-        // Accented characters should be lowercased properly
-        let terms = QueryTermsLower::from_query("CAFÉ RÉSUMÉ");
-        assert_eq!(terms.query_lower, "café résumé");
-    }
-
-    #[test]
-    fn query_terms_lower_mixed_case_unicode() {
-        // Mixed case CJK and Latin
-        let terms = QueryTermsLower::from_query("Hello日本語World");
-        // CJK chars have no case, Latin chars should be lowercased
-        assert!(terms.query_lower.contains("hello"));
-        assert!(terms.query_lower.contains("world"));
-    }
-
-    #[test]
-    fn query_terms_lower_preserves_numbers() {
-        let terms = QueryTermsLower::from_query("ABC123XYZ");
-        assert_eq!(terms.query_lower, "abc123xyz");
     }
 
     // --- WildcardPattern edge cases ---

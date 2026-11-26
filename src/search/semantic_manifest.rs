@@ -40,6 +40,15 @@ pub use shards::{SEMANTIC_SHARDED_GENERATION_MANIFEST_SCHEMA_VERSION, SemanticAr
 
 pub(crate) mod selection;
 
+/// Read the same portable link count used by semantic artifact admission.
+/// Maintenance callers use this to refuse aliases before replacing a sidecar.
+pub(crate) fn semantic_file_link_count(
+    file: &std::fs::File,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<Option<u64>> {
+    Ok(portable_file_identity(file, metadata)?.map(|identity| identity.link_count))
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -197,6 +206,54 @@ pub struct ArtifactRecord {
     pub completed_at_ms: i64,
     /// Whether this artifact has been verified and published.
     pub ready: bool,
+}
+
+/// A complete historical generation that may be served while later canonical
+/// mutations are reconciled. File authentication and candidate validation are
+/// still required; a certificate is not authority for an arbitrary vector file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticCoverageCertificate {
+    pub artifact_path: String,
+    pub artifact_sha256: String,
+    pub parent_path: String,
+    pub parent_sha256: String,
+    pub parent_count: u64,
+    pub archive_id: String,
+    pub mutation_seq: u64,
+    pub max_message_id: i64,
+    pub db_fingerprint: String,
+    pub vector_space_revision: String,
+    pub published_at_ms: i64,
+    pub doc_count: u64,
+}
+
+impl SemanticCoverageCertificate {
+    /// Check the complete ledger binding before granting partial-serving
+    /// authority. Digests use canonical lowercase hex and contained paths.
+    pub fn matches_artifact(&self, artifact: &ArtifactRecord) -> bool {
+        let lower_hex = |value: &str, length: usize| {
+            value.len() == length
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        };
+        artifact.ready
+            && lower_hex(&self.archive_id, 32)
+            && lower_hex(&self.artifact_sha256, 64)
+            && lower_hex(&self.parent_sha256, 64)
+            && self.mutation_seq <= i64::MAX as u64
+            && self.max_message_id >= 0
+            && self.published_at_ms >= 0
+            && !self.db_fingerprint.is_empty()
+            && !self.vector_space_revision.trim().is_empty()
+            && self.vector_space_revision.trim() == self.vector_space_revision
+            && self.artifact_path == format!("vector_index/served/{}.fsvi", self.artifact_sha256)
+            && self.parent_path == format!("vector_index/served/{}.parents", self.parent_sha256)
+            && artifact.index_path == self.artifact_path
+            && artifact.db_fingerprint == self.db_fingerprint
+            && artifact.doc_count == self.doc_count
+            && artifact.completed_at_ms == self.published_at_ms
+    }
 }
 
 impl ArtifactRecord {
@@ -396,7 +453,7 @@ impl SemanticShardManifest {
 
     pub fn load(data_dir: &Path) -> Result<Option<Self>, ManifestError> {
         let path = Self::path(data_dir);
-        let bytes = match fs::read(&path) {
+        let bytes = match read_semantic_ledger(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -776,6 +833,9 @@ pub struct SemanticManifest {
     pub quality_tier: Option<ArtifactRecord>,
     /// HNSW accelerator index.
     pub hnsw: Option<HnswRecord>,
+    /// Per-embedder historical coverage. Older ledgers have no serving proof.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub coverage: BTreeMap<String, SemanticCoverageCertificate>,
     /// Backlog / progress tracker.
     pub backlog: BacklogLedger,
     /// Active build checkpoint (for resuming interrupted work).
@@ -791,6 +851,7 @@ impl Default for SemanticManifest {
             fast_tier: None,
             quality_tier: None,
             hnsw: None,
+            coverage: BTreeMap::new(),
             backlog: BacklogLedger {
                 total_conversations: 0,
                 fast_tier_processed: 0,
@@ -825,7 +886,7 @@ impl SemanticManifest {
     /// checkpoint save lands and the on-disk shape upgrades.
     pub fn load(data_dir: &Path) -> Result<Option<Self>, ManifestError> {
         let path = Self::path(data_dir);
-        let bytes = match fs::read(&path) {
+        let bytes = match read_semantic_ledger(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -893,6 +954,47 @@ impl SemanticManifest {
 
     /// Atomically save the manifest to disk (write-to-temp then rename).
     pub fn save(&mut self, data_dir: &Path) -> Result<(), ManifestError> {
+        let _guard = Self::lock_for_save(data_dir)?;
+        self.save_under_lock(data_dir)
+    }
+
+    /// Replace the entire ledger only if it still equals the state admitted by
+    /// this writer. The comparison and durable replacement share one lock, so
+    /// a stale tier or checkpoint publisher cannot erase another publication.
+    pub fn save_if_unchanged(
+        &mut self,
+        data_dir: &Path,
+        expected: Option<&Self>,
+    ) -> Result<(), ManifestError> {
+        let _guard = Self::lock_for_save(data_dir)?;
+        let current = Self::load(data_dir)?;
+        if current.as_ref() != expected {
+            return Err(ManifestError::ConcurrentUpdate {
+                path: Self::path(data_dir),
+            });
+        }
+        self.save_under_lock(data_dir)
+    }
+
+    fn lock_for_save(data_dir: &Path) -> Result<SemanticPublishLock, ManifestError> {
+        let root = data_dir.join("vector_index");
+        fs::create_dir_all(&root).map_err(|error| ManifestError::Io {
+            path: root.clone(),
+            source: error.to_string(),
+        })?;
+        let path = root.join("semantic_manifest.json.lock");
+        let file = open_semantic_publish_lock(&root, &path).map_err(|error| ManifestError::Io {
+            path: path.clone(),
+            source: error.to_string(),
+        })?;
+        file.lock_exclusive().map_err(|error| ManifestError::Io {
+            path,
+            source: error.to_string(),
+        })?;
+        Ok(SemanticPublishLock(file))
+    }
+
+    fn save_under_lock(&mut self, data_dir: &Path) -> Result<(), ManifestError> {
         let path = Self::path(data_dir);
 
         // Ensure parent directory exists.
@@ -1041,6 +1143,26 @@ impl SemanticManifest {
 
     /// Record a completed artifact and clear the matching checkpoint.
     pub fn publish_artifact(&mut self, artifact: ArtifactRecord) {
+        // Mutable legacy paths and coarse metadata cannot prove that an ANN
+        // graph still describes the newly published vector bytes.
+        self.install_artifact(artifact, false);
+    }
+
+    fn install_artifact(&mut self, artifact: ArtifactRecord, retain_ann: bool) {
+        if let Some(hnsw) = self.hnsw.as_mut()
+            && hnsw.base_tier == artifact.tier
+            && !retain_ann
+        {
+            hnsw.ready = false;
+        }
+        let previous = match artifact.tier {
+            TierKind::Fast => self.fast_tier.as_ref(),
+            TierKind::Quality => self.quality_tier.as_ref(),
+        };
+        if let Some(previous) = previous {
+            self.coverage.remove(&previous.embedder_id);
+        }
+        self.coverage.remove(&artifact.embedder_id);
         // Clear checkpoint if it matches this tier.
         if self
             .checkpoint
@@ -1054,6 +1176,65 @@ impl SemanticManifest {
             TierKind::Fast => self.fast_tier = Some(artifact),
             TierKind::Quality => self.quality_tier = Some(artifact),
         }
+    }
+
+    /// Bind a newly authenticated complete generation without allowing a late
+    /// publisher to regress a newer boundary in the same archive/vector space.
+    pub fn publish_covered_artifact(
+        &mut self,
+        artifact: ArtifactRecord,
+        certificate: SemanticCoverageCertificate,
+    ) -> Result<(), ManifestError> {
+        if !certificate.matches_artifact(&artifact) {
+            return Err(ManifestError::InvalidCoverage {
+                reason: "coverage certificate does not match its artifact".to_owned(),
+            });
+        }
+        if self
+            .coverage
+            .get(&artifact.embedder_id)
+            .is_some_and(|prior| {
+                prior.archive_id == certificate.archive_id
+                    && prior.mutation_seq > certificate.mutation_seq
+            })
+        {
+            return Err(ManifestError::InvalidCoverage {
+                reason: "coverage publication would regress its canonical mutation boundary"
+                    .to_owned(),
+            });
+        }
+        // Parent provenance and the canonical boundary may be refreshed while
+        // the exact vector owner remains unchanged. Only two valid coverage
+        // bindings can prove that the existing graph still has that owner;
+        // equal row IDs, lengths, or database fingerprints are insufficient.
+        let previous = match artifact.tier {
+            TierKind::Fast => self.fast_tier.as_ref(),
+            TierKind::Quality => self.quality_tier.as_ref(),
+        };
+        let retain_ann = self.hnsw.as_ref().is_some_and(|hnsw| {
+            hnsw.base_tier == artifact.tier && hnsw.embedder_id == artifact.embedder_id
+        }) && previous.is_some_and(|previous| {
+            previous.embedder_id == artifact.embedder_id
+                && previous.model_revision == artifact.model_revision
+                && previous.schema_version == artifact.schema_version
+                && previous.chunking_version == artifact.chunking_version
+                && previous.dimension == artifact.dimension
+                && previous.size_bytes == artifact.size_bytes
+                && self
+                    .coverage
+                    .get(&previous.embedder_id)
+                    .is_some_and(|prior| {
+                        prior.matches_artifact(previous)
+                            && prior.artifact_path == certificate.artifact_path
+                            && prior.artifact_sha256 == certificate.artifact_sha256
+                            && prior.doc_count == certificate.doc_count
+                            && prior.vector_space_revision == certificate.vector_space_revision
+                    })
+        });
+        let embedder_id = artifact.embedder_id.clone();
+        self.install_artifact(artifact, retain_ann);
+        self.coverage.insert(embedder_id, certificate);
+        Ok(())
     }
 
     /// Record a completed HNSW accelerator.
@@ -1094,9 +1275,20 @@ impl SemanticManifest {
         };
 
         match tier {
-            TierKind::Fast => self.fast_tier = Some(record),
-            TierKind::Quality => self.quality_tier = Some(record),
+            TierKind::Fast => {
+                if let Some(previous) = &self.fast_tier {
+                    self.coverage.remove(&previous.embedder_id);
+                }
+                self.fast_tier = Some(record);
+            }
+            TierKind::Quality => {
+                if let Some(previous) = &self.quality_tier {
+                    self.coverage.remove(&previous.embedder_id);
+                }
+                self.quality_tier = Some(record);
+            }
         }
+        self.coverage.remove(embedder_id);
         true
     }
 
@@ -2513,14 +2705,12 @@ impl SemanticGenerationManifestV1 {
                     }
                 }
             }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(sync_for_seal)
-                .open(&joined)
-                .map_err(|error| SemanticGenerationError::ArtifactIo {
+            let file = open_regular_semantic_file(&joined, sync_for_seal).map_err(|error| {
+                SemanticGenerationError::ArtifactIo {
                     role: artifact.role,
                     source: error.to_string(),
-                })?;
+                }
+            })?;
             let metadata =
                 file.metadata()
                     .map_err(|error| SemanticGenerationError::ArtifactIo {
@@ -4449,7 +4639,7 @@ fn verify_path_still_names_open_file(
     path: &Path,
     expected: Option<PortableFileIdentity>,
 ) -> std::io::Result<()> {
-    let path_file = OpenOptions::new().read(true).open(path)?;
+    let path_file = open_regular_semantic_file(path, false)?;
     let path_metadata = path_file.metadata()?;
     if !path_metadata.is_file() {
         return Err(std::io::Error::new(
@@ -4473,8 +4663,61 @@ fn verify_path_still_names_open_file(
     Ok(())
 }
 
+/// Open an existing semantic asset without waiting for a FIFO peer. Inspect
+/// both the directory entry and the opened descriptor: a pathname check alone
+/// can race replacement before open. Do not create or truncate an asset here.
+fn open_regular_semantic_file(path: &Path, writable: bool) -> std::io::Result<fs::File> {
+    let ensure_regular = |metadata: &fs::Metadata| {
+        if !metadata.is_file() || metadata_is_link_or_reparse(metadata) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "semantic asset is not a regular file",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    ensure_regular(&fs::symlink_metadata(path)?)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    ensure_regular(&file.metadata()?)?;
+    Ok(file)
+}
+
+/// Mutable ledgers have no fixed shard-count limit. Read at most the length
+/// admitted from the opened regular file, plus one byte to detect growth, so a
+/// concurrently appended ledger cannot keep a readiness probe reading forever.
+/// This detects length changes, not same-length in-place rewrites.
+fn read_semantic_ledger(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = open_regular_semantic_file(path, false)?;
+    let length = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    (&file)
+        .take(length.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length || file.metadata()?.len() != length {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "semantic ledger changed length while reading",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read_bounded_file(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+    let file = open_regular_semantic_file(path, false)?;
     let metadata = file.metadata()?;
     let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if metadata.len() > max_bytes_u64 {
@@ -4493,6 +4736,140 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> 
         ));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod file_admission_tests {
+    use super::{open_regular_semantic_file, read_bounded_file, read_semantic_ledger};
+    use std::fs;
+    use std::io::{self, Read};
+
+    #[test]
+    fn regular_semantic_reads_preserve_bytes_and_existing_limits() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("manifest.json");
+        let content = b"{\"manifest_version\":2,\"ordinary\":\"retained\"}\n";
+        fs::write(&path, content)?;
+
+        assert_eq!(read_semantic_ledger(&path)?, content);
+        assert_eq!(read_bounded_file(&path, content.len())?, content);
+        assert_eq!(
+            read_bounded_file(&path, content.len() - 1)
+                .expect_err("oversized manifest must be refused")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut writable = open_regular_semantic_file(&path, true)?;
+        let mut retained = Vec::new();
+        writable.read_to_end(&mut retained)?;
+        assert_eq!(retained, content, "seal admission must not truncate");
+        assert_eq!(fs::read(&path)?, content);
+
+        let empty = directory.path().join("empty.json");
+        fs::write(&empty, [])?;
+        assert!(read_semantic_ledger(&empty)?.is_empty());
+        assert!(read_bounded_file(&empty, 0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_reads_preserve_missing_and_reject_directories() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let missing = directory.path().join("missing.json");
+        for result in [
+            read_semantic_ledger(&missing),
+            read_bounded_file(&missing, 128),
+        ] {
+            assert_eq!(
+                result.expect_err("missing asset").kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        for result in [
+            read_semantic_ledger(directory.path()),
+            read_bounded_file(directory.path(), 128),
+        ] {
+            assert_eq!(
+                result.expect_err("directory is not an asset").kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert!(!missing.exists(), "read admission must not create files");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn semantic_special_files_are_refused_without_waiting() -> io::Result<()> {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const PROBE_PATH: &str = "CASS_TEST_SEMANTIC_FILE_ADMISSION_PATH";
+        if let Ok(path) = dotenvy::var(PROBE_PATH) {
+            let path = std::path::Path::new(&path);
+            for writable in [false, true] {
+                assert!(open_regular_semantic_file(path, writable).is_err());
+            }
+            assert!(read_semantic_ledger(path).is_err());
+            assert!(read_bounded_file(path, 128).is_err());
+            assert!(super::verify_path_still_names_open_file(path, None).is_err());
+            return Ok(());
+        }
+
+        let directory = tempfile::tempdir()?;
+        let regular = directory.path().join("ordinary.json");
+        fs::write(&regular, b"ordinary retained control")?;
+        let link = directory.path().join("link.json");
+        symlink(&regular, &link)?;
+        let dangling = directory.path().join("dangling.json");
+        symlink(directory.path().join("absent.json"), &dangling)?;
+        let fifo = directory.path().join("fifo.json");
+        assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+        let socket = directory.path().join("socket.json");
+        let _listener = UnixListener::bind(&socket)?;
+
+        let test_name = std::thread::current()
+            .name()
+            .expect("test thread has its exact test name")
+            .to_owned();
+        for path in [link, dangling, fifo, socket, "/dev/null".into()] {
+            let mut child = Command::new(std::env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(PROBE_PATH, &path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()?;
+            let started = Instant::now();
+            loop {
+                if child.try_wait()?.is_some() {
+                    let output = child.wait_with_output()?;
+                    assert!(
+                        output.status.success(),
+                        "refusal failed for {}",
+                        path.display()
+                    );
+                    assert!(
+                        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                        "child must execute the populated file-admission test"
+                    );
+                    break;
+                }
+                if started.elapsed() >= Duration::from_secs(5) {
+                    child.kill()?;
+                    child.wait()?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("semantic file admission blocked on {}", path.display()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(fs::read(&regular)?, b"ordinary retained control");
+        Ok(())
+    }
 }
 
 fn fingerprint_prefix(value: &str) -> &str {
@@ -4601,6 +4978,8 @@ pub enum ManifestError {
     Parse { path: PathBuf, source: String },
     Serialize { source: String },
     UnsupportedVersion { found: u32, max_supported: u32 },
+    ConcurrentUpdate { path: PathBuf },
+    InvalidCoverage { reason: String },
 }
 
 impl std::fmt::Display for ManifestError {
@@ -4613,6 +4992,12 @@ impl std::fmt::Display for ManifestError {
                 write!(f, "manifest parse error at {}: {source}", path.display())
             }
             Self::Serialize { source } => write!(f, "manifest serialization error: {source}"),
+            Self::ConcurrentUpdate { path } => write!(
+                f,
+                "semantic manifest changed before publication at {}; reload before retrying",
+                path.display()
+            ),
+            Self::InvalidCoverage { reason } => write!(f, "invalid semantic coverage: {reason}"),
             Self::UnsupportedVersion {
                 found,
                 max_supported,
@@ -4686,11 +5071,11 @@ fn replace_file_from_temp(temp_path: &Path, final_path: &Path) -> std::io::Resul
     #[cfg(windows)]
     {
         windows_move_file_write_through(temp_path, final_path, true)?;
-        return OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .open(final_path)?
-            .sync_all();
+            .sync_all()
     }
     #[cfg(not(windows))]
     {
@@ -4701,7 +5086,7 @@ fn replace_file_from_temp(temp_path: &Path, final_path: &Path) -> std::io::Resul
 }
 
 #[cfg(not(windows))]
-fn persist_named_temp(
+pub(crate) fn persist_named_temp(
     temp: tempfile::NamedTempFile,
     final_path: &Path,
     replace_existing: bool,
@@ -4715,7 +5100,7 @@ fn persist_named_temp(
 }
 
 #[cfg(windows)]
-fn persist_named_temp(
+pub(crate) fn persist_named_temp(
     temp: tempfile::NamedTempFile,
     final_path: &Path,
     replace_existing: bool,
@@ -4784,7 +5169,7 @@ fn windows_move_file_write_through(
     Ok(())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(all(unix, test))]
 fn replacement_path_entry_exists(path: &Path) -> std::io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -4814,7 +5199,7 @@ fn sync_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -4828,6 +5213,359 @@ mod tests {
     use super::*;
     use crate::search::policy::SemanticPolicy;
     use proptest::prelude::*;
+
+    fn gh458_covered_artifact(
+        tier: TierKind,
+        mutation_seq: u64,
+    ) -> (ArtifactRecord, SemanticCoverageCertificate) {
+        let mut artifact = test_artifact(tier, true);
+        let digest = "a".repeat(64);
+        artifact.index_path = format!("vector_index/served/{digest}.fsvi");
+        let certificate = SemanticCoverageCertificate {
+            artifact_path: artifact.index_path.clone(),
+            artifact_sha256: digest,
+            parent_path: format!("vector_index/served/{}.parents", "b".repeat(64)),
+            parent_sha256: "b".repeat(64),
+            parent_count: 1000,
+            archive_id: "c".repeat(32),
+            mutation_seq,
+            max_message_id: 1000,
+            db_fingerprint: artifact.db_fingerprint.clone(),
+            vector_space_revision: "gh458-fixture-v1".to_owned(),
+            published_at_ms: artifact.completed_at_ms,
+            doc_count: artifact.doc_count,
+        };
+        (artifact, certificate)
+    }
+
+    #[test]
+    fn gh458_coverage_round_trip_and_legacy_compatibility() {
+        let directory = tempfile::tempdir().unwrap();
+        let (artifact, certificate) = gh458_covered_artifact(TierKind::Fast, 7);
+        let mut manifest = SemanticManifest::default();
+        manifest
+            .publish_covered_artifact(artifact, certificate)
+            .unwrap();
+        manifest.save_if_unchanged(directory.path(), None).unwrap();
+        assert_eq!(
+            SemanticManifest::load(directory.path()).unwrap(),
+            Some(manifest.clone())
+        );
+        let mut legacy = serde_json::to_value(&manifest).unwrap();
+        legacy.as_object_mut().unwrap().remove("coverage");
+        fs::write(
+            SemanticManifest::path(directory.path()),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let legacy = SemanticManifest::load(directory.path()).unwrap().unwrap();
+        assert!(legacy.coverage.is_empty());
+        assert_eq!(legacy.fast_tier, manifest.fast_tier);
+    }
+
+    #[test]
+    fn gh458_plain_publication_retires_prior_coverage() {
+        let (artifact, certificate) = gh458_covered_artifact(TierKind::Fast, 7);
+        let mut manifest = SemanticManifest::default();
+        manifest
+            .publish_covered_artifact(artifact.clone(), certificate)
+            .unwrap();
+        let mut replacement = artifact;
+        replacement.embedder_id = "replacement-embedder".to_owned();
+        manifest.publish_artifact(replacement);
+        assert!(manifest.coverage.is_empty());
+    }
+
+    #[test]
+    fn gh566_changed_certified_vector_owner_revokes_ann_at_publication() {
+        for change in ["vectors", "embedder", "model", "vector_space"] {
+            let (artifact, certificate) = gh458_covered_artifact(TierKind::Quality, 7);
+            let mut manifest = SemanticManifest::default();
+            manifest
+                .publish_covered_artifact(artifact.clone(), certificate.clone())
+                .unwrap();
+            let ann = test_hnsw();
+            manifest.publish_hnsw(ann.clone());
+            let mut replacement = artifact.clone();
+            let mut coverage = certificate.clone();
+            match change {
+                "vectors" => {
+                    // The IDs and their high-water mark, count, file length,
+                    // and coarse database fingerprint can all remain equal
+                    // while the vectors under those IDs change.
+                    coverage.artifact_sha256 = "d".repeat(64);
+                    coverage.artifact_path =
+                        format!("vector_index/served/{}.fsvi", coverage.artifact_sha256);
+                    replacement.index_path = coverage.artifact_path.clone();
+                }
+                "embedder" => replacement.embedder_id = "replacement-384".to_owned(),
+                "model" => replacement.model_revision = "replacement-model".to_owned(),
+                "vector_space" => coverage.vector_space_revision = "replacement-space".to_owned(),
+                _ => unreachable!(),
+            }
+            assert_eq!(replacement.doc_count, artifact.doc_count);
+            assert_eq!(coverage.max_message_id, certificate.max_message_id);
+            assert_eq!(replacement.size_bytes, artifact.size_bytes);
+            assert_eq!(replacement.db_fingerprint, artifact.db_fingerprint);
+            manifest
+                .publish_covered_artifact(replacement, coverage)
+                .unwrap();
+            let mut revoked = ann;
+            revoked.ready = false;
+            assert_eq!(manifest.hnsw, Some(revoked), "changed {change}");
+        }
+    }
+
+    #[test]
+    fn gh566_certified_metadata_refresh_retains_only_bound_ann() {
+        let (mut artifact, mut certificate) = gh458_covered_artifact(TierKind::Quality, 7);
+        let mut manifest = SemanticManifest::default();
+        manifest
+            .publish_covered_artifact(artifact.clone(), certificate.clone())
+            .unwrap();
+        let ann = test_hnsw();
+        manifest.publish_hnsw(ann.clone());
+        manifest
+            .publish_covered_artifact(artifact.clone(), certificate.clone())
+            .unwrap();
+        assert_eq!(manifest.hnsw, Some(ann.clone()));
+
+        // A newly verified parent/filter boundary need not change the vector
+        // bytes. The graph remains bound to the same immutable exact owner.
+        artifact.conversation_count += 1;
+        artifact.db_fingerprint = "metadata-refreshed".to_owned();
+        artifact.completed_at_ms += 1;
+        certificate.db_fingerprint = artifact.db_fingerprint.clone();
+        certificate.published_at_ms = artifact.completed_at_ms;
+        certificate.mutation_seq += 1;
+        certificate.parent_sha256 = "d".repeat(64);
+        certificate.parent_path =
+            format!("vector_index/served/{}.parents", certificate.parent_sha256);
+        manifest
+            .publish_covered_artifact(artifact.clone(), certificate.clone())
+            .unwrap();
+        assert_eq!(manifest.hnsw, Some(ann.clone()));
+
+        let mut revoked = ann.clone();
+        revoked.ready = false;
+        manifest.publish_hnsw(revoked.clone());
+        manifest
+            .publish_covered_artifact(artifact.clone(), certificate.clone())
+            .unwrap();
+        assert_eq!(manifest.hnsw, Some(revoked.clone()));
+
+        // A matching new certificate cannot authenticate an unbound old graph.
+        manifest.coverage.clear();
+        manifest.publish_hnsw(ann);
+        manifest
+            .publish_covered_artifact(artifact, certificate)
+            .unwrap();
+        assert_eq!(manifest.hnsw, Some(revoked));
+    }
+
+    #[test]
+    fn gh566_plain_publication_revokes_its_base_tier_even_if_metadata_matches() {
+        for replacement_embedder in ["minilm-384", "replacement-384"] {
+            let artifact = test_artifact(TierKind::Quality, true);
+            let mut manifest = SemanticManifest::default();
+            manifest.publish_artifact(artifact.clone());
+            let ann = test_hnsw();
+            manifest.publish_hnsw(ann.clone());
+            manifest.publish_artifact(test_artifact(TierKind::Fast, true));
+            assert_eq!(manifest.hnsw, Some(ann.clone()), "unrelated tier");
+
+            let mut replacement = artifact;
+            replacement.embedder_id = replacement_embedder.to_owned();
+            manifest.publish_artifact(replacement);
+            let mut revoked = ann;
+            revoked.ready = false;
+            assert_eq!(manifest.hnsw, Some(revoked));
+        }
+    }
+
+    #[test]
+    fn gh566_rejected_coverage_publication_preserves_ann_and_ledger() {
+        let (artifact, certificate) = gh458_covered_artifact(TierKind::Quality, 7);
+        let mut manifest = SemanticManifest::default();
+        manifest
+            .publish_covered_artifact(artifact.clone(), certificate.clone())
+            .unwrap();
+        manifest.publish_hnsw(test_hnsw());
+        let before = manifest.clone();
+        for invalid_binding in [false, true] {
+            let mut rejected = certificate.clone();
+            if invalid_binding {
+                rejected.published_at_ms += 1;
+            } else {
+                rejected.mutation_seq -= 1;
+            }
+            assert!(
+                manifest
+                    .publish_covered_artifact(artifact.clone(), rejected)
+                    .is_err()
+            );
+            assert_eq!(manifest, before);
+        }
+    }
+
+    #[test]
+    fn gh458_coverage_rejects_malformed_and_mismatched_bindings() {
+        let (artifact, certificate) = gh458_covered_artifact(TierKind::Fast, 7);
+        assert!(certificate.matches_artifact(&artifact));
+        for mutation in 0..10 {
+            let mut invalid = certificate.clone();
+            match mutation {
+                0 => invalid.artifact_path = "../escape.fsvi".to_owned(),
+                1 => invalid.parent_path = "vector_index/served/unbound.parents".to_owned(),
+                2 => invalid.artifact_sha256 = "A".repeat(64),
+                3 => invalid.parent_sha256 = "g".repeat(64),
+                4 => invalid.archive_id = "foreign".to_owned(),
+                5 => invalid.mutation_seq = u64::MAX,
+                6 => invalid.max_message_id = -1,
+                7 => invalid.doc_count += 1,
+                8 => invalid.published_at_ms += 1,
+                9 => invalid.vector_space_revision = " ".to_owned(),
+                _ => unreachable!(),
+            }
+            let mut manifest = SemanticManifest::default();
+            let before = manifest.clone();
+            assert!(
+                manifest
+                    .publish_covered_artifact(artifact.clone(), invalid)
+                    .is_err()
+            );
+            assert_eq!(manifest, before, "failed binding mutated the ledger");
+        }
+    }
+
+    #[test]
+    fn gh458_late_load_publisher_cannot_regress_same_archive_coverage() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut current = SemanticManifest::default();
+        let (artifact, certificate) = gh458_covered_artifact(TierKind::Fast, 20);
+        current
+            .publish_covered_artifact(artifact, certificate)
+            .unwrap();
+        current.save_if_unchanged(directory.path(), None).unwrap();
+        // This publisher loaded the winning ledger AFTER doing its old work;
+        // an ordinary CAS alone would admit its stale replacement.
+        let mut late = SemanticManifest::load(directory.path()).unwrap().unwrap();
+        let base = late.clone();
+        let (artifact, certificate) = gh458_covered_artifact(TierKind::Fast, 19);
+        assert!(
+            late.publish_covered_artifact(artifact, certificate)
+                .is_err()
+        );
+        assert_eq!(late, base);
+        assert_eq!(
+            SemanticManifest::load(directory.path()).unwrap(),
+            Some(current)
+        );
+    }
+
+    #[test]
+    fn gh458_coverage_allows_equal_boundary_new_archive_and_deletion() {
+        let (artifact, certificate) = gh458_covered_artifact(TierKind::Fast, 20);
+        let mut manifest = SemanticManifest::default();
+        manifest
+            .publish_covered_artifact(artifact.clone(), certificate.clone())
+            .unwrap();
+        manifest
+            .publish_covered_artifact(artifact.clone(), certificate.clone())
+            .unwrap();
+        let mut after_deletion = certificate.clone();
+        after_deletion.mutation_seq += 1;
+        after_deletion.max_message_id = 1;
+        manifest
+            .publish_covered_artifact(artifact.clone(), after_deletion)
+            .unwrap();
+        let mut new_archive = certificate;
+        new_archive.archive_id = "d".repeat(32);
+        new_archive.mutation_seq = 0;
+        manifest
+            .publish_covered_artifact(artifact, new_archive)
+            .unwrap();
+    }
+
+    #[test]
+    fn gh458_full_ledger_cas_rejects_stale_tier_and_checkpoint_writers() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut initial = SemanticManifest::default();
+        initial.save_if_unchanged(directory.path(), None).unwrap();
+        for kind in 0..3 {
+            let expected = SemanticManifest::load(directory.path()).unwrap().unwrap();
+            let mut stale = expected.clone();
+            let mut winner = expected.clone();
+            let (artifact, certificate) = gh458_covered_artifact(TierKind::Fast, 30 + kind);
+            winner
+                .publish_covered_artifact(artifact, certificate)
+                .unwrap();
+            winner
+                .save_if_unchanged(directory.path(), Some(&expected))
+                .unwrap();
+            if kind == 2 {
+                stale.save_checkpoint(test_checkpoint(TierKind::Quality));
+            } else {
+                let tier = if kind == 0 {
+                    TierKind::Fast
+                } else {
+                    TierKind::Quality
+                };
+                let (artifact, certificate) = gh458_covered_artifact(tier, 40);
+                stale
+                    .publish_covered_artifact(artifact, certificate)
+                    .unwrap();
+            }
+            let bytes = fs::read(SemanticManifest::path(directory.path())).unwrap();
+            assert!(matches!(
+                stale.save_if_unchanged(directory.path(), Some(&expected)),
+                Err(ManifestError::ConcurrentUpdate { .. })
+            ));
+            assert_eq!(
+                fs::read(SemanticManifest::path(directory.path())).unwrap(),
+                bytes
+            );
+            assert_eq!(
+                SemanticManifest::load(directory.path()).unwrap(),
+                Some(winner)
+            );
+        }
+    }
+
+    #[test]
+    fn gh458_simultaneous_first_publication_has_one_winner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writers = [TierKind::Fast, TierKind::Quality].map(|tier| {
+            let directory = directory.path().to_path_buf();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || -> Result<Option<SemanticManifest>, ManifestError> {
+                let (artifact, certificate) = gh458_covered_artifact(tier, 3);
+                let mut manifest = SemanticManifest::default();
+                let prepared = manifest.publish_covered_artifact(artifact, certificate);
+                barrier.wait();
+                prepared?;
+                match manifest.save_if_unchanged(&directory, None) {
+                    Ok(()) => Ok(Some(manifest)),
+                    Err(ManifestError::ConcurrentUpdate { .. }) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+        });
+        let results = writers.map(|writer| writer.join());
+        let mut winners = Vec::new();
+        for result in results {
+            if let Some(manifest) =
+                result.map_err(|_| std::io::Error::other("semantic publisher thread failed"))??
+            {
+                winners.push(manifest);
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(SemanticManifest::load(directory.path())?, winners.pop());
+        Ok(())
+    }
 
     fn test_policy() -> SemanticPolicy {
         SemanticPolicy::compiled_defaults()

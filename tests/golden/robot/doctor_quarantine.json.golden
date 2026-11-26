@@ -744,6 +744,7 @@
     "documents": null,
     "live_documents": null,
     "hollow": false,
+    "manifest_source": null,
     "segment_files": null,
     "empty_with_messages": false,
     "quarantined_conversations": 0,
@@ -934,15 +935,20 @@
     "full_rebuild_readiness": {
       "status": "ready",
       "enforced": true,
-      "formula": "max(512 MiB, db_bundle_bytes * 2 + lexical_index_bytes * 2 - rebuild_staging_bytes)",
+      "formula": "max(512 MiB, lexical_rebuild_basis_bytes * 9 / 4 - rebuild_staging_bytes + db_bundle_bytes / 16 + migration_copy_bytes), where lexical_rebuild_basis_bytes is lexical_index_bytes, or db_bundle_bytes when no live lexical generation exists",
       "required_bytes": 536870912,
       "floor_bytes": 536870912,
       "db_bundle_bytes": 0,
       "lexical_index_bytes": 1069,
+      "lexical_rebuild_basis_bytes": 1069,
       "retired_segment_bytes": 0,
       "retired_segment_files": 0,
       "retained_publish_backup_bytes": 50,
       "rebuild_staging_bytes": 0,
+      "quarantine_bytes": 0,
+      "db_growth_allowance_bytes": 0,
+      "migration_repair_pending": false,
+      "migration_copy_bytes": 0,
       "available_bytes": "[LIVE_BYTES]",
       "shortfall_bytes": 0,
       "probe_path": "[TEST_HOME]/cass-data",
@@ -951,8 +957,8 @@
       ],
       "notes": [
         "A full rebuild (cass index --full / --force-rebuild) needs 536870912 bytes free at [TEST_HOME]/cass-data, and the free space there covers it, so the indexer's headroom preflight would pass.",
-        "Requirement is max(512 MiB, db_bundle_bytes * 2 + lexical_index_bytes * 2 - rebuild_staging_bytes): db bundle 0 bytes, lexical index 1069 bytes, floor 536870912 bytes.",
-        "50 bytes of prior lexical generations are retained under index/.lexical-publish-backups/ and are not doubled either; a staged publish prunes them to the retention cap, and `cass doctor cleanup` reclaims them earlier."
+        "Requirement is max(512 MiB, lexical_rebuild_basis_bytes * 9 / 4 - rebuild_staging_bytes + db_bundle_bytes / 16 + migration_copy_bytes), where lexical_rebuild_basis_bytes is lexical_index_bytes, or db_bundle_bytes when no live lexical generation exists: lexical index 1069 bytes, db bundle 0 bytes (growth allowance 0 bytes), floor 536870912 bytes.",
+        "50 bytes of prior lexical generations are retained under index/.lexical-publish-backups/ and are not charged either; a staged publish prunes them to the retention cap, and `cass doctor cleanup` reclaims them earlier."
       ]
     },
     "total_accounted_bytes": 1138,
@@ -2649,7 +2655,7 @@
       "source_identity_scope": "manifest metadata records provider, source_id, origin_kind, origin_host, original path hash, and db_links back to archive conversations/messages",
       "db_link_contract": "db_links entries identify archived conversations without embedding raw session content in manifests",
       "case_insensitive_collision_behavior": "no original path segment is used as a storage directory; path identity is hashed from exact bytes, so case-folding filesystems cannot collide user paths",
-      "migration_contract": "schema_version and raw-mirror/vN keep future layouts side-by-side; v1 manifests without content_storage remain whole-blob captures, while new large-source manifests declare fixed_chunks_v1 metadata"
+      "migration_contract": "schema_version and raw-mirror/vN keep future layouts side-by-side; whole_blob_v1 and fixed_chunks_v1 captures remain readable without rewriting, while new chunked captures declare fixed_chunks_v2 with explicit per-chunk encoding and decoded content identity"
     },
     "policy": {
       "append_only": true,
@@ -2730,14 +2736,14 @@
         "optional": true,
         "allowed_states": [
           "none",
-          "compressed"
+          "per_chunk"
         ],
         "required_metadata_fields": [
           "state",
           "algorithm",
           "uncompressed_size_bytes"
         ],
-        "raw_content_hash_scope": "blob_blake3 always names the stored bytes; compression metadata must preserve the uncompressed byte count for future verification"
+        "raw_content_hash_scope": "blob_blake3 and blob_size_bytes always name stored bytes; fixed_chunks_v2 content_blake3 and content_size_bytes name decoded bytes, and full source verification hashes the reconstructed byte stream"
       },
       "encryption_policy": {
         "default_state": "none",
@@ -2779,7 +2785,7 @@
         "default_robot_json_includes_raw_content": false,
         "public_artifact_contract": "Pages, HTML exports, robot logs, and default support bundles must not include raw mirror bytes, exact source paths, prompts, attachment payloads, or decrypted/encrypted evidence blobs"
       },
-      "compression_contract": "v1 stores plain bytes by default; large sources use fixed_chunks_v1 content-addressed chunking without compression, while future compression must be declared in the compression envelope and preserve uncompressed size/hash metadata",
+      "compression_contract": "whole blobs and chunk descriptors remain plain; new fixed_chunks_v2 captures reuse verified plain chunks or store zstd when smaller, with per_chunk metadata and at most 4 MiB decoded per chunk; readers verify stored and decoded identities and preserve legacy capture bytes",
       "encryption_contract": "v1 stores unencrypted local evidence by default; future encryption must be explicit in the encryption envelope and must not weaken manifest integrity checks",
       "support_bundle_redaction_contract": "support bundles use redacted_original_path and original_path_blake3; raw bytes are not exported unless an operator explicitly asks for evidence export",
       "missing_upstream_semantics": "missing upstream provider files are distinct from missing cass mirror evidence; a verified mirror blob is preserved archive evidence even if the original source path was pruned"
@@ -2873,6 +2879,7 @@
     "db_without_raw_mirror_count": 0,
     "db_projection_only_count": 0,
     "mirror_without_db_link_count": 0,
+    "mirror_alias_of_linked_count": 0,
     "missing_current_source_count": 0,
     "sole_copy_candidate_count": 0,
     "current_source_newer_than_archive_count": 0,
@@ -2885,7 +2892,8 @@
     "notes": [
       "coverage_summary compares the archive DB, verified raw mirror manifests, and currently visible upstream source files without reading raw session text into robot output.",
       "db_without_raw_mirror_count is a repair-risk signal: rebuilding only from current source files could shrink the archive.",
-      "sole_copy_candidate_count means cass-controlled storage may be the only remaining copy for those upstream-pruned conversations."
+      "sole_copy_candidate_count means cass-controlled storage may be the only remaining copy for those upstream-pruned conversations.",
+      "mirror_alias_of_linked_count counts unlinked manifests whose exact source bytes at the same path are DB-linked through another manifest; they are kept and are not counted as unlinked."
     ]
   },
   "sole_copy_warnings": [],
@@ -3551,6 +3559,32 @@
       "cleanup_dry_run_inspection_required_count": 1,
       "cleanup_dry_run_approval_fingerprint": "cleanup-v1-6ccf4cfcf4dc2e46ee789a8531ea21cf1281cd50840978e797928bf330e31fc7",
       "cleanup_apply_allowed": false
+    },
+    "lexical_rebuild_quarantine": {
+      "schema_version": 1,
+      "complete": true,
+      "cleanup_apply_allowed": false,
+      "repeated_failure_evidence": false,
+      "inventory": {
+        "schema_version": 1,
+        "complete": true,
+        "automatic_retention_enabled": true,
+        "min_age_seconds": 21600,
+        "keep_newest": 1,
+        "total_bytes": 0,
+        "eligible_bytes": 0,
+        "artifacts": [],
+        "warnings": []
+      },
+      "warnings": [],
+      "next_safe_argv": [
+        "cass",
+        "lexical-quarantine",
+        "--data-dir",
+        "[TEST_HOME]/cass-data",
+        "--plan",
+        "--json"
+      ]
     },
     "quarantined_artifacts": [
       {

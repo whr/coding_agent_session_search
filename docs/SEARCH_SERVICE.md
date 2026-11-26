@@ -41,9 +41,28 @@ are no detached children or network listeners.
 
 `reader_epoch` is a monotonically increasing **session-local** successful-open
 counter, not a canonical database generation, checksum, or freshness proof.
-Responses explicitly report `snapshot_policy: "pinned_until_reload"` and
+Responses explicitly report `snapshot_policy: "pinned_until_reload_or_forget"` and
 `freshness: "not_checked"`. Status means only whether this process has a loaded
 reader, not whether the archive is complete, current, or healthy.
+
+Privacy revocation overrides the ordinary pinned snapshot. Every data request
+checks the durable forget fence beside the index and, when configured, beside
+the explicit archive. A database or index symlink checks both the configured
+path's fence and the resolved target's fence. A change in an admitted path's presence
+or resolved target invalidates the reader; a dangling alias is unavailable.
+The service reads these bounded files without opening SQLite for lexical-only
+requests. It checks again after computation before admitting the complete
+reply. A request admitted before a concurrent forget publishes its fence may
+finish delivering that reply; a request that observes the fence discards its
+entire result.
+
+Pending repair returns `forget-repair-pending`. An epoch change invalidates an
+already retained reader with `privacy-snapshot-invalidated`; an unreadable or
+invalid fence returns `privacy-state-unavailable`. These errors unload the
+retained lexical, semantic and reranking owners rather than falling back to
+their old content. Status, unload and shutdown remain available. Finish any
+interrupted forget separately, then reload or submit another valid request to
+open fresh assets. Reload during pending repair fails and leaves no old reader.
 
 Search returns **index previews**, not canonical message bodies. It
 never supplies a database path to `SearchClient`, loads semantic models,
@@ -107,6 +126,13 @@ Hits preserve source, conversation, one-based message, agent, workspace,
 timestamp, origin and score fields. Titles are limited to 256 characters and
 snippets to 800 characters, on Unicode character boundaries. No `content`
 field is returned.
+
+Noise filtering uses source text before output projection, never highlighted
+snippets. Complete source text still receives the normal malformed-tool and
+prompt checks. When only an incomplete stored preview is available, search
+retains the candidate: a closing tool bracket may lie beyond that prefix.
+This can retain long noise that a database-backed search can classify after
+hydration; the service does not open the archive to resolve that uncertainty.
 
 Pagination probes for one extra hit. `has_more: true` means an extra hit was
 actually observed. When another same-sized page is within the service budget,

@@ -50,6 +50,17 @@ where
 
 const SEARCH_DEMO_DATA_DIR: &str = "tests/fixtures/search_demo_data";
 
+/// Subcommands the binary parses before the main CLI and registers for help,
+/// completions, capabilities and introspect (`register_external_subcommands`
+/// in src/main.rs).
+const BINARY_DISPATCHED_COMMANDS: [&str; 5] = [
+    "serve",
+    "archive",
+    "codex-layout-migrate",
+    "lexical-quarantine",
+    "semantic-reclaim",
+];
+
 fn is_transient_lexical_build_path(path: &Path) -> bool {
     path.components().any(|component| {
         component.as_os_str().to_str().is_some_and(|name| {
@@ -408,6 +419,7 @@ fn api_version_reports_contract() {
 #[test]
 fn capabilities_are_self_describing_for_agents() {
     let mut cmd = base_cmd();
+    cmd.env("CASS_AUTO_REFRESH_SOURCE_SCAN_SECS", "17");
     cmd.args(["capabilities", "--json"]);
     let output = cmd.assert().success().get_output().clone();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -500,6 +512,7 @@ fn capabilities_are_self_describing_for_agents() {
         "CASS_SEARCH_BUDGET_MS",
         "CASS_TRIAGE_BUDGET_MS",
         "CASS_PACK_BUDGET_MS",
+        "CASS_AUTO_REFRESH_SOURCE_SCAN_SECS",
         "CASS_FLEET_PER_HOST_BUDGET_MS",
         "CASS_FLEET_BUDGET_MS",
     ] {
@@ -529,6 +542,17 @@ fn capabilities_are_self_describing_for_agents() {
             "capabilities should advertise the runtime default for {name}"
         );
     }
+    let source_scan = env_vars
+        .iter()
+        .find(|entry| entry["name"] == "CASS_AUTO_REFRESH_SOURCE_SCAN_SECS")
+        .expect("source-scan cadence capability");
+    assert_eq!(
+        source_scan["default"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok()),
+        Some(coding_agent_search::indexer::background_refresh::DEFAULT_SOURCE_SCAN_SECS),
+        "discovery must advertise the actual source-scan policy default"
+    );
     let pi_sessions_dir = env_vars
         .iter()
         .find(|env_var| env_var["name"] == "PI_SESSIONS_DIR")
@@ -974,6 +998,56 @@ fn leading_json_before_search_attaches_to_search() {
     assert_eq!(json["error"]["kind"], "missing-index");
 }
 
+/// A human-mode error prints its remedy, not only its message. The hint used
+/// to reach robot envelopes alone, so `cass search` on an empty data dir said
+/// search "cannot run until the first index completes" without naming
+/// `cass index --full` (GH #518 hit the same with fuel exhaustion). Robot mode
+/// keeps the remedy inside the envelope and prints no extra line.
+#[test]
+fn human_mode_error_prints_its_hint() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let mut human = base_cmd();
+    human
+        .env_remove("CASS_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .args(["search", "foo", "--data-dir", data_dir]);
+    let output = human.assert().failure().get_output().clone();
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot run until the first index completes"),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("Hint: Run 'cass index --full'")),
+        "the remedy must reach a human reader: {stderr}"
+    );
+
+    let mut robot = base_cmd();
+    robot.args(["search", "foo", "--robot", "--data-dir", data_dir]);
+    let output = robot.assert().failure().get_output().clone();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("Hint: ")),
+        "robot mode keeps the hint inside its envelope: {stderr}"
+    );
+    let last_line = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .expect("stderr should contain JSON error");
+    let json: Value = serde_json::from_str(last_line).expect("valid JSON error");
+    assert!(
+        json["error"]["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("cass index --full")),
+        "{json}"
+    );
+}
+
 #[test]
 fn leading_robot_before_search_attaches_to_search() {
     let tmp = TempDir::new().unwrap();
@@ -1298,6 +1372,7 @@ fn assert_pack_command_returns_evidence(command: &str, extra_args: &[&str]) {
         .assert()
         .success();
     let mut cmd = isolated_cass_cmd(home);
+    cmd.env("CASS_SEMANTIC_EMBEDDER", "hash");
     cmd.args([command, "auth", "--json", "--data-dir"]);
     cmd.arg(&data_dir);
     cmd.args([
@@ -1322,15 +1397,19 @@ fn assert_pack_command_returns_evidence(command: &str, extra_args: &[&str]) {
     assert_eq!(json["evidence"].as_array().expect("pack evidence").len(), 1);
     assert_eq!(json["evidence"][0]["excerpt"], "auth alias evidence");
     let citation = &json["evidence"][0]["citation"];
-    assert_eq!(
-        Path::new(citation["source_path"].as_str().expect("source path")),
-        source_path
+    // Pack redacts paths under a home directory, and a Windows temp dir is
+    // under one.
+    let cited = citation["source_path"].as_str().expect("source path");
+    assert!(
+        Path::new(cited) == source_path
+            || (cited.starts_with("[REDACTED_PATH]") && cited.ends_with(filename)),
+        "the citation names the indexed source, verbatim or redacted: {cited}"
     );
     assert_eq!(citation["verified"], true);
 
-    // GH #507: pack selects evidence lexically. A default (hybrid-preferred)
-    // request reports that fallback with its cause; an explicit lexical
-    // request is not a fallback at all.
+    // GH #507: this fixture has no semantic assets. A default hybrid request
+    // reports the actual missing-context fallback; explicit lexical mode is
+    // not a fallback at all.
     let warnings: Vec<&str> = json["_meta"]["warnings"]
         .as_array()
         .expect("pack warnings")
@@ -1354,7 +1433,7 @@ fn assert_pack_command_returns_evidence(command: &str, extra_args: &[&str]) {
     } else {
         assert_eq!(realized["fallback_mode"], "lexical", "{json}");
         assert_eq!(
-            realized["fallback_reason"], "pack_enrichment_unavailable",
+            realized["fallback_reason"], "semantic_context_unavailable",
             "{json}"
         );
         assert!(warnings.contains(&"semantic_fallback_lexical"), "{json}");
@@ -1363,6 +1442,145 @@ fn assert_pack_command_returns_evidence(command: &str, extra_args: &[&str]) {
             "{json}"
         );
     }
+}
+
+#[test]
+fn decision_lookup_returns_the_cited_answer_with_one_evidence_slot() -> Result<(), Box<dyn Error>> {
+    let question = "What did we decide about the CSV format for Excel?";
+    let answer = "We chose UTF-8 with a BOM because the customer opens the CSV in Excel.";
+    for answered_index in [0, 1] {
+        let home = TempDir::new()?;
+        let codex_home = home.path().join(".codex");
+        let data_dir = home.path().join("cass_data");
+        let files = [
+            "rollout-decision-older.jsonl",
+            "rollout-decision-newer.jsonl",
+        ];
+        let sessions = codex_home.join("sessions/2026/04/23");
+        fs::create_dir_all(&sessions)?;
+        for (i, name) in files.iter().enumerate() {
+            let day = if i == 0 { "2024-05-01" } else { "2024-05-02" };
+            let reply = if i == answered_index {
+                answer
+            } else {
+                "I'll check and get back to you."
+            };
+            let mut file = fs::File::create(sessions.join(name))?;
+            let meta = serde_json::json!({
+                "timestamp": format!("{day}T10:00:00Z"),
+                "type": "session_meta",
+                "payload": { "id": name, "cwd": home.path(), "cli_version": "0.42.0" }
+            });
+            writeln!(file, "{meta}")?;
+            for (second, role, kind, body) in [
+                (1, "user", "input_text", question),
+                (2, "assistant", "output_text", reply),
+            ] {
+                let message = serde_json::json!({
+                    "timestamp": format!("{day}T10:00:0{second}Z"),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message", "role": role,
+                        "phase": if role == "assistant" { Some("final_answer") } else { None },
+                        "content": [{"type": kind, "text": body}]
+                    }
+                });
+                writeln!(file, "{message}")?;
+            }
+        }
+        isolated_cass_cmd(home.path())
+            .env("CASS_AUTO_REFRESH", "0")
+            .args(["index", "--watch-once"])
+            .arg(sessions.join(files[0]))
+            .arg("--watch-once")
+            .arg(sessions.join(files[1]))
+            .args(["--json", "--data-dir"])
+            .arg(&data_dir)
+            .timeout(std::time::Duration::from_secs(120))
+            .assert()
+            .success();
+        // A strict phrase retrieves only the repeated question. The decision
+        // must come from canonical adjacent context, with its own citation.
+        let quoted_question = format!("\"{question}\"");
+        for query in [question, "CSV Excel", quoted_question.as_str()] {
+            let output = isolated_cass_cmd(home.path())
+                .env("CASS_AUTO_REFRESH", "0")
+                .args([
+                    "pack",
+                    query,
+                    "--mode",
+                    "lexical",
+                    "--robot",
+                    "--max-evidence",
+                    "1",
+                    "--require-evidence",
+                    "--data-dir",
+                ])
+                .arg(&data_dir)
+                .timeout(std::time::Duration::from_secs(60))
+                .assert()
+                .success()
+                .get_output()
+                .clone();
+            let json: Value = serde_json::from_slice(&output.stdout)?;
+            let evidence = json["evidence"].as_array().expect("evidence array");
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0]["excerpt"], answer, "{json}");
+            let citation = &evidence[0]["citation"];
+            assert_eq!(citation["verified"], true, "{json}");
+            assert_eq!(citation["message_index"], 2, "{json}");
+            assert_eq!(citation["line_start"], 3, "{json}");
+            if query == quoted_question {
+                assert_eq!(citation["match_type"], "answer_context", "{json}");
+            }
+            assert!(
+                citation["source_path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(files[answered_index]))
+            );
+        }
+
+        // Identical prompts in another session do not authorize crossing a
+        // caller's explicit session filter to recover the better answer.
+        let selected_sessions = home.path().join("selected-sessions.txt");
+        fs::write(
+            &selected_sessions,
+            format!("{}\n", sessions.join(files[1 - answered_index]).display()),
+        )?;
+        let output = isolated_cass_cmd(home.path())
+            .env("CASS_AUTO_REFRESH", "0")
+            .args([
+                "pack",
+                &quoted_question,
+                "--mode",
+                "lexical",
+                "--robot",
+                "--max-evidence",
+                "1",
+                "--require-evidence",
+                "--sessions-from",
+            ])
+            .arg(&selected_sessions)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .timeout(std::time::Duration::from_secs(60))
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let scoped: Value = serde_json::from_slice(&output.stdout)?;
+        let evidence = scoped["evidence"]
+            .as_array()
+            .expect("scoped evidence array");
+        assert_eq!(evidence.len(), 1, "{scoped}");
+        assert_eq!(evidence[0]["excerpt"], question, "{scoped}");
+        assert!(
+            evidence[0]["citation"]["source_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(files[1 - answered_index]))
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1693,22 +1911,41 @@ fn capabilities_output_json_alias_outputs_capabilities_json() {
     assert!(json["mistake_recoveries"].as_array().is_some());
 }
 
+/// A human-mode usage error states its message, then explains on a `Hint:`
+/// line what the parser rejected (v0.10.0 printed the message alone), and no
+/// line of it is a robot error envelope.
+fn assert_human_usage_error(stderr: &str, context: &str) {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let message = lines
+        .iter()
+        .position(|line| *line == "Could not parse arguments")
+        .unwrap_or_else(|| panic!("{context}: no usage message in {stderr}"));
+    assert!(
+        lines
+            .get(message + 1)
+            .is_some_and(|line| line.starts_with("Hint: Argument parsing failed")),
+        "{context}: the parser's explanation should follow the message: {stderr}"
+    );
+    assert!(
+        stderr.contains("the following required arguments were not provided"),
+        "{context}: the hint should name what is missing: {stderr}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !serde_json::from_str::<Value>(line).is_ok_and(|value| value.is_object())),
+        "{context}: {stderr}"
+    );
+}
+
 #[test]
 fn export_format_json_missing_path_is_not_robot_error_wrapped() {
     let mut cmd = base_cmd();
     cmd.args(["export", "--format", "json"]);
     let output = cmd.assert().failure().code(2).get_output().clone();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let last_line = stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .expect("stderr should contain a usage error");
-
-    assert_eq!(last_line, "Could not parse arguments");
-    assert!(
-        serde_json::from_str::<Value>(last_line).is_err(),
-        "export --format json is the export format enum, not robot mode"
+    assert_human_usage_error(
+        &String::from_utf8_lossy(&output.stderr),
+        "export --format json is the export format enum, not robot mode",
     );
 }
 
@@ -1717,17 +1954,9 @@ fn export_output_json_missing_path_is_not_robot_error_wrapped() {
     let mut cmd = base_cmd();
     cmd.args(["export", "--output", "json"]);
     let output = cmd.assert().failure().code(2).get_output().clone();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let last_line = stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .expect("stderr should contain a usage error");
-
-    assert_eq!(last_line, "Could not parse arguments");
-    assert!(
-        serde_json::from_str::<Value>(last_line).is_err(),
-        "export --output json is an output file path, not robot mode"
+    assert_human_usage_error(
+        &String::from_utf8_lossy(&output.stderr),
+        "export --output json is an output file path, not robot mode",
     );
 }
 
@@ -2474,6 +2703,7 @@ fn robot_docs_env_lists_key_vars_and_no_ansi() {
         "CASS_SEARCH_BUDGET_MS",
         "CASS_TRIAGE_BUDGET_MS",
         "CASS_PACK_BUDGET_MS",
+        "CASS_AUTO_REFRESH_SOURCE_SCAN_SECS",
         "CASS_FLEET_PER_HOST_BUDGET_MS",
         "CASS_FLEET_BUDGET_MS",
     ] {
@@ -3777,9 +4007,13 @@ fn introspect_commands_match_clap_subcommands() {
             .filter_map(|c| c["name"].as_str().map(|s| s.to_string()))
             .collect();
 
+        // The binary also registers the subcommands it dispatches before the
+        // main CLI parses (src/main.rs).
+        let mut expected = clap_commands;
+        expected.extend(BINARY_DISPATCHED_COMMANDS.map(String::from));
         assert_eq!(
-            clap_commands, introspect_commands,
-            "introspect should list exactly the Clap subcommands"
+            expected, introspect_commands,
+            "introspect should list exactly the Clap subcommands plus the binary-dispatched ones"
         );
 
         // Ensure no help/version pseudo-args leak into schemas
@@ -3792,6 +4026,82 @@ fn introspect_commands_match_clap_subcommands() {
                 "help/version flags should be hidden in introspect"
             );
         }
+    });
+}
+
+/// coding_agent_session_search-8fr1g: the binary parses `serve` and `archive`
+/// before the main CLI, so help, capabilities, introspect and robot-docs never
+/// listed them. They now come from their real parsers, with real arguments.
+#[test]
+fn binary_dispatched_serve_and_archive_are_discoverable() {
+    run_on_large_stack(|| {
+        let introspect = fetch_introspect_json();
+        let serve = find_command(&introspect, "serve");
+        for arg in ["index", "data-dir", "stdio"] {
+            find_arg(serve, arg);
+        }
+        let archive = find_command(&introspect, "archive");
+        // --db, --data-dir and --json are globals on the archive parser's root.
+        for arg in ["db", "data-dir", "json"] {
+            find_arg(archive, arg);
+        }
+        assert_eq!(archive["has_json_output"], true, "{archive}");
+        // Their own parsers reject the main CLI's global --robot-format, so
+        // the schemas must not offer it.
+        for command in [serve, archive] {
+            assert!(
+                command["arguments"]
+                    .as_array()
+                    .expect("arguments")
+                    .iter()
+                    .all(|arg| arg["name"] != "robot-format"),
+                "{command}"
+            );
+        }
+
+        let stdout = |args: &[&str]| -> String {
+            let mut cmd = base_cmd();
+            cmd.args(args);
+            String::from_utf8_lossy(&cmd.assert().success().get_output().stdout).into_owned()
+        };
+        let capabilities: Value =
+            serde_json::from_str(stdout(&["capabilities", "--json"]).trim()).expect("JSON");
+        let names: HashSet<&str> = capabilities["commands"]
+            .as_array()
+            .expect("commands array")
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert!(
+            names.contains("serve") && names.contains("archive"),
+            "{names:?}"
+        );
+
+        let help = stdout(&["--help"]);
+        for name in ["serve", "archive"] {
+            assert!(
+                help.lines()
+                    .any(|line| line.trim_start().starts_with(&format!("{name} "))),
+                "--help must list {name}:\n{help}"
+            );
+        }
+        // `cass help <name>` reaches the main CLI, which alone does not know them.
+        for name in ["serve", "archive"] {
+            let help = stdout(&["help", name]);
+            assert!(help.contains(&format!("cass {name}")), "{help}");
+        }
+        // clap_complete's bash script routes each subcommand with a
+        // `<parent>,<name>)` case label.
+        let completions = stdout(&["completions", "bash"]);
+        assert!(
+            completions.contains("cass,serve)") && completions.contains("cass,archive)"),
+            "bash completions must offer serve and archive"
+        );
+        let docs = stdout(&["robot-docs", "commands"]);
+        assert!(
+            docs.contains("cass serve --stdio") && docs.contains("cass archive export"),
+            "{docs}"
+        );
     });
 }
 
@@ -5731,9 +6041,29 @@ fn search_robot_meta_echoes_the_query_grouping() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Midnight of a date in epoch milliseconds as a cass child run with TZ=UTC
+/// reads a bare `--since` date, computed with chrono rather than cass. cass
+/// takes local midnight in its own time zone: Unix honors TZ, so that is UTC
+/// midnight; Windows ignores TZ, so it is the host's (if17v: wlap runs at
+/// UTC+8).
+fn tz_utc_child_midnight_ms(year: i32, month: u32, day: u32) -> Result<i64, Box<dyn Error>> {
+    let midnight = chrono::NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .ok_or("valid date")?;
+    #[cfg(unix)]
+    let millis = midnight.and_utc().timestamp_millis();
+    #[cfg(not(unix))]
+    let millis = midnight
+        .and_local_timezone(chrono::Local)
+        .single()
+        .ok_or("unambiguous local midnight")?
+        .timestamp_millis();
+    Ok(millis)
+}
+
 /// 2l1b0.68: `_meta.effective` echoes what search actually ran. Every
-/// expected value here comes from outside cass: the fixture path, a UTC
-/// epoch computed by hand, and the flags as typed. Negative control: before
+/// expected value here comes from outside cass: the fixture path, local
+/// midnight computed with chrono, and the flags as typed. Negative control: before
 /// 2l1b0.68 `_meta.effective` did not exist, so the first assertion fails.
 #[test]
 fn search_robot_meta_echoes_the_effective_interpretation() -> Result<(), Box<dyn Error>> {
@@ -5768,8 +6098,13 @@ fn search_robot_meta_echoes_the_effective_interpretation() -> Result<(), Box<dyn
         )
     );
     assert_eq!(effective["db_path_source"], "--data-dir");
-    // 2026-01-01T00:00:00Z.
-    assert_eq!(effective["time_window"]["since_ms"], 1_767_225_600_000_i64);
+    // A bare date is local midnight in cass's time zone. This child runs
+    // with TZ=UTC: 2026-01-01T00:00:00Z on Unix, eight hours earlier on a
+    // UTC+8 Windows host, which ignores TZ.
+    assert_eq!(
+        effective["time_window"]["since_ms"],
+        tz_utc_child_midnight_ms(2026, 1, 1)?
+    );
     assert_eq!(effective["time_window"]["since_from"], "--since 2026-01-01");
     assert!(effective["time_window"]["until_ms"].is_null());
     assert!(effective["time_window"]["until_from"].is_null());
@@ -5820,18 +6155,24 @@ fn pack_echoes_the_effective_interpretation() -> Result<(), Box<dyn Error>> {
     assert_eq!(effective["query"], "hello OR world tool");
     assert_eq!(effective["query_structure"], "hello OR (world AND tool)");
     assert_eq!(effective["query_recoveries"], serde_json::json!([]));
-    assert_eq!(
-        effective["db_path"].as_str(),
-        Some(
-            Path::new(data_dir)
-                .join("agent_search.db")
-                .to_str()
-                .ok_or("non-utf8 path")?
-        )
+    // Pack redacts private paths in `_meta.effective` like the rest of its
+    // envelope, so a temp dir under a home directory is echoed redacted.
+    let db_path = Path::new(data_dir).join("agent_search.db");
+    let db_path = db_path.to_str().ok_or("non-utf8 path")?;
+    let echoed = effective["db_path"].as_str().ok_or("db_path missing")?;
+    assert!(
+        echoed == db_path
+            || (echoed.contains("[REDACTED_PATH]") && echoed.ends_with("agent_search.db")),
+        "db_path is the data dir's database, verbatim or redacted: {effective}"
     );
     assert_eq!(effective["db_path_source"], "--data-dir");
-    // 2026-01-01T00:00:00Z.
-    assert_eq!(effective["time_window"]["since_ms"], 1_767_225_600_000_i64);
+    // A bare date is local midnight in cass's time zone. This child runs
+    // with TZ=UTC: 2026-01-01T00:00:00Z on Unix, eight hours earlier on a
+    // UTC+8 Windows host, which ignores TZ.
+    assert_eq!(
+        effective["time_window"]["since_ms"],
+        tz_utc_child_midnight_ms(2026, 1, 1)?
+    );
     assert_eq!(effective["time_window"]["since_from"], "--since 2026-01-01");
     assert_eq!(
         effective["filters"]["agents"],
@@ -6044,16 +6385,30 @@ fn cass_db_path_env_selects_the_archive_like_db_flag() -> Result<(), Box<dyn Err
 /// 2l1b0.64: an unparseable `--since`/`--until` used to be dropped, so the
 /// search ran unfiltered with exit 0 (or, on an empty data dir, failed later
 /// with exit 3 missing-index). It is a usage error before anything opens.
+/// tsp52: timeline turned such a value (including `--since 5m`) into its
+/// 7-day default, and sessions only failed after opening the archive.
 #[test]
 fn unparseable_time_bound_is_a_usage_error() -> Result<(), Box<dyn Error>> {
-    for (subcommand, flag, value) in [
-        ("search", "--since", "2026-13-01"),
-        ("search", "--until", "yesterdayish"),
-        ("pack", "--since", "not-a-date"),
+    for (args, flag) in [
+        (
+            &["search", "anything", "--since", "2026-13-01"][..],
+            "--since",
+        ),
+        (
+            &["search", "anything", "--until", "yesterdayish"],
+            "--until",
+        ),
+        (&["pack", "anything", "--since", "not-a-date"], "--since"),
+        (&["timeline", "--since", "5x"], "--since"),
+        (&["timeline", "--until", "yesterdayish"], "--until"),
+        (&["sessions", "--since", "5x"], "--since"),
     ] {
+        let subcommand = args[0];
+        let value = args[args.len() - 1];
         let tmp = TempDir::new()?;
         let output = base_cmd()
-            .args([subcommand, "anything", flag, value, "--json"])
+            .args(args)
+            .arg("--json")
             .env("CASS_DATA_DIR", tmp.path().join("data"))
             .env("HOME", tmp.path())
             .output()?;
@@ -6323,6 +6678,41 @@ fn global_flags_hoisted_from_after_subcommand() {
     );
 }
 
+/// Bead robot-parse-error-envelope-878z7: an unknown flag in robot mode uses
+/// the same `{"error": {code, kind, message, hint, retryable}}` envelope as
+/// every other failure, with examples for the subcommand that failed. Before
+/// the fix the payload had a string `error`, a top-level snake_case
+/// `argument_parsing` kind, and `cass view` examples for `models install`.
+#[test]
+fn parse_error_uses_documented_envelope_and_subcommand_examples() {
+    for (args, prefix) in [
+        (&["models", "install", "--json"][..], "cass models "),
+        (
+            &["stats", "--json", "--nonexistent-flag"][..],
+            "cass stats ",
+        ),
+    ] {
+        let mut cmd = base_cmd();
+        cmd.args(args);
+        let output = cmd.assert().failure().code(2).get_output().clone();
+        assert!(output.stdout.is_empty(), "stdout stays data-only");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let json: Value = serde_json::from_str(stderr.trim()).expect("one JSON error object");
+        assert!(json.get("kind").is_none(), "no top-level kind: {json:#}");
+        let error = &json["error"];
+        assert!(error.is_object(), "error must be an object: {json:#}");
+        assert_eq!(error["code"], 2);
+        assert_eq!(error["kind"], "usage");
+        assert_eq!(error["retryable"], false);
+        assert!(error["hint"].as_str().is_some_and(|h| !h.is_empty()));
+        let examples = error["examples"].as_array().expect("examples array");
+        assert!(!examples.is_empty());
+        for example in examples.iter().filter_map(Value::as_str) {
+            assert!(example.starts_with(prefix), "{args:?} offered {example}");
+        }
+    }
+}
+
 /// Error messages include contextual examples in JSON format
 #[test]
 fn error_messages_include_contextual_examples() {
@@ -6352,7 +6742,13 @@ fn parse_error_intent_ignores_binary_path() {
     let output = cmd.assert().failure().code(2).get_output().clone();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let json: Value = serde_json::from_str(stderr.trim()).expect("valid JSON error");
-    let examples = json["examples"].as_array().expect("examples array");
+    let error = &json["error"];
+    assert_eq!(error["code"], 2, "documented envelope: {json:#}");
+    assert_eq!(error["kind"], "usage", "documented envelope: {json:#}");
+    assert_eq!(error["retryable"], false, "documented envelope: {json:#}");
+    assert!(error["message"].as_str().is_some_and(|m| !m.is_empty()));
+    assert!(error["hint"].as_str().is_some_and(|h| !h.is_empty()));
+    let examples = error["examples"].as_array().expect("examples array");
 
     assert!(
         examples
@@ -6688,6 +7084,89 @@ fn pack_timeout_budget_from_baseline(
     let baseline_ms = pack_unstalled_baseline_ms(data_dir)?;
     let budget_ms = (baseline_ms.saturating_mul(3)).max(2_000);
     Ok((budget_ms, budget_ms.saturating_mul(3)))
+}
+
+/// GH #568: Markdown packs must use the same bounded read-only stages as
+/// structured packs, but report an error instead of a partial evidence pack.
+#[test]
+fn human_pack_deadline_bounds_setup_search_planning_and_rendering() -> Result<(), Box<dyn Error>> {
+    let data_dir = isolated_search_demo_data()?;
+    util::prepare_copied_search_fixture(data_dir.path())?;
+    let (budget_ms, stall_ms) = pack_timeout_budget_from_baseline(data_dir.path())?;
+    for (hook, phase) in [
+        ("CASS_TEST_SEARCH_SETUP_SLOW_MS", "pack setup"),
+        ("CASS_TEST_PACK_SLOW_MS", "pack search"),
+        ("CASS_TEST_PACK_PLAN_SLOW_MS", "pack planning"),
+        ("CASS_TEST_PACK_RENDER_SLOW_MS", "pack rendering"),
+    ] {
+        let started = std::time::Instant::now();
+        let output = base_cmd()
+            .env_remove("CASS_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .env(hook, stall_ms.to_string())
+            .timeout(std::time::Duration::from_millis(stall_ms + budget_ms))
+            .args([
+                "--color=never",
+                "pack",
+                "hello",
+                "--mode",
+                "lexical",
+                "--timeout",
+                &budget_ms.to_string(),
+                "--data-dir",
+                data_dir.path().to_str().ok_or("non-utf8 data dir")?,
+            ])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(10), "{hook}: {stderr}");
+        assert!(
+            output.stdout.is_empty(),
+            "{hook}: timed-out Markdown invented output"
+        );
+        assert!(
+            stderr.contains("timed out") && stderr.contains(phase),
+            "{hook}: {stderr}"
+        );
+        assert!(
+            stderr.contains("Hint:") && stderr.contains("--timeout"),
+            "{hook}: {stderr}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(budget_ms * 2),
+            "{hook}: waited for the injected {stall_ms}ms stall"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn human_pack_zero_timeout_overrides_environment_deadline() -> Result<(), Box<dyn Error>> {
+    let data_dir = isolated_search_demo_data()?;
+    util::prepare_copied_search_fixture(data_dir.path())?;
+    let output = base_cmd()
+        .env_remove("CASS_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .env("CASS_SEARCH_TIMEOUT_MS", "1")
+        .env("CASS_TEST_PACK_SLOW_MS", "50")
+        .args([
+            "--color=never",
+            "pack",
+            "hello",
+            "--mode",
+            "lexical",
+            "--timeout",
+            "0",
+            "--data-dir",
+            data_dir.path().to_str().ok_or("non-utf8 data dir")?,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("# hello"));
+    Ok(())
 }
 
 /// Wall time of one unstalled `cass pack hello --mode lexical` on `data_dir`,
@@ -7375,18 +7854,20 @@ fn introspect_matches_golden_contract_structure() {
             .iter()
             .filter_map(|c| c["name"].as_str())
             .collect();
+        // Plus the subcommands the binary dispatches itself (src/main.rs).
         let clap_cmd = Cli::command();
-        let expected_cmd_names: HashSet<_> = clap_cmd
+        let mut expected_cmd_names: HashSet<_> = clap_cmd
             .get_subcommands()
             .map(|command| command.get_name().to_string())
             .collect();
+        expected_cmd_names.extend(BINARY_DISPATCHED_COMMANDS.map(String::from));
         assert_eq!(
             actual_cmd_names,
             expected_cmd_names
                 .iter()
                 .map(String::as_str)
                 .collect::<HashSet<_>>(),
-            "command names should match clap"
+            "command names should match clap plus serve and archive"
         );
     });
 }
@@ -8556,6 +9037,10 @@ fn isolated_cass_cmd(temp_home: &std::path::Path) -> Command {
     cmd.env("XDG_DATA_HOME", temp_home.join(".local/share"));
     cmd.env("XDG_CONFIG_HOME", temp_home.join(".config"));
     cmd.env("CODEX_HOME", temp_home.join(".codex"));
+    // HOME does not isolate Claude Code on Windows (its root comes from the
+    // profile known folder) or under an inherited CLAUDE_CONFIG_DIR. On wlap
+    // the pack alias tests cited the host's own sessions (if17v).
+    cmd.env("CLAUDE_CONFIG_DIR", temp_home.join(".claude"));
     cmd
 }
 
@@ -9466,4 +9951,43 @@ fn workspace_filtered_empty_search_explains_the_filter() {
         unrelated["zero_result_diagnosis"]["diagnosis"], "workspace_not_indexed",
         "{unrelated}"
     );
+}
+
+/// A page past the last match of a correctly filtered search is empty, but the
+/// search is not: it carries no `zero_result_diagnosis`, which used to claim
+/// the workspace had no match next to a nonzero `total_matches`.
+#[test]
+fn workspace_filtered_search_past_its_last_page_is_not_diagnosed() {
+    const INDEXED: &str = "/data/projects/coding_agent_session_search";
+    let data_dir = shared_search_demo_data();
+    let out = base_cmd()
+        .args([
+            "search",
+            "hello",
+            "--json",
+            "--limit",
+            "3",
+            "--offset",
+            "1000",
+            "--workspace",
+            INDEXED,
+            "--data-dir",
+            data_dir,
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let page: Value = serde_json::from_slice(&out.stdout).expect("search JSON");
+    assert!(
+        page["hits"].as_array().expect("hits array").is_empty(),
+        "{page}"
+    );
+    assert!(
+        page["total_matches"]
+            .as_u64()
+            .is_some_and(|total| total > 0),
+        "{page}"
+    );
+    assert!(page.get("zero_result_diagnosis").is_none(), "{page}");
 }

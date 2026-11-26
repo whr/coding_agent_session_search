@@ -4,12 +4,31 @@
 //! can activate the indexer's legacy raw-mirror fallback (GH #486). Enforce
 //! exclusions here too, before source access, mirror creation, locks or caches.
 
+mod codec;
 mod exclusions;
-mod store;
+#[path = "raw_mirror_cli.rs"]
+mod index_maintenance;
+pub(crate) use index_maintenance::{
+    begin_capture_run, capture_pause_is_summarized, capture_refused_for_origin, capture_refused_for_source,
+    capture_status, capture_status_warning,
+    maintain_for_index,
+};
+// Keep the policy next to the store's private validation/publication helpers.
+// Legacy manifests keep their original serialized representation and hashes.
+mod store {
+    include!("raw_mirror/store.rs");
+    pub(super) mod policy {
+        include!("raw_mirror/policy.rs");
+    }
+}
 
 use std::fmt;
 
 pub use exclusions::RawMirrorSourceExcluded;
+pub use store::policy::{
+    RawMirrorAutomaticRetention, RawMirrorCapturePaused, RawMirrorMaintenanceReport,
+    RawMirrorRetentionPolicy, maintain_before_index,
+};
 pub use store::*;
 
 /// Capture was switched off by the operator with `CASS_RAW_MIRROR` (GH #506).
@@ -41,12 +60,71 @@ pub fn capture_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// These stores mix conversations with settings, credentials or internal
+/// prompts. Every raw capture and repair path must reject the whole container.
+pub(crate) fn is_sensitive_container_provider(provider: &str) -> bool {
+    matches!(provider, "shelley" | "grok_bot" | "pi_durable" | "zcode")
+}
+
+/// The provider label is not a sufficient privacy boundary: explicit source
+/// roots can reach another reader's pre-parse fallback. Check the physical
+/// store's ZCode marker too, including future schemas and database sidecars.
+/// Any unreadable SQLite identity fails closed instead of copying unknown data.
+pub(crate) fn zcode_source_is_sensitive(path: &std::path::Path) -> anyhow::Result<bool> {
+    if crate::connectors::zcode::owns_path(path) {
+        return Ok(true);
+    }
+    let database = if let Some(name) = path.file_name()
+        && let Some(suffix) = ["-wal", "-shm", "-journal"]
+            .into_iter()
+            .find(|suffix| name.as_encoded_bytes().ends_with(suffix.as_bytes()))
+    {
+        let name = name.to_str().ok_or_else(|| {
+            anyhow::anyhow!("cannot verify raw-mirror privacy for a non-UTF-8 database sidecar")
+        })?;
+        path.with_file_name(&name[..name.len() - suffix.len()])
+    } else {
+        path.to_path_buf()
+    };
+    // A sidecar's owner is a separate path and may already have rotated. Check
+    // its file type before opening it, and use the store's nonblocking opener
+    // for the header so ordinary transcript probes never wait on a writer.
+    let metadata = std::fs::symlink_metadata(&database)?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "raw-mirror source owner is not a regular file"
+    );
+    if metadata.len() < 16 {
+        return Ok(false);
+    }
+    let mut file = store::open_stable_source_file(&database, &metadata)?;
+    let mut header = [0; 16];
+    std::io::Read::read_exact(&mut file, &mut header)?;
+    if &header != b"SQLite format 3\0" {
+        return Ok(false);
+    }
+    franken_agent_detection::connectors::zcode::is_zcode_container(&database)
+}
+
+// GH #522: small chunks bound the changing tail of append-oriented transcripts.
+// GH #562 adds per-chunk compression without changing these logical boundaries
+// or assuming an unchanged prefix. Legacy captures remain readable.
+const TRANSCRIPT_CHUNK_BYTES: usize = 256 * 1024;
+
+fn is_append_transcript(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("jsonl") || extension.eq_ignore_ascii_case("ndjson")
+        })
+}
+
 /// Capture an admitted source using the existing raw-mirror storage policy.
 ///
 /// With capture switched off this returns [`RawMirrorCaptureDisabled`], and an
 /// excluded source returns [`RawMirrorSourceExcluded`]; neither reads the
-/// source or changes the mirror. Existing captures are not purged by either
-/// setting; pruning remains a separate, explicit operation.
+/// source or changes the mirror. Budget pressure returns
+/// [`RawMirrorCapturePaused`] without discarding existing evidence.
 pub fn capture_source_file(
     input: RawMirrorCaptureInput<'_>,
 ) -> anyhow::Result<RawMirrorCaptureRecord> {
@@ -54,7 +132,58 @@ pub fn capture_source_file(
         return Err(RawMirrorCaptureDisabled.into());
     }
     exclusions::ensure_allowed(input.source_path)?;
-    store::capture_source_file(input)
+    let policy = RawMirrorRetentionPolicy::from_env()?;
+    let result = if is_append_transcript(input.source_path) {
+        store::policy::capture(
+            input.clone(),
+            TRANSCRIPT_CHUNK_BYTES as u64,
+            TRANSCRIPT_CHUNK_BYTES,
+            policy,
+        )
+    } else {
+        store::policy::capture_default(input.clone(), policy)
+    };
+    index_maintenance::observe_capture_result(&input, result.as_ref().err());
+    result
+}
+
+/// Preserve exactly the provider bytes admitted by a stable-prefix delivery.
+///
+/// Source policy and manifest identity use the original source name. Capture
+/// reads exactly the admitted range through a verified descriptor and the
+/// existing budgeted chunk writer; no second full-size temporary copy is made.
+/// A later append must not change this capture or create a full-source cache entry.
+pub(crate) fn capture_codex_prefix(
+    input: RawMirrorCaptureInput<'_>,
+    receipt: &crate::connectors::codex::StablePrefixReceipt,
+) -> anyhow::Result<RawMirrorCaptureRecord> {
+    if !capture_enabled() {
+        return Err(RawMirrorCaptureDisabled.into());
+    }
+    exclusions::ensure_allowed(input.source_path)?;
+    anyhow::ensure!(
+        input.provider == receipt.provider.slug()
+            && input.source_path == receipt.source_path.as_path(),
+        "prefix capture does not match its admitted provider and source"
+    );
+    // Physical ownership remains authoritative even when a caller labels a
+    // sensitive store as a transcript. Check before making another copy of its bytes.
+    let result = (|| {
+        if zcode_source_is_sensitive(input.source_path)? {
+            anyhow::bail!(
+                "disabled_sensitive_container: ZCode database and store files cannot be raw-mirrored"
+            );
+        }
+        store::policy::capture_codex_prefix(
+            input.clone(),
+            receipt,
+            TRANSCRIPT_CHUNK_BYTES as u64,
+            TRANSCRIPT_CHUNK_BYTES,
+            RawMirrorRetentionPolicy::from_env()?,
+        )
+    })();
+    index_maintenance::observe_capture_result(&input, result.as_ref().err());
+    result
 }
 
 #[cfg(test)]
@@ -67,8 +196,21 @@ pub(crate) fn capture_source_file_with_chunk_policy(
         return Err(RawMirrorCaptureDisabled.into());
     }
     exclusions::ensure_allowed(input.source_path)?;
-    store::capture_source_file_with_chunk_policy(input, chunk_threshold_bytes, chunk_size_bytes)
+    let result = store::policy::capture(
+        input.clone(),
+        chunk_threshold_bytes,
+        chunk_size_bytes,
+        RawMirrorRetentionPolicy::from_env()?,
+    );
+    index_maintenance::observe_capture_result(&input, result.as_ref().err());
+    result
 }
+
+#[cfg(test)]
+mod append_tests;
+
+#[cfg(all(test, unix))]
+mod prefix_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

@@ -4,20 +4,30 @@
 //! Adapted from xf's async worker to cass's sync daemon architecture.
 
 mod embedding_source;
+mod existing_index;
+mod model_selection;
+mod publication;
 mod work_queue;
 
+#[cfg(test)]
+mod streaming_tests;
+
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tracing::{debug, error, info, warn};
 
 use self::embedding_source::{EmbeddingMessageSource, SqliteEmbeddingSource};
+use self::existing_index::ExistingIndexState;
+use self::model_selection::{cancel_persisted_jobs, canonical_model};
 use self::work_queue::{JobControl, Receiver, Sender};
+use crate::franken_sync::CancellationHandle;
 use crate::indexer::semantic::{
-    EmbeddingInput, SemanticIndexer, expected_vector_space_revision, message_id_from_db,
-    saturating_u32_from_i64, semantic_doc_id_for_input,
+    CanonicalReconciliationPlan, EmbeddingInput, SemanticIndexer, expected_vector_space_revision,
+    message_id_from_db, saturating_u32_from_i64, semantic_doc_id_for_input,
 };
 use crate::search::canonicalize::embedding_passages;
 use crate::search::fastembed_embedder::FastEmbedder;
@@ -30,6 +40,13 @@ const DEFAULT_SEMANTIC_MODEL: &str = "minilm";
 
 /// Maximum passages retained for one embedding/progress checkpoint.
 const EMBED_PROGRESS_CHUNK_SIZE: usize = 128;
+const MAINTENANCE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerOperationOutcome {
+    Completed,
+    Deferred,
+}
 
 /// How an embedding pass ended: normally, or via a user cancel (which must be
 /// recorded as cancelled, not failed).
@@ -47,6 +64,17 @@ pub struct EmbeddingJobConfig {
     pub two_tier: bool,
     pub fast_model: Option<String>,
     pub quality_model: Option<String>,
+}
+
+/// The requested tier and the actual backend are independent. In particular,
+/// choosing a native fast model must not select the hash backend implicitly.
+/// This is job execution order, not a published progressive-search topology;
+/// the worker still writes separate artifacts keyed by each exact model ID.
+#[derive(Debug, PartialEq, Eq)]
+struct EmbeddingPass {
+    model: String,
+    use_semantic: bool,
+    tier: TierKind,
 }
 
 impl EmbeddingJobConfig {
@@ -108,6 +136,7 @@ pub struct EmbeddingWorkerHandle {
     sender: Sender,
     cancel_flag: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
+    shutdown_cancellation: CancellationHandle,
 }
 
 impl EmbeddingWorkerHandle {
@@ -129,11 +158,12 @@ impl EmbeddingWorkerHandle {
     }
 
     /// Request cooperative shutdown immediately, not after queued jobs finish.
-    /// An in-flight engine operation or embedding batch finishes before its
-    /// next cancellation checkpoint; this does not forcibly kill the thread.
+    /// Engine operations drain through cancellation and embedding batches finish
+    /// before their next checkpoint; this does not forcibly kill the thread.
     pub fn shutdown(&self) -> Result<(), String> {
         self.shutdown_requested.store(true, Ordering::SeqCst);
         self.cancel_flag.store(true, Ordering::SeqCst);
+        self.shutdown_cancellation.cancel();
         self.sender.send(WorkerMessage::Shutdown)
     }
 }
@@ -143,8 +173,10 @@ pub struct EmbeddingWorker {
     receiver: Receiver,
     cancel_flag: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
+    shutdown_cancellation: CancellationHandle,
     running_pass: Arc<Mutex<Option<RunningEmbeddingPass>>>,
     active_control: Mutex<Option<JobControl>>,
+    maintenance_data_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,55 +189,22 @@ enum WorkerEmbedderKind {
     },
 }
 
-#[derive(Debug, Default)]
-struct ExistingIndexState {
-    path_exists: bool,
-    readable: bool,
-    compatible: bool,
-    active_doc_counts: HashMap<String, usize>,
-    record_count: usize,
-    tombstone_count: usize,
-    wal_record_count: usize,
-}
-
-impl ExistingIndexState {
-    fn active_count(&self, doc_id: &str) -> usize {
-        if !self.compatible {
-            return 0;
-        }
-        self.active_doc_counts.get(doc_id).copied().unwrap_or(0)
-    }
-
-    fn exactly_matches(&self, current_doc_ids: &HashSet<String>) -> bool {
-        self.path_exists
-            && self.readable
-            && self.compatible
-            && self.tombstone_count == 0
-            && self.wal_record_count == 0
-            && self.record_count == current_doc_ids.len()
-            && self.active_doc_counts.len() == current_doc_ids.len()
-            && current_doc_ids
-                .iter()
-                .all(|doc_id| self.active_count(doc_id) == 1)
-    }
-}
-
 fn resolve_embedder_kind(
     model_name: &str,
     use_semantic: bool,
 ) -> anyhow::Result<WorkerEmbedderKind> {
-    if !use_semantic
-        || model_name.eq_ignore_ascii_case(HASH_EMBEDDER_MODEL)
-        || model_name.eq_ignore_ascii_case("fnv1a-384")
-    {
-        return Ok(WorkerEmbedderKind::Hash);
-    }
-
-    let normalized_name = FastEmbedder::canonical_name(model_name).ok_or_else(|| {
+    let normalized_name = canonical_model(model_name).ok_or_else(|| {
         anyhow::anyhow!(
             "unsupported semantic model '{model_name}' for daemon embedding worker; the pure-Rust native backend supports minilm and the explicit multilingual-minilm profile"
         )
     })?;
+    if normalized_name == HASH_EMBEDDER_MODEL {
+        return Ok(WorkerEmbedderKind::Hash);
+    }
+    anyhow::ensure!(
+        use_semantic,
+        "native embedding model requires its native backend; refusing hash substitution"
+    );
 
     let config = FastEmbedder::config_for(normalized_name).ok_or_else(|| {
         anyhow::anyhow!("missing FastEmbedder config for registered model '{normalized_name}'")
@@ -228,6 +227,7 @@ fn canonical_message_inputs(
     let Some(message_id) = message_id_from_db(message.message_id) else {
         return Ok(Vec::new());
     };
+    let role = crate::model::conversation_packet::normalize_role(&message.role);
     let mut inputs = Vec::new();
     for (ordinal, passage) in embedding_passages(&message.content).into_iter().enumerate() {
         let input = EmbeddingInput {
@@ -236,7 +236,7 @@ fn canonical_message_inputs(
             agent_id: saturating_u32_from_i64(message.agent_id),
             workspace_id: saturating_u32_from_i64(message.workspace_id.unwrap_or(0)),
             source_id: message.source_id_hash,
-            role: role_code_from_str(&message.role).unwrap_or(0),
+            role: role_code_from_str(&role).unwrap_or(0),
             chunk_idx: u8::try_from(ordinal)?,
             content: passage.to_owned(),
         };
@@ -253,20 +253,50 @@ impl EmbeddingWorker {
         let (sender, receiver) = work_queue::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let shutdown_cancellation = CancellationHandle::default();
         let running_pass = Arc::new(Mutex::new(None));
         let handle = EmbeddingWorkerHandle {
             sender,
             cancel_flag: Arc::clone(&cancel_flag),
             shutdown_requested: Arc::clone(&shutdown_requested),
+            shutdown_cancellation: shutdown_cancellation.clone(),
         };
         let worker = Self {
             receiver,
             cancel_flag,
             shutdown_requested,
+            shutdown_cancellation,
             running_pass,
             active_control: Mutex::new(None),
+            maintenance_data_dir: None,
         };
         (worker, handle)
+    }
+
+    /// The daemon endpoint belongs to this data directory, including when
+    /// its archive is supplied through a custom --db path outside it.
+    pub(crate) fn set_data_dir(&mut self, data_dir: PathBuf) {
+        self.maintenance_data_dir = Some(data_dir);
+    }
+
+    fn try_acquire_archive_mutation(
+        &self,
+        db_path: &Path,
+    ) -> anyhow::Result<Option<crate::indexer::SearchMaintenanceMutationGuard>> {
+        match std::fs::metadata(db_path) {
+            Ok(metadata) if !metadata.is_file() => {
+                anyhow::bail!("embedding archive target is not a regular file");
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+        // Match the CLI's explicit data-dir / custom --db resolution exactly,
+        // including relative archive paths used by standalone worker callers.
+        let data_dir =
+            crate::resolve_data_dir(&self.maintenance_data_dir, Some(&db_path.to_path_buf()));
+        crate::indexer::try_acquire_semantic_backfill_lock(&data_dir, db_path)
     }
 
     fn is_stopping(&self) -> bool {
@@ -289,6 +319,30 @@ impl EmbeddingWorker {
             .lock()
             .map(|control| control.as_ref().is_some_and(JobControl::all_cancelled))
             .unwrap_or(true)
+    }
+
+    fn preparation_cancellation(&self) -> anyhow::Result<CancellationHandle> {
+        let control = self
+            .active_control
+            .lock()
+            .map_err(|_| anyhow::anyhow!("embedding worker state lock poisoned"))?;
+        Ok(control
+            .as_ref()
+            .map(JobControl::preparation_cancellation)
+            .unwrap_or_else(|| self.shutdown_cancellation.clone()))
+    }
+
+    fn model_cancellation(&self, model: &str) -> anyhow::Result<CancellationHandle> {
+        let control = self
+            .active_control
+            .lock()
+            .map_err(|_| anyhow::anyhow!("embedding worker state lock poisoned"))?;
+        match control.as_ref() {
+            Some(control) => control.model_cancellation(model).ok_or_else(|| {
+                anyhow::anyhow!("embedding pass has no matching cancellation owner")
+            }),
+            None => Ok(self.shutdown_cancellation.clone()),
+        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -319,39 +373,70 @@ impl EmbeddingWorker {
     /// Run the worker loop (blocking). Call from a spawned thread.
     pub fn run(self) {
         info!("Embedding worker started");
-        while let Ok((msg, permit)) = self.receiver.recv() {
+        while let Ok((msg, mut permit)) = self.receiver.recv() {
             if self.shutdown_requested.load(Ordering::SeqCst) {
                 break;
             }
             match msg {
                 WorkerMessage::Submit(config) => {
-                    let Some(permit) = permit.as_ref() else {
+                    let Some(job_permit) = permit.as_ref() else {
                         error!("embedding submission has no job ownership permit");
                         break;
                     };
                     match self.active_control.lock() {
-                        Ok(mut control) => *control = Some(permit.control()),
+                        Ok(mut control) => *control = Some(job_permit.control()),
                         Err(_) => {
                             error!("embedding worker state lock poisoned");
                             break;
                         }
                     }
                     self.cancel_flag.store(false, Ordering::SeqCst);
-                    info!(db_path = %config.db_path, two_tier = config.two_tier, "Processing embedding job");
-                    if let Err(e) = self.process_job(&config) {
-                        error!(db_path = %config.db_path, error = %e, "Embedding job failed");
-                    }
+                    let result = self.process_job(&config);
                     match self.active_control.lock() {
                         Ok(mut control) => *control = None,
                         Err(_) => break,
+                    }
+                    match result {
+                        Ok(WorkerOperationOutcome::Completed) => {}
+                        Ok(WorkerOperationOutcome::Deferred) => {
+                            debug!(db_path = %config.db_path, "Deferring embedding job behind active archive maintenance");
+                            let Some(permit) = permit.take() else {
+                                error!("deferred embedding job has no ownership permit");
+                                break;
+                            };
+                            if let Err(error) = self.receiver.defer_job(
+                                config,
+                                permit,
+                                MAINTENANCE_LOCK_RETRY_DELAY,
+                            ) {
+                                error!(%error, "Failed to retain deferred embedding job");
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            error!(db_path = %config.db_path, error = %e, "Embedding job failed");
+                        }
                     }
                 }
                 WorkerMessage::Cancel { db_path, model_id } => {
                     // The queue already cancelled in-memory ownership. Process
                     // durable cleanup before any newer submission can start.
-                    info!(%db_path, ?model_id, "Processing embedding cancellation cleanup");
-                    if let Err(e) = Self::cancel_in_db(&db_path, model_id.as_deref()) {
-                        warn!(%db_path, error = %e, "Failed to cancel jobs in database");
+                    match self.cancel_in_db(&db_path, model_id.as_deref()) {
+                        Ok(WorkerOperationOutcome::Completed) => {}
+                        Ok(WorkerOperationOutcome::Deferred) => {
+                            debug!(%db_path, "Deferring embedding cancellation behind active archive maintenance");
+                            if let Err(error) = self.receiver.defer_cancel(
+                                db_path,
+                                model_id,
+                                MAINTENANCE_LOCK_RETRY_DELAY,
+                            ) {
+                                error!(%error, "Failed to retain deferred embedding cancellation");
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(%db_path, error = %e, "Failed to cancel jobs in database");
+                        }
                     }
                 }
                 WorkerMessage::Shutdown => {
@@ -364,43 +449,93 @@ impl EmbeddingWorker {
     }
 
     /// Cancel persisted jobs without creating an archive for an absent target.
-    fn cancel_in_db(db_path: &str, model_id: Option<&str>) -> anyhow::Result<()> {
+    fn cancel_in_db(
+        &self,
+        db_path: &str,
+        model_id: Option<&str>,
+    ) -> anyhow::Result<WorkerOperationOutcome> {
         match std::fs::metadata(db_path) {
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => anyhow::bail!("embedding cancellation target is not a regular file"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(WorkerOperationOutcome::Completed);
+            }
             Err(error) => return Err(error.into()),
         }
-        let storage = FrankenStorage::open(Path::new(db_path))?;
-        storage.cancel_embedding_jobs(db_path, model_id)?;
-        Ok(())
+        let Some(maintenance) = self.try_acquire_archive_mutation(Path::new(db_path))? else {
+            return Ok(WorkerOperationOutcome::Deferred);
+        };
+        info!(%db_path, ?model_id, "Processing embedding cancellation cleanup");
+        let opened = {
+            let _scope = self.shutdown_cancellation.enter();
+            FrankenStorage::open(Path::new(db_path))
+        };
+        let storage = match opened {
+            Ok(storage) => storage,
+            Err(error) if self.is_stopping() => {
+                debug!(%error, "Embedding cleanup preparation stopped after storage drained");
+                return Ok(WorkerOperationOutcome::Completed);
+            }
+            Err(error) => return Err(error),
+        };
+        // Durable terminal status is cleanup. Its write must not inherit the
+        // cancelled operation context that just drained preparation.
+        cancel_persisted_jobs(storage.raw(), db_path, model_id)?;
+        maintenance.mark_progress();
+        Ok(WorkerOperationOutcome::Completed)
     }
 
     /// Process a single embedding job. A model-specific cancellation skips only
     /// that pass, including a future tier of a currently active two-tier job.
-    fn process_job(&self, config: &EmbeddingJobConfig) -> anyhow::Result<()> {
+    fn process_job(&self, config: &EmbeddingJobConfig) -> anyhow::Result<WorkerOperationOutcome> {
         if self.is_stopping() || self.all_passes_cancelled() {
-            return Ok(());
+            return Ok(WorkerOperationOutcome::Completed);
         }
         let db_path = Path::new(&config.db_path);
         let index_path = Path::new(&config.index_path);
-        let passes = self.build_passes(config);
-        let Some((first_model, _)) = passes
+        let passes = self.build_passes(config)?;
+        let Some(first_pass) = passes
             .iter()
-            .find(|(model, _)| !self.pass_was_cancelled(model))
+            .find(|pass| !self.pass_was_cancelled(&pass.model))
         else {
-            return Ok(());
+            return Ok(WorkerOperationOutcome::Completed);
         };
-        self.set_running_pass(&config.db_path, first_model)?;
+        self.set_running_pass(&config.db_path, &first_pass.model)?;
         let _running_reset = RunningPassReset(&self.running_pass);
         if self.is_stopping() || self.all_passes_cancelled() {
-            return Ok(());
+            return Ok(WorkerOperationOutcome::Completed);
         }
-        let storage = FrankenStorage::open(db_path)?;
-        if self.is_stopping() || self.all_passes_cancelled() {
-            return Ok(());
-        }
-        let messages = SqliteEmbeddingSource::open(db_path)?;
+        // Own the same operation-scoped lock as cass index/doctor BEFORE
+        // migrations, the pinned read snapshot, job writes or vector reads.
+        // The snapshot and writer are declared afterwards so both close before
+        // this guard stops its heartbeat and releases the authoritative lock.
+        let Some(maintenance) = self.try_acquire_archive_mutation(db_path)? else {
+            return Ok(WorkerOperationOutcome::Deferred);
+        };
+        info!(db_path = %config.db_path, two_tier = config.two_tier, "Processing embedding job");
+        let preparation_cancellation = self.preparation_cancellation()?;
+        let prepared = {
+            let _scope = preparation_cancellation.enter();
+            (|| -> anyhow::Result<_> {
+                let storage = FrankenStorage::open(db_path)?;
+                maintenance.mark_progress();
+                if self.is_stopping() || self.all_passes_cancelled() {
+                    return Ok(None);
+                }
+                let messages = SqliteEmbeddingSource::open(db_path)?;
+                maintenance.mark_progress();
+                Ok(Some((storage, messages)))
+            })()
+        };
+        let (storage, messages) = match prepared {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return Ok(WorkerOperationOutcome::Completed),
+            Err(error) if self.is_stopping() || self.all_passes_cancelled() => {
+                debug!(%error, "Embedding preparation cancelled after storage drained");
+                return Ok(WorkerOperationOutcome::Completed);
+            }
+            Err(error) => return Err(error),
+        };
         let total_docs = saturating_i64_from_usize(messages.total_docs());
         info!(
             db_path = %config.db_path,
@@ -409,34 +544,84 @@ impl EmbeddingWorker {
             "Found messages to embed"
         );
 
-        for (model_name, use_semantic) in &passes {
+        for pass in &passes {
+            let model_name = &pass.model;
             if self.is_stopping() {
-                return Ok(());
+                return Ok(WorkerOperationOutcome::Completed);
             }
             self.set_running_pass(&config.db_path, model_name)?;
             if self.pass_was_cancelled(model_name) {
                 info!(model = model_name, "Skipping cancelled embedding pass");
                 continue;
             }
-            let job_id = storage.upsert_embedding_job(&config.db_path, model_name, total_docs)?;
-            storage.start_embedding_job(job_id)?;
-            let pass_result = self.generate_embeddings_from_source(
-                &storage,
-                &messages,
-                model_name,
-                *use_semantic,
-                job_id,
-                index_path,
-                db_path,
-                &mut |_| {},
-            );
+            let cancellation = self.model_cancellation(model_name)?;
+            let started = {
+                let _scope = cancellation.enter();
+                (|| -> anyhow::Result<_> {
+                    let job_id =
+                        storage.upsert_embedding_job(&config.db_path, model_name, total_docs)?;
+                    storage.start_embedding_job(job_id)?;
+                    Ok(job_id)
+                })()
+            };
+            let job_id = match started {
+                Ok(job_id) => job_id,
+                Err(error) if self.is_cancelled() => {
+                    debug!(model = model_name, %error, "Embedding pass start cancelled after storage drained");
+                    cancel_persisted_jobs(storage.raw(), &config.db_path, Some(model_name))?;
+                    maintenance.mark_progress();
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            maintenance.mark_progress();
+            let pass_result = {
+                let _scope = cancellation.enter();
+                (|| -> anyhow::Result<EmbeddingPassOutcome> {
+                    let publication = publication::PublicationAdmission::capture(
+                        index_path,
+                        &resolve_embedder_kind(model_name, pass.use_semantic)?,
+                        pass.tier,
+                    )?;
+                    #[cfg(debug_assertions)]
+                    self.pause_open_snapshot_for_test(db_path, job_id)?;
+                    let outcome = self.generate_embeddings_from_source(
+                        &storage,
+                        &messages,
+                        model_name,
+                        pass.use_semantic,
+                        job_id,
+                        index_path,
+                        db_path,
+                        pass.tier,
+                        &mut |_| maintenance.mark_progress(),
+                    )?;
+                    if outcome == EmbeddingPassOutcome::Completed {
+                        // Progress writes have finished. Publication now proves
+                        // the actual vector generation against a fresh, stable
+                        // canonical replay, including the unchanged/retry path.
+                        publication.publish(&storage, index_path, &|| self.is_cancelled())?;
+                        maintenance.mark_progress();
+                    }
+                    Ok(outcome)
+                })()
+            };
+            // The engine operation has fully drained and its cancellation
+            // scope has ended before any durable terminal-status update.
+            let pass_result = match pass_result {
+                Err(error) if self.is_cancelled() => {
+                    debug!(model = model_name, %error, "Embedding pass cancelled after storage drained");
+                    Ok(EmbeddingPassOutcome::Cancelled)
+                }
+                result => result,
+            };
             match pass_result {
-                Ok(EmbeddingPassOutcome::Completed) => {
+                Ok(EmbeddingPassOutcome::Completed) if !self.is_cancelled() => {
                     storage.complete_embedding_job(job_id)?;
                     info!(model = model_name, "Embedding pass completed");
                 }
-                Ok(EmbeddingPassOutcome::Cancelled) => {
-                    storage.cancel_embedding_jobs(&config.db_path, Some(model_name))?;
+                Ok(EmbeddingPassOutcome::Completed | EmbeddingPassOutcome::Cancelled) => {
+                    cancel_persisted_jobs(storage.raw(), &config.db_path, Some(model_name))?;
                     info!(model = model_name, "Embedding pass cancelled");
                     // A different tier remains eligible unless the whole job
                     // was cancelled or shutdown was requested.
@@ -447,30 +632,67 @@ impl EmbeddingWorker {
                     warn!(model = model_name, error = %e, "Embedding pass failed");
                 }
             }
+            maintenance.mark_progress();
+        }
+        Ok(WorkerOperationOutcome::Completed)
+    }
+
+    /// Process-regression rendezvous AFTER a real snapshot and job write. The
+    /// controller can now test exclusion/cancellation without a race against a
+    /// small fixture finishing. Release builds have no hook or wait path.
+    #[cfg(debug_assertions)]
+    fn pause_open_snapshot_for_test(&self, db_path: &Path, job_id: i64) -> anyhow::Result<()> {
+        let Ok(ready_path) = dotenvy::var("CASS_TEST_EMBEDDING_SNAPSHOT_READY") else {
+            return Ok(());
+        };
+        let release_path = dotenvy::var("CASS_TEST_EMBEDDING_SNAPSHOT_RELEASE").map_err(|_| {
+            anyhow::anyhow!("embedding snapshot rendezvous requires a release path")
+        })?;
+        std::fs::write(
+            ready_path,
+            serde_json::to_vec(&serde_json::json!({
+                "pid": std::process::id(),
+                "db_path": db_path,
+                "job_id": job_id,
+            }))?,
+        )?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !Path::new(&release_path).exists() && !self.is_cancelled() {
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("embedding snapshot rendezvous was not released within 60 seconds");
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
         }
         Ok(())
     }
 
     /// Determine the embedding passes to run based on config.
-    fn build_passes(&self, config: &EmbeddingJobConfig) -> Vec<(String, bool)> {
-        let mut passes = Vec::new();
-
+    fn build_passes(&self, config: &EmbeddingJobConfig) -> anyhow::Result<Vec<EmbeddingPass>> {
+        // Defence in depth for internal callers as well as mailbox admission.
+        // An old/invalid selector must fail before opening an archive or index.
+        let config = config
+            .clone()
+            .normalize_models()
+            .map_err(anyhow::Error::msg)?;
+        let pass = |model: String, tier| EmbeddingPass {
+            use_semantic: model != HASH_EMBEDDER_MODEL,
+            model,
+            tier,
+        };
         if config.two_tier {
-            // Fast hash pass
-            let fast = config.fast_pass_model();
-            passes.push((fast, false));
-
-            // Quality semantic pass
-            let quality = config.quality_pass_model();
-            passes.push((quality, true));
+            Ok(vec![
+                pass(config.fast_pass_model(), TierKind::Fast),
+                pass(config.quality_pass_model(), TierKind::Quality),
+            ])
         } else {
-            // Single pass with best available
             let model = config.single_pass_model();
-            let is_semantic = model != HASH_EMBEDDER_MODEL;
-            passes.push((model, is_semantic));
+            let tier = if model == HASH_EMBEDDER_MODEL {
+                TierKind::Fast
+            } else {
+                TierKind::Quality
+            };
+            Ok(vec![pass(model, tier)])
         }
-
-        passes
     }
 
     /// Keep the existing reconciliation regressions on the production path.
@@ -494,13 +716,20 @@ impl EmbeddingWorker {
             job_id,
             index_path,
             db_path,
+            if use_semantic {
+                TierKind::Quality
+            } else {
+                TierKind::Fast
+            },
             &mut |_| {},
         )
     }
 
     /// Plan identities without retaining bodies, then replay the same source
-    /// into bounded passage batches. Generated vectors and reconciliation
-    /// identities remain corpus-sized; this is not a total-memory bound.
+    /// into bounded passage batches. First builds and canonical replacements
+    /// emit directly into a private native writer. Unchanged vectors retain
+    /// their stored values; native writer storage and identity sets still
+    /// remain corpus-sized.
     ///
     /// `on_progress` receives the completed-message count after every stored
     /// progress update, so tests observe progress without depending on
@@ -515,6 +744,7 @@ impl EmbeddingWorker {
         job_id: i64,
         index_path: &Path,
         db_path: &Path,
+        tier: TierKind,
         on_progress: &mut dyn FnMut(i64),
     ) -> anyhow::Result<EmbeddingPassOutcome> {
         let cancelled = || self.is_cancelled();
@@ -522,7 +752,11 @@ impl EmbeddingWorker {
             return Ok(EmbeddingPassOutcome::Cancelled);
         }
         let embedder_kind = resolve_embedder_kind(model_name, use_semantic)?;
-        let existing_state = self.load_existing_index_state(index_path, &embedder_kind);
+        let Some(existing_state) =
+            ExistingIndexState::open(index_path, &embedder_kind, &cancelled)?
+        else {
+            return Ok(EmbeddingPassOutcome::Cancelled);
+        };
         let mut current_doc_ids = HashSet::new();
         let mut pending_passages: HashMap<u64, usize> = HashMap::new();
         let mut skipped_count = 0usize;
@@ -543,7 +777,7 @@ impl EmbeddingWorker {
                         "daemon embedding input contains duplicate canonical document IDs"
                     );
                 }
-                if existing_state.active_count(&doc_id) == 1 {
+                if existing_state.active_count(&doc_id)? == 1 {
                     skipped_count += 1;
                 } else {
                     pending += 1;
@@ -559,7 +793,8 @@ impl EmbeddingWorker {
         if !planned || cancelled() {
             return Ok(EmbeddingPassOutcome::Cancelled);
         }
-        if existing_state.exactly_matches(&current_doc_ids) {
+        if existing_state.exactly_matches(&current_doc_ids)? {
+            existing_state.ensure_current()?;
             storage
                 .update_job_progress(job_id, saturating_i64_from_usize(messages.total_docs()))?;
             info!(
@@ -571,6 +806,7 @@ impl EmbeddingWorker {
         }
         storage.update_job_progress(job_id, completed)?;
         if input_count == 0 && !existing_state.path_exists {
+            existing_state.ensure_current()?;
             info!(
                 model = model_name,
                 skipped = skipped_count,
@@ -591,14 +827,27 @@ impl EmbeddingWorker {
                 SemanticIndexer::new(model_name, Some(index_path))?
             }
         };
-        let mut embedded = Vec::new();
-        {
+        let check_cancelled = || -> anyhow::Result<()> {
+            anyhow::ensure!(!cancelled(), "daemon embedding pass cancelled");
+            Ok(())
+        };
+        let has_existing_index = existing_state.path_exists;
+        let produce = |emit: &mut dyn FnMut(
+            crate::indexer::semantic::EmbeddedMessage,
+        ) -> anyhow::Result<()>|
+         -> anyhow::Result<()> {
+            let mut embedded_count = 0usize;
             let mut embed_chunk = |chunk: &[EmbeddingInput]| -> anyhow::Result<()> {
+                check_cancelled()?;
                 let batch = indexer.embed_messages(chunk)?;
                 if batch.len() != chunk.len() {
                     anyhow::bail!("daemon embedding batch returned an incomplete vector set");
                 }
-                embedded.extend(batch);
+                for embedded in batch {
+                    check_cancelled()?;
+                    emit(embedded)?;
+                    embedded_count += 1;
+                }
                 for input in chunk {
                     let pending = pending_passages.get_mut(&input.message_id).ok_or_else(|| {
                         anyhow::anyhow!("embedded passage has no canonical message progress entry")
@@ -621,7 +870,7 @@ impl EmbeddingWorker {
                     if !current_doc_ids.contains(&doc_id) {
                         anyhow::bail!("daemon embedding source changed after identity planning");
                     }
-                    if existing_state.active_count(&doc_id) != 1 {
+                    if existing_state.active_count(&doc_id)? != 1 {
                         inputs.push(input);
                         if inputs.len() == EMBED_PROGRESS_CHUNK_SIZE {
                             embed_chunk(&inputs)?;
@@ -632,44 +881,66 @@ impl EmbeddingWorker {
                 Ok(())
             })?;
             if !scanned || cancelled() {
-                return Ok(EmbeddingPassOutcome::Cancelled);
+                anyhow::bail!("daemon embedding pass cancelled");
             }
             if !inputs.is_empty() {
                 embed_chunk(&inputs)?;
             }
-        }
-        if cancelled() {
-            return Ok(EmbeddingPassOutcome::Cancelled);
-        }
-        if embedded.len() != input_count || pending_passages.values().any(|count| *count != 0) {
-            anyhow::bail!("daemon embedding source did not yield every planned passage");
-        }
+            check_cancelled()?;
+            if embedded_count != input_count || pending_passages.values().any(|count| *count != 0) {
+                anyhow::bail!("daemon embedding source did not yield every planned passage");
+            }
 
-        // Preserve the existing private-candidate/atomic-publication path:
-        // stale identities disappear and unchanged vectors retain exact bits.
+            // Validate before the producer returns: for a first build the
+            // writer may install its candidate as soon as this replay ends.
+            // A different publication cannot inherit our reuse decisions.
+            existing_state.ensure_current()?;
+            // The reconciler retains its own source under the artifact lease.
+            // Release this planning owner and its file observations before
+            // installation so a Windows rename can replace the destination.
+            drop(existing_state);
+            Ok(())
+        };
         let save_path = vector_index_path(index_path, indexer.embedder_id());
-        if existing_state.path_exists {
-            let tier = match &embedder_kind {
-                WorkerEmbedderKind::Hash => TierKind::Fast,
-                WorkerEmbedderKind::FastEmbed { .. } => TierKind::Quality,
-            };
-            let db_fingerprint = crate::indexer::lexical_storage_fingerprint_for_db(db_path)?;
+        let published = (|| -> anyhow::Result<()> {
+            if has_existing_index {
+                // Replacements flow into the same private native writer that
+                // merges unchanged main/WAL rows, without a second complete
+                // replacement-vector collection in the daemon.
+                let db_fingerprint = crate::indexer::lexical_storage_fingerprint_for_db(db_path)?;
+                check_cancelled()?;
+                let reconciled = indexer.reconcile_index_with_producer_and_cancel(
+                    index_path,
+                    CanonicalReconciliationPlan {
+                        tier,
+                        db_fingerprint: &db_fingerprint,
+                        current_doc_ids: &current_doc_ids,
+                        replacement_count: input_count,
+                    },
+                    produce,
+                    check_cancelled,
+                )?;
+                info!(
+                    published = reconciled.record_count(),
+                    "Reconciled semantic index with canonical documents"
+                );
+            } else {
+                // Consume each batch while replaying. Errors, incomplete
+                // replays and cancellation keep every emitted vector private.
+                let _index = indexer.build_and_save_index_with_producer_and_cancel(
+                    index_path,
+                    produce,
+                    |_| {},
+                    check_cancelled,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = published {
             if cancelled() {
                 return Ok(EmbeddingPassOutcome::Cancelled);
             }
-            let reconciled = indexer.reconcile_index_with_canonical_documents(
-                embedded,
-                index_path,
-                tier,
-                &db_fingerprint,
-                &current_doc_ids,
-            )?;
-            info!(
-                published = reconciled.record_count(),
-                "Reconciled semantic index with canonical documents"
-            );
-        } else {
-            let _index = indexer.build_and_save_index(embedded, index_path)?;
+            return Err(error);
         }
         storage.update_job_progress(job_id, saturating_i64_from_usize(messages.total_docs()))?;
         info!(
@@ -679,79 +950,6 @@ impl EmbeddingWorker {
             "Saved vector index"
         );
         Ok(EmbeddingPassOutcome::Completed)
-    }
-
-    /// Load exact active document identities from an existing vector index.
-    fn load_existing_index_state(
-        &self,
-        index_path: &Path,
-        embedder_kind: &WorkerEmbedderKind,
-    ) -> ExistingIndexState {
-        let embedder_id = match embedder_kind {
-            WorkerEmbedderKind::Hash => "fnv1a-384",
-            WorkerEmbedderKind::FastEmbed { embedder_id, .. } => embedder_id.as_str(),
-        };
-        let expected_dimension = match embedder_kind {
-            WorkerEmbedderKind::Hash => crate::search::hash_embedder::DEFAULT_DIMENSION,
-            WorkerEmbedderKind::FastEmbed { dimension, .. } => *dimension,
-        };
-
-        let fsvi_path = vector_index_path(index_path, embedder_id);
-
-        if !fsvi_path.exists() {
-            return ExistingIndexState::default();
-        }
-
-        match VectorIndex::open(&fsvi_path) {
-            Ok(index) => {
-                let compatible =
-                    expected_vector_space_revision(embedder_id).is_some_and(|expected_revision| {
-                        index.embedder_id() == embedder_id
-                            && index.dimension() == expected_dimension
-                            && index.embedder_revision() == expected_revision
-                    });
-                let mut active_doc_counts = HashMap::new();
-                for idx in 0..index.record_count() {
-                    if index.is_deleted(idx) {
-                        continue;
-                    }
-                    let doc_id_str = match index.doc_id_at(idx) {
-                        Ok(doc_id) => doc_id,
-                        Err(_) => continue,
-                    };
-                    *active_doc_counts.entry(doc_id_str.to_owned()).or_insert(0) += 1;
-                }
-                debug!(
-                    path = %fsvi_path.display(),
-                    active = active_doc_counts.len(),
-                    records = index.record_count(),
-                    tombstones = index.tombstone_count(),
-                    wal_records = index.wal_record_count(),
-                    compatible,
-                    "Loaded existing semantic identities for reconciliation"
-                );
-                ExistingIndexState {
-                    path_exists: true,
-                    readable: true,
-                    compatible,
-                    active_doc_counts,
-                    record_count: index.record_count(),
-                    tombstone_count: index.tombstone_count(),
-                    wal_record_count: index.wal_record_count(),
-                }
-            }
-            Err(e) => {
-                warn!(
-                    path = %fsvi_path.display(),
-                    error = %e,
-                    "Failed to load existing index for reconciliation"
-                );
-                ExistingIndexState {
-                    path_exists: true,
-                    ..ExistingIndexState::default()
-                }
-            }
-        }
     }
 }
 
@@ -847,32 +1045,83 @@ mod tests {
     fn test_build_passes_single() {
         let (_worker, _handle) = EmbeddingWorker::new();
         let config = build_pass_config(false, None, Some("minilm"));
-        let passes = _worker.build_passes(&config);
+        let passes = _worker.build_passes(&config).unwrap();
         assert_eq!(passes.len(), 1);
-        assert_eq!(passes[0].0, "minilm");
-        assert!(passes[0].1); // semantic
+        assert_eq!(passes[0].model, "minilm");
+        assert!(passes[0].use_semantic);
+        assert_eq!(passes[0].tier, TierKind::Quality);
     }
 
     #[test]
     fn test_build_passes_two_tier() {
         let (_worker, _handle) = EmbeddingWorker::new();
         let config = build_pass_config(true, Some("hash"), Some("minilm"));
-        let passes = _worker.build_passes(&config);
+        let passes = _worker.build_passes(&config).unwrap();
         assert_eq!(passes.len(), 2);
-        assert_eq!(passes[0].0, "hash");
-        assert!(!passes[0].1); // not semantic
-        assert_eq!(passes[1].0, "minilm");
-        assert!(passes[1].1); // semantic
+        assert_eq!(passes[0].model, "hash");
+        assert!(!passes[0].use_semantic);
+        assert_eq!(passes[0].tier, TierKind::Fast);
+        assert_eq!(passes[1].model, "minilm");
+        assert!(passes[1].use_semantic);
+        assert_eq!(passes[1].tier, TierKind::Quality);
     }
 
     #[test]
     fn test_build_passes_defaults() {
         let (_worker, _handle) = EmbeddingWorker::new();
         let config = build_pass_config(false, None, None);
-        let passes = _worker.build_passes(&config);
+        let passes = _worker.build_passes(&config).unwrap();
         assert_eq!(passes.len(), 1);
-        assert_eq!(passes[0].0, "hash");
-        assert!(!passes[0].1); // hash is not semantic
+        assert_eq!(passes[0].model, "hash");
+        assert!(!passes[0].use_semantic);
+        assert_eq!(passes[0].tier, TierKind::Fast);
+    }
+
+    #[test]
+    fn native_fast_pass_keeps_its_requested_backend_and_distinct_quality_identity() {
+        let (worker, _) = EmbeddingWorker::new();
+        for (fast, quality, fast_id, quality_id) in [
+            (
+                "MINILM-384",
+                "multilingual",
+                "minilm-384",
+                "multilingual-minilm-384",
+            ),
+            (
+                "Multilingual-MiniLM",
+                "fastembed",
+                "multilingual-minilm-384",
+                "minilm-384",
+            ),
+        ] {
+            let passes = worker
+                .build_passes(&build_pass_config(true, Some(fast), Some(quality)))
+                .unwrap();
+            assert_eq!(passes.len(), 2);
+            assert_eq!(passes[0].tier, TierKind::Fast);
+            assert_eq!(passes[1].tier, TierKind::Quality);
+            for (pass, expected) in passes.iter().zip([fast_id, quality_id]) {
+                assert!(pass.use_semantic);
+                let kind = resolve_embedder_kind(&pass.model, pass.use_semantic).unwrap();
+                assert!(matches!(
+                    kind,
+                    WorkerEmbedderKind::FastEmbed { embedder_id, .. } if embedder_id == expected
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_and_ambiguous_models_fail_before_internal_execution() {
+        let (worker, _) = EmbeddingWorker::new();
+        for config in [
+            build_pass_config(true, Some("unknown-model"), Some("minilm")),
+            build_pass_config(true, Some("minilm-384"), Some("FASTEMBED")),
+            build_pass_config(true, Some("minilm"), Some("FNV1A-384")),
+            build_pass_config(false, None, Some("legacy-unavailable-model")),
+        ] {
+            assert!(worker.build_passes(&config).is_err());
+        }
     }
 
     #[test]
@@ -1191,6 +1440,7 @@ mod tests {
             job_id,
             &index_path,
             &db_path,
+            TierKind::Fast,
             &mut |count| completed.push(count),
         )?;
         assert_eq!(result, EmbeddingPassOutcome::Completed);
@@ -1233,19 +1483,10 @@ mod tests {
         );
     }
 
-    /// `coding_agent_session_search-am69y`: pin the override-by-flag
-    /// short-circuit at the top of `resolve_embedder_kind`. The
-    /// `test_resolve_embedder_kind_hash_aliases` companion above
-    /// exercises ("hash", false), but "hash" matches BOTH the
-    /// `!use_semantic` branch AND the `eq_ignore_ascii_case("hash")`
-    /// branch — so a regression that broke only the `!use_semantic`
-    /// short-circuit would still be rescued by the name match and
-    /// silently pass. This test pins the flag-only contract by
-    /// passing semantic model names with `use_semantic=false`: every
-    /// any configured name MUST resolve to `Hash` purely
-    /// because the flag is false, regardless of name.
+    /// A legacy or inconsistent pass cannot relabel hash vectors as a native
+    /// model. Only an explicit hash selector may choose the hash backend.
     #[test]
-    fn test_resolve_embedder_kind_use_semantic_false_short_circuits_regardless_of_name() {
+    fn test_resolve_embedder_kind_refuses_implicit_hash_substitution() {
         for semantic_name in [
             "minilm",
             "minilm-384",
@@ -1254,12 +1495,9 @@ mod tests {
             "legacy-unavailable-model",
             "MINILM",
         ] {
-            assert_eq!(
-                resolve_embedder_kind(semantic_name, false).unwrap(),
-                WorkerEmbedderKind::Hash,
-                "use_semantic=false MUST short-circuit to Hash regardless of model_name; \
-                 regression on name {semantic_name:?} indicates the !use_semantic branch \
-                 was bypassed"
+            assert!(
+                resolve_embedder_kind(semantic_name, false).is_err(),
+                "native or unknown selector {semantic_name:?} must never produce hash vectors"
             );
         }
     }
@@ -1429,6 +1667,7 @@ mod tests {
                 job_id,
                 &index_path,
                 &db_path,
+                TierKind::Fast,
                 &mut |_| {},
             )?,
             EmbeddingPassOutcome::Cancelled
@@ -1492,6 +1731,73 @@ mod tests {
             assert_eq!(jobs[0].status, "completed");
             assert_eq!(jobs[0].total_docs, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_job_aliases_survive_queue_cancellation_and_worker_restart() -> anyhow::Result<()> {
+        // An empty real archive exercises queue ownership, canonical job rows
+        // and durable cleanup without downloading or pretending to run a model.
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("archive.db");
+        let index_path = temp.path().join("index");
+        let db = db_path.to_string_lossy().into_owned();
+        let storage = FrankenStorage::open(&db_path)?;
+        let legacy = storage.upsert_embedding_job(&db, " \tMINILM-384\n", 0)?;
+        storage.start_embedding_job(legacy)?;
+        storage.upsert_embedding_job(&db, "FNV1A-384", 0)?;
+        storage.upsert_embedding_job(&db, "legacy-unavailable-model", 0)?;
+        let mut config = EmbeddingJobConfig {
+            db_path: db.clone(),
+            index_path: index_path.to_string_lossy().into_owned(),
+            two_tier: true,
+            fast_model: Some("FASTEMBED".into()),
+            quality_model: Some("paraphrase-multilingual-minilm-l12-v2".into()),
+        };
+        let (worker, handle) = EmbeddingWorker::new();
+        handle.submit(config.clone()).map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            handle
+                .cancel_with_count(db.clone(), Some("all-MiniLM-L6-v2".into()))
+                .map_err(anyhow::Error::msg)?,
+            1
+        );
+        drop(handle);
+        worker.run();
+        let jobs = storage.get_embedding_jobs(&db)?;
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[0].model_id, "multilingual-minilm");
+        assert_eq!(jobs[0].status, "completed");
+        assert_eq!(jobs[3].model_id, " \tMINILM-384\n");
+        assert_eq!(jobs[3].status, "cancelled");
+
+        let (worker, handle) = EmbeddingWorker::new();
+        // No in-memory owner survives restart, but aliases still clean up the
+        // exact historical rows. Unsupported labels remain cleanup-only.
+        assert_eq!(
+            handle
+                .cancel_with_count(db.clone(), Some("hash".into()))
+                .map_err(anyhow::Error::msg)?,
+            0
+        );
+        handle
+            .cancel(db.clone(), Some("LEGACY-UNAVAILABLE-MODEL".into()))
+            .map_err(anyhow::Error::msg)?;
+        config.two_tier = false;
+        config.fast_model = None;
+        config.quality_model = Some("MINILM-384".into());
+        handle.submit(config).map_err(anyhow::Error::msg)?;
+        drop(handle);
+        worker.run();
+        let jobs = storage.get_embedding_jobs(&db)?;
+        assert_eq!(jobs.len(), 5);
+        assert_eq!(jobs[0].model_id, "minilm");
+        assert_eq!(jobs[0].status, "completed");
+        assert_eq!(jobs[2].model_id, "legacy-unavailable-model");
+        assert_eq!(jobs[2].status, "cancelled");
+        assert_eq!(jobs[3].model_id, "FNV1A-384");
+        assert_eq!(jobs[3].status, "cancelled");
+        assert!(!vector_index_path(&index_path, "fnv1a-384").exists());
         Ok(())
     }
 }

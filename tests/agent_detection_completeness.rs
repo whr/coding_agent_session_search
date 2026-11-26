@@ -7,7 +7,7 @@
 //! 2. Connector detection round-trip works correctly
 //! 3. Probe script generation uses FAD paths dynamically
 //! 4. Agent counts are consistent across all APIs
-//! 5. Detection-only connectors (continue, windsurf) are properly handled
+//! 5. Detection-only connectors (windsurf) are properly handled
 
 use coding_agent_search::indexer::get_connector_factories;
 use std::collections::HashSet;
@@ -51,7 +51,7 @@ fn probe_slugs() -> HashSet<String> {
 
 /// Detection-only connectors: have probe paths and detection entries but
 /// no parser implementation (no entry in `get_connector_factories()`).
-const DETECTION_ONLY: &[&str] = &["continue", "windsurf"];
+const DETECTION_ONLY: &[&str] = &["windsurf"];
 
 /// Extract a function body from source code, including the braces.
 fn extract_function_body(source: &str, fn_prefix: &str) -> String {
@@ -133,9 +133,11 @@ fn connector_factories_all_instantiate_and_detect() {
         "amp",
         "aider",
         "pi_agent",
+        "pi_durable",
         "factory",
         "omp",
         "openclaw",
+        "continue",
         "copilot",
         "grok",
         "muse",
@@ -157,7 +159,7 @@ fn feature_gated_connectors_available() {
     let slugs = factory_fad_slugs();
     for gated in [
         "chatgpt", "cursor", "opencode", "crush", "goose", "hermes", "devin", "shelley",
-        "grok_bot", "codebuff",
+        "grok_bot", "codebuff", "zcode",
     ] {
         assert!(
             slugs.contains(gated),
@@ -165,7 +167,7 @@ fn feature_gated_connectors_available() {
              Check Cargo.toml enables the feature for franken-agent-detection"
         );
     }
-    assert_eq!(slugs.len(), 32, "Expected 32 connector factories");
+    assert_eq!(slugs.len(), 35, "Expected 35 connector factories");
 }
 
 // ---------------------------------------------------------------------------
@@ -220,13 +222,15 @@ fn probe_paths_cover_all_factory_connectors() {
 fn probe_paths_are_tilde_relative() {
     let paths = franken_agent_detection::default_probe_paths_tilde();
     for (slug, paths) in &paths {
-        if *slug == "shelley" {
+        if matches!(*slug, "shelley" | "pi_durable" | "zcode") {
             // A live SQLite database and WAL cannot yet be copied as a
-            // consistent remote bundle (GH #415). Local detection remains
-            // available, but advertising remote paths would be unsafe.
+            // consistent remote bundle (GH #415; Pi durable stores, FAD #28).
+            // ZCode also co-locates credentials and runtime prompt snapshots
+            // with transcripts (GH #573). Local detection remains available,
+            // but advertising these containers as remote paths is unsafe.
             assert!(
                 paths.is_empty(),
-                "Shelley remote probes must remain disabled"
+                "{slug} remote probes must remain disabled"
             );
             continue;
         }
@@ -592,7 +596,12 @@ mod prime_ingestion {
                 "target must be indexed exactly once: {found}"
             );
             assert_eq!(hits[0]["agent"], "prime_agent");
-            assert_eq!(hits[0]["source_path"], target.to_string_lossy().as_ref());
+            // Watch-once indexes the canonical path (#377), which on macOS is
+            // /private/var/... for a temp dir under /var.
+            let indexed = Path::new(hits[0]["source_path"].as_str().unwrap())
+                .canonicalize()
+                .unwrap();
+            assert_eq!(indexed, target.canonicalize().unwrap());
             let excluded = prime_search(home.path(), &data, "primeexcludedneedle");
             assert!(
                 excluded["hits"].as_array().unwrap().is_empty(),

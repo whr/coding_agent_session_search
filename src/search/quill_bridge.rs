@@ -17,20 +17,29 @@
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use frankensearch::Cx;
+use frankensearch::quill::cass::legacy_v9;
 use frankensearch::quill::cass::{
     CASS_MERGE_COOLDOWN_MS, CASS_MERGE_SEGMENT_THRESHOLD, CassDocument as QuillCassDocument,
-    CassMergeStatus,
+    CassDocumentRef, CassMergeStatus,
 };
 use frankensearch::quill::schema::CASS_SEMANTIC_SCHEMA;
-use frankensearch::quill::{QuillConfig, QuillIndex, QuillSearchIndex, SchemaDocument};
+use frankensearch::quill::{
+    ConcatMergeError, ConcatMergeRun, DEFAULT_CONCAT_MERGE_RUN_CONCURRENCY, KeeperError,
+    KeeperSnapshot, QuillConfig, QuillIndex, QuillIndexError, QuillSearchIndex, SchemaDocument,
+};
+use rayon::prelude::*;
+
+#[path = "quill_bridge/fuel_errors.rs"]
+mod fuel_errors;
 
 /// Filename that marks a directory as a published Quill index.
 ///
@@ -46,15 +55,13 @@ pub const QUILL_INDEX_MARKER: &str = "MANIFEST";
 /// knob; the durable fix for fuel exhaustion is a compacted index (#441).
 pub const CASS_QUILL_QUERY_FUEL_BUDGET_ENV: &str = "CASS_QUILL_QUERY_FUEL_BUDGET";
 
-/// Whether `error` is Quill's typed query-fuel refusal (#441), anywhere in
-/// its context chain. The engine reports it as `... query fuel exhausted after
-/// N/M units ...`; callers use this to tell "the lexical engine refused the
-/// work" apart from an index fault.
+/// Whether `error` is a Quill query-fuel refusal, anywhere in its cause chain.
+/// Concrete engine errors take precedence over diagnostic text. Historical
+/// flattened bridge errors are accepted only in the engine's diagnostic format,
+/// not because a query, context or unrelated failure mentions fuel exhaustion.
 #[must_use]
 pub fn is_query_fuel_exhausted(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string().contains("query fuel exhausted"))
+    fuel_errors::is_exhausted(error)
 }
 
 /// Whether `error` is Quill's posting-cursor invariant refusal
@@ -104,6 +111,14 @@ pub fn is_engine_invariant_failure(error: &anyhow::Error) -> bool {
 ///   planners ([`plan_capped_merge_runs`], [`plan_capped_balanced_merge_runs`])
 ///   already own merging after incremental runs and at the end of a rebuild,
 ///   under both the byte cap and the document bound.
+/// * `max_ingest_shards = 1` keeps document-id allocation independent of
+///   the host CPU count (GH #556). Every shard leases 65,536 ids; spreading
+///   small batches across shards burns the unused tails when the writer
+///   closes and leaves permanent holes for later merges to represent. A
+///   single shard resumes at the published high watermark without that burn.
+///   Document projection and bounded merge runs retain their own parallelism.
+///   Do not use `deterministic_ingest` for this: it also zeroes publication
+///   timestamps in the engine's replay mode.
 /// * `query_fuel_budget` honours [`CASS_QUILL_QUERY_FUEL_BUDGET_ENV`].
 ///
 /// Everything else keeps the engine default so the on-disk format and the
@@ -113,6 +128,7 @@ pub fn cass_quill_config() -> QuillConfig {
     let mut config = QuillConfig {
         max_visibility_lag_ms: u64::MAX,
         tier_fanout: usize::MAX,
+        max_ingest_shards: 1,
         ..QuillConfig::default()
     };
     if let Some(budget) = query_fuel_budget_override(
@@ -147,6 +163,73 @@ pub(crate) fn reader_open_count() -> u64 {
     READER_OPEN_COUNT.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Same-invocation A/B switch: project on the calling thread, as the
+    /// bridge did before [`project_cass_documents`] moved to the rayon pool.
+    static SERIAL_PROJECTION_FOR_AB: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Select the serial (incumbent) projection for this thread's bridge calls.
+#[cfg(test)]
+pub(crate) fn set_serial_projection_for_ab(serial: bool) {
+    SERIAL_PROJECTION_FOR_AB.with(|flag| flag.set(serial));
+}
+
+/// Project a batch onto the CASS schema, in input order.
+///
+/// `to_schema_document` (edge-ngram, prefix and preview columns, the document
+/// identity, owned column copies) is a pure function of its one document, so
+/// the batch is projected on the rayon pool instead of serially on the writer
+/// thread, which a full rebuild otherwise spends between the engine's parallel
+/// accumulate waves. The indexed `collect` keeps input order: the engine
+/// receives the same documents in the same order.
+pub(crate) fn project_cass_documents(documents: &[QuillCassDocument]) -> Vec<SchemaDocument> {
+    #[cfg(test)]
+    if SERIAL_PROJECTION_FOR_AB.with(std::cell::Cell::get) {
+        return documents
+            .iter()
+            .map(legacy_v9::to_schema_document)
+            .collect();
+    }
+    documents
+        .par_iter()
+        .map(legacy_v9::to_schema_document)
+        .collect()
+}
+
+/// [`project_cass_documents`] for borrowed documents. Each owned form lives
+/// only for its own projection, so the batch is never materialized twice.
+pub(crate) fn project_cass_document_refs(documents: &[CassDocumentRef<'_>]) -> Vec<SchemaDocument> {
+    #[cfg(test)]
+    if SERIAL_PROJECTION_FOR_AB.with(std::cell::Cell::get) {
+        let owned: Vec<QuillCassDocument> = documents.iter().map(owned_cass_document).collect();
+        return project_cass_documents(&owned);
+    }
+    documents
+        .par_iter()
+        .map(|document| legacy_v9::to_schema_document(&owned_cass_document(document)))
+        .collect()
+}
+
+fn owned_cass_document(document: &CassDocumentRef<'_>) -> QuillCassDocument {
+    QuillCassDocument {
+        agent: document.agent.to_owned(),
+        workspace: document.workspace.map(str::to_owned),
+        workspace_original: document.workspace_original.map(str::to_owned),
+        source_path: document.source_path.to_owned(),
+        msg_idx: document.msg_idx,
+        created_at: document.created_at,
+        title: document.title.map(str::to_owned),
+        content: document.content.to_owned(),
+        source_id: document.source_id.to_owned(),
+        origin_kind: document.origin_kind.to_owned(),
+        origin_host: document.origin_host.map(str::to_owned),
+        conversation_id: document.conversation_id,
+    }
+}
+
 pub(crate) fn shutdown_driver() -> bool {
     DRIVER
         .with(|slot| slot.borrow_mut().take())
@@ -159,17 +242,36 @@ pub(crate) fn shutdown_driver() -> bool {
 /// deliberate: a `Cx` carries cancellation and deadline state scoped to one
 /// request, and reusing one across independent engine calls would let an
 /// earlier cancellation silently poison a later unrelated call.
-fn drive<T, F>(call: impl FnOnce(Cx) -> F) -> T
+///
+/// Runtime startup is the outer result; an engine result in `T` keeps its
+/// concrete error type for the caller's existing recovery classification.
+fn drive<T, F>(call: impl FnOnce(Cx) -> F) -> Result<T>
 where
     F: Future<Output = T>,
 {
-    let runtime = DRIVER
-        .with(|slot| slot.borrow_mut().take())
-        .unwrap_or_else(|| {
-            RuntimeBuilder::current_thread()
-                .build()
-                .expect("failed to build Quill sync-bridge runtime")
-        });
+    drive_with_runtime_builder(RuntimeBuilder::current_thread, call)
+}
+
+/// Build lazily so cached calls do not allocate another runtime configuration.
+/// A startup refusal leaves the slot empty and never invokes the operation.
+/// Tests exercise this path with a real OS worker-stack allocation failure.
+fn drive_with_runtime_builder<T, F>(
+    builder: impl FnOnce() -> RuntimeBuilder,
+    call: impl FnOnce(Cx) -> F,
+) -> Result<T>
+where
+    F: Future<Output = T>,
+{
+    let runtime = match DRIVER.with(|slot| slot.borrow_mut().take()) {
+        Some(runtime) => runtime,
+        None => builder().build().map_err(|error| {
+            let diagnostic = format!(
+                "initializing the Quill sync-bridge runtime: {error}; \
+                 check available memory and process/thread limits, then retry"
+            );
+            anyhow::Error::new(error).context(diagnostic)
+        })?,
+    };
     // Restore the runtime on the way out even if the driven future panics.
     //
     // The slot is TAKEN for the duration of the call so a reentrant bridge call
@@ -212,7 +314,7 @@ where
             call(cx).await
         });
     drop(guard);
-    output
+    Ok(output)
 }
 
 /// Refresh a reader to the latest published snapshot.
@@ -226,7 +328,7 @@ where
 ///
 /// Returns an error when the current publication cannot be opened.
 pub fn refresh_reader(reader: &QuillSearchIndex) -> Result<bool> {
-    drive(|cx| async move { reader.refresh(&cx).await })
+    drive(|cx| async move { reader.refresh(&cx).await })?
         .map_err(|error| anyhow!("refreshing the Quill CASS reader: {error}"))
 }
 
@@ -246,7 +348,7 @@ pub fn refresh_reader(reader: &QuillSearchIndex) -> Result<bool> {
 /// other reason.
 pub fn refresh_reader_or_detect_republish(reader: &QuillSearchIndex) -> Result<Option<String>> {
     use frankensearch::quill::{QuillIndexError, SnapshotError};
-    match drive(|cx| async move { reader.refresh(&cx).await }) {
+    match drive(|cx| async move { reader.refresh(&cx).await })? {
         Ok(_) => Ok(None),
         Err(QuillIndexError::Snapshot(
             error @ (SnapshotError::KeeperGenerationRegression { .. }
@@ -272,7 +374,7 @@ pub struct QuillLexicalDocHit {
     /// Snapshot-global document id, used to read stored columns back.
     pub global_docid: u32,
     /// External document identity, as minted by
-    /// [`frankensearch::quill::cass::cass_document_identity`].
+    /// [`frankensearch::quill::cass::legacy_v9::cass_document_identity`].
     ///
     /// Deliberately NOT documented as a literal format string: the shape is the
     /// engine's to define and it has already changed once (it was
@@ -312,8 +414,13 @@ pub fn search_paginated(
 ) -> Result<QuillLexicalPage> {
     let result = drive(|cx| async move {
         reader.search_preparsed_paginated(&cx, query, limit, offset, exact_count)
-    })
-    .map_err(|error| anyhow!("executing a Quill lexical query: {error}"))?;
+    })?
+    .map_err(|error| {
+        // Preserve the engine type for recovery admission, while retaining the
+        // full outer display for CLI callers that do not print the cause chain.
+        let diagnostic = format!("executing a Quill lexical query: {error}");
+        anyhow::Error::new(error).context(diagnostic)
+    })?;
     Ok(QuillLexicalPage {
         hits: result
             .hits
@@ -452,7 +559,50 @@ pub fn open_cass_reader(path: &Path) -> Result<QuillSearchIndex> {
             QuillSearchIndex::open_with_schema(&cx, path, CASS_SEMANTIC_SCHEMA, cass_quill_config())
                 .await
         }
-    })
+    })?
+    .map_err(|error| anyhow!("opening Quill CASS reader at {}: {error}", path.display()))
+}
+
+/// Admit and retain a native CASS snapshot for exact document verification.
+/// Like a search-reader open, this authenticates the manifest and every live
+/// segment. Keeping this owner lets callers validate and inspect one generation
+/// without opening and hashing that generation a second time.
+/// The native CASS schema is checked here; the CASS `schema_hash.json` sidecar
+/// remains part of the higher-level standard lexical contract.
+///
+/// # Errors
+///
+/// Returns an error for an unreadable manifest, native schema, or live segment.
+pub fn open_cass_snapshot(path: &Path) -> Result<Arc<KeeperSnapshot>> {
+    #[cfg(test)]
+    READER_OPEN_COUNT.with(|count| count.set(count.get() + 1));
+    KeeperSnapshot::open(path, CASS_SEMANTIC_SCHEMA)
+        .map(Arc::new)
+        .with_context(|| format!("opening Quill CASS snapshot at {}", path.display()))
+}
+
+/// [`open_cass_reader`] with its own query-fuel ceiling, for tests that need a
+/// query to run out of fuel without a process-wide environment variable.
+#[cfg(test)]
+pub(crate) fn open_cass_reader_with_query_fuel_budget(
+    path: &Path,
+    query_fuel_budget: u64,
+) -> Result<QuillSearchIndex> {
+    drive(|cx| {
+        let path = path.to_path_buf();
+        async move {
+            QuillSearchIndex::open_with_schema(
+                &cx,
+                path,
+                CASS_SEMANTIC_SCHEMA,
+                QuillConfig {
+                    query_fuel_budget,
+                    ..cass_quill_config()
+                },
+            )
+            .await
+        }
+    })?
     .map_err(|error| anyhow!("opening Quill CASS reader at {}: {error}", path.display()))
 }
 
@@ -537,9 +687,49 @@ pub struct QuillManifestLiveDocs {
     pub segments: usize,
     /// Monotone publication generation of the MANIFEST that was read.
     pub generation: u64,
-    /// `true` when `MANIFEST` was missing or corrupt and the contents came
-    /// from `MANIFEST.prev` (the engine's own read-only crash recovery).
-    pub recovered_from_previous: bool,
+    /// Which durable slot the counts came from.
+    pub source: QuillManifestSource,
+}
+
+/// The durable MANIFEST slot a read served: the engine's read-only two-slot
+/// recovery (`frankensearch::quill::ManifestSource`) as the readiness surfaces
+/// name it. Ordered by severity, so a federated bundle reports its worst shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QuillManifestSource {
+    /// `MANIFEST` is valid: the newest publish is served.
+    Current,
+    /// `MANIFEST` is absent, as in a publish's crash window between its two
+    /// renames, so `MANIFEST.prev` is served.
+    PreviousAfterMissingCurrent,
+    /// `MANIFEST` exists but fails validation, so the one-publish-older
+    /// generation in `MANIFEST.prev` is served. cass builds Quill without
+    /// durability sidecars, so nothing on disk reconstructs the newest
+    /// publish: a writer open only retires the corrupt slot, and a rebuild
+    /// from the canonical database is the repair.
+    PreviousAfterCorruptCurrent,
+}
+
+impl QuillManifestSource {
+    /// Stable robot-surface spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::PreviousAfterMissingCurrent => "previous_after_missing_current",
+            Self::PreviousAfterCorruptCurrent => "previous_after_corrupt_current",
+        }
+    }
+
+    fn from_engine(source: frankensearch::quill::ManifestSource) -> Self {
+        use frankensearch::quill::ManifestSource;
+        match source {
+            // `load_manifest_pair` reads a directory and never reports the
+            // owned-buffer genesis snapshot, which is current by definition.
+            ManifestSource::Current | ManifestSource::InMemory => Self::Current,
+            ManifestSource::PreviousAfterMissingCurrent => Self::PreviousAfterMissingCurrent,
+            ManifestSource::PreviousAfterCorruptCurrent => Self::PreviousAfterCorruptCurrent,
+        }
+    }
 }
 
 /// Read [`QuillManifestLiveDocs`] for the Quill index at `path`.
@@ -566,10 +756,7 @@ pub fn manifest_live_doc_count(path: &Path) -> Option<QuillManifestLiveDocs> {
         tombstones,
         segments: manifest.segments.len(),
         generation: manifest.generation,
-        recovered_from_previous: !matches!(
-            loaded.source,
-            frankensearch::quill::ManifestSource::Current
-        ),
+        source: QuillManifestSource::from_engine(loaded.source),
     })
 }
 
@@ -770,7 +957,9 @@ const ENGINE_LIVENESS_MIN_CPU_ADVANCE: Duration = Duration::from_millis(100);
 /// dropped.
 struct EngineLivenessProbe {
     armed: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    /// Dropping this sender disconnects the sampler's wait, so the probe's
+    /// drop returns at once instead of after the rest of a sample interval.
+    stop: Option<std::sync::mpsc::Sender<()>>,
     heartbeat: EngineHeartbeat,
     sampler: Option<std::thread::JoinHandle<()>>,
 }
@@ -778,20 +967,21 @@ struct EngineLivenessProbe {
 impl EngineLivenessProbe {
     fn spawn(targets: Vec<PathBuf>, heartbeat: EngineHeartbeat) -> Self {
         let armed = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let sampler = {
             let armed = Arc::clone(&armed);
-            let stop = Arc::clone(&stop);
             let heartbeat = Arc::clone(&heartbeat);
             std::thread::Builder::new()
                 .name("cass-quill-liveness".to_string())
                 .spawn(move || {
                     let mut tracker = EngineLivenessTracker::default();
-                    while !stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(ENGINE_LIVENESS_SAMPLE_INTERVAL);
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
+                    // A plain sleep here made every probe drop wait out the
+                    // rest of a whole interval: one second per storage open
+                    // and Quill index drop, two in every `cass index`. The
+                    // probe's drop disconnects the channel, ending the wait.
+                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        stopped.recv_timeout(ENGINE_LIVENESS_SAMPLE_INTERVAL)
+                    {
                         if !armed.load(Ordering::Relaxed) {
                             // Forget the previous op's baseline so the first
                             // sample of the next op is a fresh comparison.
@@ -808,7 +998,7 @@ impl EngineLivenessProbe {
         };
         Self {
             armed,
-            stop,
+            stop: Some(stop),
             heartbeat,
             sampler,
         }
@@ -825,11 +1015,11 @@ impl EngineLivenessProbe {
 
 impl Drop for EngineLivenessProbe {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        drop(self.stop.take());
         if let Some(sampler) = self.sampler.take() {
-            // The sampler wakes at most one interval later; joining bounds
-            // the thread's lifetime to the index's without blocking a drop
-            // on a stuck heartbeat callback.
+            // The disconnected channel wakes the sampler at once; joining
+            // bounds the thread's lifetime to the index's without blocking a
+            // drop on a stuck heartbeat callback.
             if std::thread::current().id() != sampler.thread().id() {
                 drop(sampler.join());
             }
@@ -1023,7 +1213,7 @@ impl QuillCassIndex {
                         .await
                 }
             }
-        })
+        })?
         .map_err(|error| {
             anyhow!(
                 "{} Quill CASS index at {}: {error}",
@@ -1081,19 +1271,19 @@ impl QuillCassIndex {
         if documents.is_empty() {
             return Ok(());
         }
-        let projected: Vec<SchemaDocument> = documents
-            .iter()
-            .map(QuillCassDocument::to_schema_document)
-            .collect();
+        self.index_projected_documents(&project_cass_documents(documents))
+    }
+
+    /// Accumulate one non-empty batch already projected onto the CASS schema.
+    fn index_projected_documents(&mut self, projected: &[SchemaDocument]) -> Result<()> {
         // Accumulation can seal a segment on budget, so it is sampled like a
         // commit; the completed batch then ticks synchronously.
         self.with_engine_liveness(|| {
             drive(|cx| {
-                let projected = &projected;
                 let index = &self.index;
                 async move { index.index_schema_documents(&cx, projected).await }
             })
-        })
+        })?
         .map_err(|error| {
             // Preserve the engine cause for retry classification without changing
             // the operator-facing diagnostic.
@@ -1121,17 +1311,17 @@ impl QuillCassIndex {
         if documents.is_empty() {
             return Ok(());
         }
-        let projected: Vec<SchemaDocument> = documents
-            .iter()
-            .map(QuillCassDocument::to_schema_document)
-            .collect();
+        self.upsert_projected_documents(&project_cass_documents(documents))
+    }
+
+    /// Upsert one non-empty batch already projected onto the CASS schema.
+    fn upsert_projected_documents(&mut self, projected: &[SchemaDocument]) -> Result<()> {
         self.with_engine_liveness(|| {
             drive(|cx| {
-                let projected = &projected;
                 let index = &self.index;
                 async move { index.upsert_schema_documents(&cx, projected).await }
             })
-        })
+        })?
         .map_err(|error| {
             let diagnostic = format!("upserting CASS documents into Quill: {error}");
             anyhow::Error::new(error).context(diagnostic)
@@ -1149,17 +1339,34 @@ impl QuillCassIndex {
             return Ok(());
         }
         self.commit()?;
+        self.delete_committed_cass_document_ids(document_ids)
+            .map(|_| ())
+    }
+
+    /// Remove exact identities from the already committed generation without
+    /// an intervening commit, compaction, or tier merge. A caller that checked
+    /// a native content witness must delete the same resolved physical row;
+    /// pending writes are an error rather than permission to change authority.
+    pub fn delete_committed_cass_document_ids(&mut self, document_ids: &[String]) -> Result<usize> {
+        if document_ids.is_empty() {
+            return Ok(0);
+        }
+        anyhow::ensure!(
+            !self.index.has_uncommitted_changes(),
+            "witnessed CASS deletion requires a fully committed generation"
+        );
         let ids: Vec<&str> = document_ids.iter().map(String::as_str).collect();
-        self.with_engine_liveness(|| {
-            drive(|cx| {
-                let index = &self.index;
-                let ids = &ids;
-                async move { index.delete_documents(&cx, ids).await }
-            })
-        })
-        .map_err(|error| anyhow!("removing revised CASS documents from Quill: {error}"))?;
+        let deleted = self
+            .with_engine_liveness(|| {
+                drive(|cx| {
+                    let index = &self.index;
+                    let ids = &ids;
+                    async move { index.delete_documents(&cx, ids).await }
+                })
+            })?
+            .map_err(|error| anyhow!("removing revised CASS documents from Quill: {error}"))?;
         self.tick_heartbeat();
-        Ok(())
+        Ok(deleted)
     }
 
     /// Publish everything staged since the last commit.
@@ -1173,7 +1380,7 @@ impl QuillCassIndex {
                 let index = &self.index;
                 async move { index.commit(&cx).await }
             })
-        })
+        })?
         .map(|_| ())
         .map_err(|error| anyhow!("committing the Quill CASS index: {error}"))?;
         self.tick_heartbeat();
@@ -1189,7 +1396,7 @@ impl QuillCassIndex {
         drive(|cx| {
             let index = &self.index;
             async move { index.delete_all(&cx).await }
-        })
+        })?
         .map_err(|error| anyhow!("clearing the Quill CASS index: {error}"))
     }
 
@@ -1199,19 +1406,26 @@ impl QuillCassIndex {
     ///
     /// Returns an error when the published snapshot cannot be opened.
     pub fn reader(&self) -> Result<QuillSearchIndex> {
-        drive(|cx| {
-            let directory = self.directory.clone();
-            async move {
-                QuillSearchIndex::open_with_schema(
-                    &cx,
-                    directory,
-                    CASS_SEMANTIC_SCHEMA,
-                    cass_quill_config(),
-                )
-                .await
-            }
-        })
-        .map_err(|error| anyhow!("opening the Quill CASS reader: {error}"))
+        #[cfg(test)]
+        READER_OPEN_COUNT.with(|count| count.set(count.get() + 1));
+        let reader = self
+            .with_engine_liveness(|| {
+                drive(|cx| {
+                    let directory = self.directory.clone();
+                    async move {
+                        QuillSearchIndex::open_with_schema(
+                            &cx,
+                            directory,
+                            CASS_SEMANTIC_SCHEMA,
+                            cass_quill_config(),
+                        )
+                        .await
+                    }
+                })
+            })?
+            .map_err(|error| anyhow!("opening the Quill CASS reader: {error}"))?;
+        self.tick_heartbeat();
+        Ok(reader)
     }
 
     /// Live document count in the published snapshot.
@@ -1221,7 +1435,31 @@ impl QuillCassIndex {
     /// Returns an error when publication authority cannot prove the snapshot
     /// readable.
     pub fn doc_count(&self) -> Result<u64> {
-        Ok(self.reader()?.doc_count()?)
+        // The writer verified its published snapshot when it opened or
+        // committed it. A new reader would hash every segment again, which
+        // is a full read of the lexical index per call. Reopen only when the
+        // engine says publication may have moved past this writer's view.
+        match self.index.doc_count() {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    path = %self.directory.display(),
+                    "writer snapshot cannot vouch for the published count; reopening a reader"
+                );
+                Ok(self.reader()?.doc_count()?)
+            }
+        }
+    }
+
+    /// Share the immutable generation admitted by this writer. Recovery must
+    /// verify these exact segments, rather than independently opening a reader
+    /// before the writer acquires its cross-process admission and runs recovery.
+    /// Uncommitted additions are deliberately absent from this Keeper view.
+    pub(crate) fn committed_snapshot(&self) -> Result<Arc<KeeperSnapshot>> {
+        self.index.snapshot().map_err(|error| {
+            anyhow::Error::new(error).context("reading the admitted Quill CASS generation")
+        })
     }
 
     /// Durable directory backing this index.
@@ -1256,36 +1494,17 @@ impl QuillCassIndex {
     /// Quill's ingest owns its column values, so the borrowed form is
     /// materialized here. This keeps the caller's streaming shape — it never
     /// has to clone message bodies just to hold a batch — while paying the
-    /// copy once, at the engine boundary.
+    /// copy once, at the engine boundary, per document as it is projected
+    /// (see [`project_cass_document_refs`]).
     ///
     /// # Errors
     ///
     /// Returns an error when admission or accumulation refuses the batch.
-    pub fn add_cass_document_refs(
-        &mut self,
-        documents: &[frankensearch::quill::cass::CassDocumentRef<'_>],
-    ) -> Result<()> {
+    pub fn add_cass_document_refs(&mut self, documents: &[CassDocumentRef<'_>]) -> Result<()> {
         if documents.is_empty() {
             return Ok(());
         }
-        let owned: Vec<QuillCassDocument> = documents
-            .iter()
-            .map(|document| QuillCassDocument {
-                agent: document.agent.to_owned(),
-                workspace: document.workspace.map(str::to_owned),
-                workspace_original: document.workspace_original.map(str::to_owned),
-                source_path: document.source_path.to_owned(),
-                msg_idx: document.msg_idx,
-                created_at: document.created_at,
-                title: document.title.map(str::to_owned),
-                content: document.content.to_owned(),
-                source_id: document.source_id.to_owned(),
-                origin_kind: document.origin_kind.to_owned(),
-                origin_host: document.origin_host.map(str::to_owned),
-                conversation_id: document.conversation_id,
-            })
-            .collect();
-        self.add_cass_documents(&owned)
+        self.index_projected_documents(&project_cass_document_refs(documents))
     }
 
     /// Upsert one batch of borrowed CASS documents under their stable
@@ -1295,43 +1514,40 @@ impl QuillCassIndex {
     ///
     /// Returns an error when admission, identity resolution, or accumulation
     /// refuses the batch.
-    pub fn upsert_cass_document_refs(
-        &mut self,
-        documents: &[frankensearch::quill::cass::CassDocumentRef<'_>],
-    ) -> Result<()> {
+    pub fn upsert_cass_document_refs(&mut self, documents: &[CassDocumentRef<'_>]) -> Result<()> {
         if documents.is_empty() {
             return Ok(());
         }
-        let owned: Vec<QuillCassDocument> = documents
-            .iter()
-            .map(|document| QuillCassDocument {
-                agent: document.agent.to_owned(),
-                workspace: document.workspace.map(str::to_owned),
-                workspace_original: document.workspace_original.map(str::to_owned),
-                source_path: document.source_path.to_owned(),
-                msg_idx: document.msg_idx,
-                created_at: document.created_at,
-                title: document.title.map(str::to_owned),
-                content: document.content.to_owned(),
-                source_id: document.source_id.to_owned(),
-                origin_kind: document.origin_kind.to_owned(),
-                origin_host: document.origin_host.map(str::to_owned),
-                conversation_id: document.conversation_id,
-            })
-            .collect();
-        self.upsert_cass_documents(&owned)
+        self.upsert_projected_documents(&project_cass_document_refs(documents))
     }
 
     /// Live segment count in the published snapshot.
     ///
-    /// Returns 0 when nothing is published yet, which is what the caller's
-    /// merge policy treats as "nothing to merge".
-    #[must_use]
-    pub fn segment_count(&self) -> usize {
-        self.reader()
-            .ok()
-            .and_then(|reader| reader.segment_count().ok())
-            .unwrap_or(0)
+    /// Reuses the writer's validated snapshot, so observing the count does
+    /// not re-open and hash every live segment. An empty published snapshot
+    /// has zero segments; an unreadable publication is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when neither the writer nor a fresh reader can prove
+    /// the published snapshot readable.
+    pub fn segment_count(&self) -> Result<usize> {
+        match self.index.snapshot() {
+            Ok(snapshot) => Ok(snapshot.segments().len()),
+            Err(error) => {
+                // As with doc_count, a failed publication can leave durable
+                // authority ahead of the process-local view. Keep the full
+                // reader admission for that exceptional reconciliation path.
+                tracing::debug!(
+                    error = %error,
+                    path = %self.directory.display(),
+                    "writer snapshot cannot vouch for the segment count; reopening a reader"
+                );
+                self.reader()?
+                    .segment_count()
+                    .map_err(|error| anyhow!("reading the Quill CASS segment count: {error}"))
+            }
+        }
     }
 
     /// Compact when the segment count and cooldown say it is worth doing.
@@ -1350,9 +1566,10 @@ impl QuillCassIndex {
     ///
     /// # Errors
     ///
-    /// Returns an error when a merge or compaction itself fails.
+    /// Returns an error when the publication cannot be read, or when a merge
+    /// or compaction fails.
     pub fn optimize_if_idle(&mut self, now_ms: i64) -> Result<bool> {
-        let segments = self.segment_count();
+        let segments = self.segment_count()?;
         if !self.merge_status(segments, now_ms).should_merge() {
             return Ok(false);
         }
@@ -1379,9 +1596,9 @@ impl QuillCassIndex {
     ///
     /// # Errors
     ///
-    /// Returns an error when the merge itself fails.
+    /// Returns an error when the publication cannot be read or the merge fails.
     pub fn fold_largest_small_run(&mut self, now_ms: i64) -> Result<bool> {
-        let segments = self.segment_count();
+        let segments = self.segment_count()?;
         if !self.merge_status(segments, now_ms).should_merge() {
             return Ok(false);
         }
@@ -1396,9 +1613,11 @@ impl QuillCassIndex {
         .max_by_key(Vec::len) else {
             return Ok(false);
         };
-        self.concat_merge_run(&run)?;
-        self.note_merged(now_ms);
-        Ok(true)
+        let merged = self.concat_merge_run(&run, 1)?;
+        if merged {
+            self.note_merged(now_ms);
+        }
+        Ok(merged)
     }
 
     /// Fold the published segments into as few as the merge-output byte cap
@@ -1421,6 +1640,9 @@ impl QuillCassIndex {
     /// about. Each run also holds at most [`MAX_FOLD_OUTPUT_DOCS`] documents,
     /// so a multi-million-message archive folds into several segments rather
     /// than one whose common-token posting lists no reader could open (#498).
+    /// The planned runs are disjoint, and several are built at once only
+    /// while that many fit in available memory ([`lexical_fold_concurrency`]);
+    /// they still publish one at a time in plan order.
     ///
     /// # Errors
     ///
@@ -1436,13 +1658,128 @@ impl QuillCassIndex {
     ///
     /// Returns an error when the merge or compaction fails.
     pub fn force_merge_with_output_cap(&mut self, max_output_bytes: u64) -> Result<()> {
-        let runs =
-            plan_capped_merge_runs(&self.published_segment_fold_profile()?, max_output_bytes);
-        for run in runs {
-            self.concat_merge_run(&run)?;
-        }
+        self.fold_capped_runs(
+            max_output_bytes,
+            usize::MAX,
+            lexical_fold_concurrency_override(),
+        )?;
         self.compact_tombstones()?;
         Ok(())
+    }
+
+    /// Test-only: the first `runs` publications of [`Self::force_merge`] and
+    /// nothing after, the state a process killed between two of them leaves.
+    #[cfg(test)]
+    pub(crate) fn force_merge_first_runs_for_test(&mut self, runs: usize) -> Result<()> {
+        self.fold_capped_runs(
+            lexical_merge_max_output_bytes(),
+            runs,
+            lexical_fold_concurrency_override(),
+        )
+    }
+
+    /// Publish the first `limit` runs of the capped fold plan, in plan order.
+    ///
+    /// The plan's runs are disjoint, so up to [`lexical_fold_concurrency`] of
+    /// them are built at once, where the one-run path built them one after
+    /// another. The engine still publishes them one at a time in plan order,
+    /// each exactly as its own `concat_merge` would, so a process stopped
+    /// mid-fold leaves the same published prefix of runs.
+    fn fold_capped_runs(
+        &mut self,
+        max_output_bytes: u64,
+        limit: usize,
+        concurrency_override: Option<NonZeroUsize>,
+    ) -> Result<()> {
+        let profile = self.published_segment_fold_profile()?;
+        let mut runs = plan_capped_merge_runs(&profile, max_output_bytes);
+        runs.truncate(limit);
+        let largest_run_bytes = largest_planned_fold_output_bytes(&profile, &runs);
+        let available_memory_bytes = crate::indexer::responsiveness::available_memory_bytes();
+        let concurrency = lexical_fold_concurrency(
+            runs.len(),
+            largest_run_bytes,
+            concurrency_override,
+            available_memory_bytes,
+        );
+        tracing::info!(
+            segments = profile.len(),
+            runs = runs.len(),
+            concurrency = concurrency.get(),
+            largest_run_bytes,
+            ?available_memory_bytes,
+            "planned the capped lexical fold"
+        );
+        let planned = plan_fold_publications(&profile, runs, unix_now_s());
+        self.publish_fold_runs(&planned, concurrency)
+    }
+
+    /// Publish `planned` in order, building up to `concurrency` runs at once.
+    fn publish_fold_runs(
+        &mut self,
+        planned: &[ConcatMergeRun],
+        concurrency: NonZeroUsize,
+    ) -> Result<()> {
+        if concurrency.get() == 1 || planned.len() < 2 {
+            for run in planned {
+                if !self.concat_merge_planned(run)? {
+                    self.fold_smaller_runs(run, planned, FoldRetry::Rebuild)?;
+                }
+            }
+            return Ok(());
+        }
+        let outcome = self.with_engine_liveness(|| {
+            drive(|cx| {
+                let index = &self.index;
+                async move { index.concat_merge_runs(&cx, planned, concurrency).await }
+            })
+        })?;
+        // Runs publish in plan order, so the published ones are a prefix: each
+        // is one unit of completed work, as in the one-run path. A published
+        // run's sources have left the manifest and its output has joined it.
+        let error = match outcome {
+            Ok(_) => {
+                for _ in planned {
+                    self.tick_heartbeat();
+                }
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        let live = self.published_segment_profile().with_context(|| {
+            format!("reading the Quill CASS publication after a failed concat merge: {error}")
+        })?;
+        let is_live = |segment_id: u64| live.iter().any(|(id, _)| *id == segment_id);
+        let published = planned
+            .iter()
+            .take_while(|run| {
+                is_live(run.output_segment_id)
+                    && !run.source_segment_ids.iter().copied().any(is_live)
+            })
+            .count();
+        for _ in 0..published {
+            self.tick_heartbeat();
+        }
+        let Some((failed, remaining)) = planned[published..].split_first() else {
+            return Err(anyhow!(
+                "confirming the published Quill CASS merges: {error}"
+            ));
+        };
+        if !matches!(
+            error,
+            QuillIndexError::Keeper(KeeperError::ConcatMerge {
+                source: ConcatMergeError::OutputTooLarge
+            })
+        ) {
+            return Err(anyhow!(
+                "concat-merging {} Quill CASS segments: {error}",
+                failed.source_segment_ids.len()
+            ));
+        }
+        self.fold_smaller_runs(failed, remaining, FoldRetry::Rebuild)?;
+        // Keep the already published prefix. The remaining runs are disjoint
+        // from every piece of the refused run and retain their output IDs.
+        self.publish_fold_runs(remaining, NonZeroUsize::MIN)
     }
 
     /// The fold profile of every published segment, in manifest (docid)
@@ -1511,8 +1848,12 @@ impl QuillCassIndex {
             if sub_runs.is_empty() {
                 break;
             }
+            let mut merged_this_pass = false;
             for sub_run in sub_runs {
-                self.concat_merge_run(&sub_run)?;
+                merged_this_pass |= self.concat_merge_run(&sub_run, usize::MAX)?;
+            }
+            if !merged_this_pass {
+                break;
             }
             merged_any = true;
         }
@@ -1522,13 +1863,84 @@ impl QuillCassIndex {
     /// Q1-preserving concat merge of one consecutive manifest run into a
     /// fresh segment. The output id is random and collision-checked against
     /// the live manifest, matching the engine's own id discipline.
-    fn concat_merge_run(&mut self, source_segment_ids: &[u64]) -> Result<()> {
+    fn concat_merge_run(&mut self, source_segment_ids: &[u64], limit: usize) -> Result<bool> {
         let output_segment_id = fresh_segment_id(&self.published_segment_profile()?);
-        let created_unix_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        self.with_engine_liveness(|| {
+        let run = ConcatMergeRun {
+            source_segment_ids: source_segment_ids.to_vec(),
+            output_segment_id,
+            created_unix_s: unix_now_s(),
+        };
+        if self.concat_merge_planned(&run)? {
+            return Ok(true);
+        }
+        self.fold_smaller_runs(&run, &[], FoldRetry::Incremental { limit })
+    }
+
+    /// Bisect only a run refused by the engine's pre-publication size check.
+    /// Each candidate is an uninterrupted slice of the original MANIFEST.
+    /// An unrepresentable pair stays live as two independently readable segments.
+    fn fold_smaller_runs(
+        &mut self,
+        refused: &ConcatMergeRun,
+        reserved: &[ConcatMergeRun],
+        retry: FoldRetry,
+    ) -> Result<bool> {
+        let ids = &refused.source_segment_ids;
+        if ids.len() <= 2 {
+            return Ok(false);
+        }
+        let profile = self.published_segment_profile()?;
+        let sources = profile
+            .iter()
+            .position(|&(id, _)| id == ids[0])
+            .and_then(|start| profile[start..].get(..ids.len()))
+            .filter(|sources| sources.iter().map(|&(id, _)| id).eq(ids.iter().copied()))
+            .context("refused Quill CASS merge sources are no longer consecutive")?;
+        // Reserve pending publication IDs as well as the live IDs. Sibling
+        // pieces can publish before later pieces or later planned runs.
+        let mut taken = profile.clone();
+        taken.extend(reserved.iter().map(|run| (run.output_segment_id, 0)));
+        let (left, right) = sources.split_at(sources.len().div_ceil(2));
+        let mut pending = vec![right, left];
+        let mut published = 0;
+        while let Some(mut part) = pending.pop() {
+            if part.len() < 2 {
+                continue;
+            }
+            if let FoldRetry::Incremental { .. } = retry {
+                // A balanced run can have unbalanced halves (#479).
+                // Retain the incremental policy's minimum 50% growth.
+                if let Some((offset, len)) = balanced_segment_subrun(part) {
+                    part = &part[offset..offset + len];
+                } else if part.len() != 2 || !comparable_merge_pair(part[0].1, part[1].1) {
+                    continue;
+                }
+            }
+            let output_segment_id = fresh_segment_id(&taken);
+            let child = ConcatMergeRun {
+                source_segment_ids: part.iter().map(|&(id, _)| id).collect(),
+                output_segment_id,
+                created_unix_s: refused.created_unix_s,
+            };
+            if self.concat_merge_planned(&child)? {
+                taken.push((output_segment_id, 0));
+                published += 1;
+                if matches!(retry, FoldRetry::Incremental { limit } if published >= limit) {
+                    break;
+                }
+            } else if part.len() > 2 {
+                let (left, right) = part.split_at(part.len().div_ceil(2));
+                pending.extend([right, left]);
+            }
+        }
+        Ok(published > 0)
+    }
+
+    /// Return false only for a typed, pre-publication output-layout refusal.
+    fn concat_merge_planned(&mut self, run: &ConcatMergeRun) -> Result<bool> {
+        let source_segment_ids = run.source_segment_ids.as_slice();
+        let (output_segment_id, created_unix_s) = (run.output_segment_id, run.created_unix_s);
+        let outcome = self.with_engine_liveness(|| {
             drive(|cx| {
                 let index = &self.index;
                 async move {
@@ -1537,17 +1949,20 @@ impl QuillCassIndex {
                         .await
                 }
             })
-        })
-        .map(|_| ())
-        .map_err(|error| {
-            anyhow!(
+        })?;
+        match outcome {
+            Ok(_) => {
+                self.tick_heartbeat();
+                Ok(true)
+            }
+            Err(QuillIndexError::Keeper(KeeperError::ConcatMerge {
+                source: ConcatMergeError::OutputTooLarge,
+            })) => Ok(false),
+            Err(error) => Err(anyhow!(
                 "concat-merging {} Quill CASS segments: {error}",
                 source_segment_ids.len()
-            )
-        })?;
-        // One merged run is one unit of completed work.
-        self.tick_heartbeat();
-        Ok(())
+            )),
+        }
     }
 
     /// Density-driven tombstone compaction; a no-op on an append-only index.
@@ -1562,7 +1977,7 @@ impl QuillCassIndex {
                             .await
                     }
                 })
-            })
+            })?
             .map(|report| report.changed())
             .map_err(|error| anyhow!("compacting the Quill CASS index: {error}"))?;
         self.tick_heartbeat();
@@ -1577,6 +1992,12 @@ impl QuillCassIndex {
     /// equivalent knob and nothing to relax. Retained as a no-op so the
     /// caller's bulk-load sequence keeps its shape.
     pub const fn configure_bulk_load_merge_policy(&self) {}
+}
+
+#[derive(Clone, Copy)]
+enum FoldRetry {
+    Rebuild,
+    Incremental { limit: usize },
 }
 
 /// Upper bound on bounded-merge passes per `optimize_if_idle` call. Each pass
@@ -1698,6 +2119,10 @@ fn balanced_segment_subrun(profile: &[(u64, u64)]) -> Option<(usize, usize)> {
     best
 }
 
+fn comparable_merge_pair(left: u64, right: u64) -> bool {
+    left.min(right) > 0 && u128::from(left.max(right)) <= 2 * u128::from(left.min(right))
+}
+
 /// A byte-cap split must retain geometric balance too: a balanced overall
 /// run can otherwise become an expensive large-plus-tiny prefix after capping.
 fn plan_capped_balanced_merge_runs(
@@ -1740,10 +2165,9 @@ fn plan_capped_balanced_merge_runs(
         for (pair, pair_folds) in run.windows(2).zip(run_folds.windows(2)) {
             let (left_id, left) = pair[0];
             let (right_id, right) = pair[1];
-            if left == 0 || right == 0 || used.contains(&left_id) || used.contains(&right_id) {
-                continue;
-            }
-            if u128::from(left.max(right)) <= 2 * u128::from(left.min(right))
+            if !used.contains(&left_id)
+                && !used.contains(&right_id)
+                && comparable_merge_pair(left, right)
                 && fold_fits(pair_folds, max_output_bytes)
             {
                 used.insert(left_id);
@@ -1772,9 +2196,50 @@ pub const CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES_DEFAULT: u64 = 1 << 30;
 /// (bytes; underscores allowed; `0`/unparsable keep the default).
 pub const CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES_ENV: &str = "CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES";
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the merge-output cap for folds planned on this thread, in
+    /// place of [`CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES_ENV`]. Setting the
+    /// process variable changes the cap for every test running beside the one
+    /// that set it, and the hull term of [`estimated_fold_output_bytes`] makes
+    /// even a 32 MiB cap split a fold of a handful of one-document sessions.
+    static LEXICAL_MERGE_MAX_OUTPUT_BYTES_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Restores this thread's previous test merge-output cap when dropped.
+#[cfg(test)]
+pub(crate) struct LexicalMergeCapTestGuard {
+    previous: Option<u64>,
+}
+
+#[cfg(test)]
+impl Drop for LexicalMergeCapTestGuard {
+    fn drop(&mut self) {
+        LEXICAL_MERGE_MAX_OUTPUT_BYTES_FOR_TEST.with(|cap| cap.set(self.previous));
+    }
+}
+
+/// Test-only: plan this thread's folds under `max_output_bytes` until the
+/// returned guard drops.
+#[cfg(test)]
+pub(crate) fn lexical_merge_max_output_bytes_for_test(
+    max_output_bytes: u64,
+) -> LexicalMergeCapTestGuard {
+    let previous =
+        LEXICAL_MERGE_MAX_OUTPUT_BYTES_FOR_TEST.with(|cap| cap.replace(Some(max_output_bytes)));
+    LexicalMergeCapTestGuard { previous }
+}
+
 /// The effective merge-output byte cap (GH #456).
 #[must_use]
 pub fn lexical_merge_max_output_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(max_output_bytes) =
+        LEXICAL_MERGE_MAX_OUTPUT_BYTES_FOR_TEST.with(std::cell::Cell::get)
+    {
+        return max_output_bytes;
+    }
     lexical_merge_max_output_bytes_from(
         dotenvy::var(CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES_ENV)
             .ok()
@@ -1933,14 +2398,131 @@ fn fresh_segment_id(profile: &[(u64, u64)]) -> u64 {
     }
 }
 
+/// Seconds since the Unix epoch for a merged segment's header (0 before it).
+fn unix_now_s() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Give each planned fold run its output identity: a random nonzero id absent
+/// from the live manifest and from every earlier run's output, and the
+/// header time. When a run publishes, the live manifest is the initial one
+/// minus earlier runs' sources plus their outputs, so its id is still free,
+/// as the one-run path's per-publication pick would be.
+fn plan_fold_publications(
+    profile: &[SegmentFoldProfile],
+    runs: Vec<Vec<u64>>,
+    created_unix_s: i64,
+) -> Vec<ConcatMergeRun> {
+    let mut taken: Vec<(u64, u64)> = profile
+        .iter()
+        .map(|segment| (segment.segment_id, 0))
+        .collect();
+    runs.into_iter()
+        .map(|source_segment_ids| {
+            let output_segment_id = fresh_segment_id(&taken);
+            taken.push((output_segment_id, 0));
+            ConcatMergeRun {
+                source_segment_ids,
+                output_segment_id,
+                created_unix_s,
+            }
+        })
+        .collect()
+}
+
+/// The largest [`estimated_fold_output_bytes`] among `runs`, each a
+/// consecutive slice of `profile` by segment id.
+fn largest_planned_fold_output_bytes(profile: &[SegmentFoldProfile], runs: &[Vec<u64>]) -> u64 {
+    runs.iter()
+        .filter_map(|run| {
+            let start = profile
+                .iter()
+                .position(|segment| Some(&segment.segment_id) == run.first())?;
+            profile
+                .get(start..start + run.len())
+                .map(estimated_fold_output_bytes)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Environment override for how many fold runs the end-of-rebuild fold
+/// builds at once (a positive integer; `0` or unparsable keeps the
+/// memory-bounded default of [`lexical_fold_concurrency`]; `1` folds one run
+/// at a time).
+pub const CASS_LEXICAL_FOLD_CONCURRENCY_ENV: &str = "CASS_LEXICAL_FOLD_CONCURRENCY";
+
+/// Resident bytes budgeted for one fold run in flight, per byte of its
+/// estimated output. A run holds its assembled output plus the section
+/// buffers it is built from. Measured on a CASS-shaped generation folded in
+/// 1 GiB runs, each run in flight added about 2.4 times its output to the
+/// anonymous peak (one at a time +2.5 GiB, four at once +9.5 GiB) and about
+/// 2.5 times to the resident high-water mark; 4 leaves room for allocator
+/// slack and the mapped source pages.
+const FOLD_RUN_RESIDENT_BYTES_PER_OUTPUT_BYTE: u64 = 4;
+
+/// The fold plans to occupy at most `1 / FOLD_MEMORY_SHARE_DIVISOR` of the
+/// memory available when it starts.
+const FOLD_MEMORY_SHARE_DIVISOR: u64 = 2;
+
+fn lexical_fold_concurrency_override() -> Option<NonZeroUsize> {
+    lexical_fold_concurrency_override_from(
+        dotenvy::var(CASS_LEXICAL_FOLD_CONCURRENCY_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn lexical_fold_concurrency_override_from(raw: Option<&str>) -> Option<NonZeroUsize> {
+    raw.map(|value| value.trim().replace('_', ""))
+        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(NonZeroUsize::new)
+}
+
+/// How many of `run_count` disjoint fold runs to build at once.
+///
+/// An override is honoured up to the run count. Otherwise every run in flight
+/// is budgeted at [`FOLD_RUN_RESIDENT_BYTES_PER_OUTPUT_BYTE`] times the
+/// largest run's estimated output, the runs in flight must fit in
+/// `1 / FOLD_MEMORY_SHARE_DIVISOR` of `available_memory_bytes`, and the
+/// engine's [`DEFAULT_CONCAT_MERGE_RUN_CONCURRENCY`] is the ceiling (the
+/// engine further caps it at the available parallelism). With unknown
+/// memory, or room for only one run, the fold runs one at a time as before.
+fn lexical_fold_concurrency(
+    run_count: usize,
+    largest_run_bytes: u64,
+    concurrency_override: Option<NonZeroUsize>,
+    available_memory_bytes: Option<u64>,
+) -> NonZeroUsize {
+    let runs = NonZeroUsize::new(run_count).unwrap_or(NonZeroUsize::MIN);
+    if let Some(requested) = concurrency_override {
+        return requested.min(runs);
+    }
+    let Some(available) = available_memory_bytes else {
+        return NonZeroUsize::MIN;
+    };
+    let per_run = largest_run_bytes
+        .saturating_mul(FOLD_RUN_RESIDENT_BYTES_PER_OUTPUT_BYTE)
+        .max(1);
+    let fit =
+        usize::try_from(available / FOLD_MEMORY_SHARE_DIVISOR / per_run).unwrap_or(usize::MAX);
+    NonZeroUsize::new(fit)
+        .unwrap_or(NonZeroUsize::MIN)
+        .min(DEFAULT_CONCAT_MERGE_RUN_CONCURRENCY)
+        .min(runs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Segments referenced by the published MANIFEST, read through the same
-    /// reader the merge policy consults.
+    /// validated snapshot the merge policy consults.
     fn published_segment_count(index: &QuillCassIndex) -> usize {
-        index.segment_count()
+        index.segment_count().expect("published segment count")
     }
 
     #[test]
@@ -1982,6 +2564,176 @@ mod tests {
             default.scribe_shard_budget_bytes
         );
         assert_eq!(config.query_fuel_budget, default.query_fuel_budget);
+        assert_eq!(config.max_ingest_shards, 1);
+        assert!(!config.deterministic_ingest);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct IncrementalIngestWitness {
+        high_watermark: u64,
+        segment_ranges: Vec<(u64, u64)>,
+        // External identity, global docid, and exact score bits, sorted by identity.
+        hits: Vec<(String, u32, u32)>,
+    }
+
+    /// Recreate ordinary incremental writer lifetimes inside an explicit Rayon
+    /// pool. Small batches take the engine's scalar route, which still rotates
+    /// between ingest shards unless CASS bounds the shard count.
+    fn incremental_ingest_witnesses(
+        directory: &Path,
+        workers: usize,
+        config: &QuillConfig,
+        sessions: std::ops::Range<u64>,
+    ) -> Vec<IncrementalIngestWitness> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .expect("incremental ingest pool");
+        pool.install(|| {
+            sessions
+                .map(|session| {
+                    let mut writer =
+                        QuillCassIndex::open_or_create_with_config(directory, config)
+                            .expect("open incremental writer");
+                    for batch in 0..3_u64 {
+                        let documents: Vec<_> = (0..2)
+                            .map(|offset| {
+                                sample(
+                                    "gh556",
+                                    session * 6 + batch * 2 + offset,
+                                    "gh556cohort dense append",
+                                )
+                            })
+                            .collect();
+                        if batch % 2 == 0 {
+                            writer.add_cass_documents(&documents).expect("owned append");
+                        } else {
+                            let borrowed: Vec<_> =
+                                documents.iter().map(QuillCassDocument::as_ref).collect();
+                            writer
+                                .add_cass_document_refs(&borrowed)
+                                .expect("borrowed append");
+                        }
+                    }
+                    writer.commit().expect("publish incremental session");
+                    drop(writer);
+
+                    // Check durable state through a fresh strict reader after
+                    // the writer has relinquished all allocation state.
+                    let reader = open_cass_reader(directory).expect("reopen durable reader");
+                    let parser =
+                        frankensearch::quill::query::CassQueryParser::new(CASS_SEMANTIC_SCHEMA)
+                            .expect("CASS parser");
+                    let query = parser.parse(
+                        "gh556cohort",
+                        &frankensearch::quill::query::CassQueryFilters::default(),
+                    );
+                    let expected = usize::try_from((session + 1) * 6).expect("fixture count");
+                    let page = search_paginated(&reader, &query.query, expected + 1, 0, true)
+                        .expect("query every appended document");
+                    assert_eq!(page.doc_count, expected);
+                    assert_eq!(page.total_count, Some(expected));
+                    assert_eq!(page.hits.len(), expected);
+                    let mut hits: Vec<_> = page
+                        .hits
+                        .into_iter()
+                        .map(|hit| (hit.document_id, hit.global_docid, hit.bm25_score.to_bits()))
+                        .collect();
+                    hits.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                    let manifest = frankensearch::quill::load_manifest_pair(directory)
+                        .expect("read published manifest")
+                        .manifest;
+                    IncrementalIngestWitness {
+                        high_watermark: manifest.docid_high_watermark,
+                        segment_ranges: manifest
+                            .segments
+                            .iter()
+                            .map(|segment| (segment.docid_lo, segment.docid_hi))
+                            .collect(),
+                        hits,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn gh556_incremental_docids_do_not_depend_on_cpu_count() {
+        let single = tempfile::tempdir().expect("one-worker index");
+        let multiple = tempfile::tempdir().expect("eight-worker index");
+        let control = tempfile::tempdir().expect("multi-shard control index");
+        let config = cass_quill_config();
+        let one_worker = incremental_ingest_witnesses(single.path(), 1, &config, 0..4);
+        let eight_workers = incremental_ingest_witnesses(multiple.path(), 8, &config, 0..4);
+        assert_eq!(
+            eight_workers, one_worker,
+            "CPU count must not change durable ranges, identities, docids or scores"
+        );
+        for (session, witness) in one_worker.iter().enumerate() {
+            let expected = u64::try_from((session + 1) * 6).expect("fixture count");
+            assert_eq!(witness.high_watermark, expected);
+            let mut next = 0;
+            for &(lo, hi) in &witness.segment_ranges {
+                assert_eq!(lo, next, "incremental sessions must leave no lease holes");
+                next = hi;
+            }
+            assert_eq!(next, expected);
+        }
+
+        // Keep the reported failure mode live in the same test: restore only
+        // the prior CPU-derived shard cap, using the same documents and opens.
+        let incumbent = QuillConfig {
+            max_ingest_shards: QuillConfig::default().max_ingest_shards,
+            ..config
+        };
+        let holes = incremental_ingest_witnesses(control.path(), 8, &incumbent, 0..4);
+        for (old, fixed) in holes.iter().zip(&one_worker) {
+            assert!(
+                old.high_watermark > fixed.high_watermark,
+                "control must reproduce unused doc-id lease tails"
+            );
+            assert_eq!(
+                old.hits.iter().map(|hit| (&hit.0, hit.2)).collect::<Vec<_>>(),
+                fixed
+                    .hits
+                    .iter()
+                    .map(|hit| (&hit.0, hit.2))
+                    .collect::<Vec<_>>(),
+                "allocation policy must preserve document identities and exact scores"
+            );
+        }
+    }
+
+    #[test]
+    fn gh556_reopening_a_sparse_index_does_not_burn_more_lease_tails() {
+        let directory = tempfile::tempdir().expect("existing sparse index");
+        let config = cass_quill_config();
+        let incumbent = QuillConfig {
+            max_ingest_shards: QuillConfig::default().max_ingest_shards,
+            ..config.clone()
+        };
+        let history = incremental_ingest_witnesses(directory.path(), 8, &incumbent, 0..2);
+        let before = history.last().expect("published sparse history");
+        assert!(before.high_watermark > 12, "control must contain lease holes");
+
+        let appended = incremental_ingest_witnesses(directory.path(), 8, &config, 2..4);
+        for (session, after) in appended.iter().enumerate() {
+            let added = u64::try_from((session + 1) * 6).expect("fixture count");
+            assert_eq!(
+                after.high_watermark,
+                before.high_watermark + added,
+                "a reopened existing index allocates exactly its new documents"
+            );
+            for (identity, global_docid, _) in &before.hits {
+                assert!(
+                    after
+                        .hits
+                        .iter()
+                        .any(|hit| &hit.0 == identity && hit.1 == *global_docid),
+                    "changing ingest policy must preserve existing document {identity}"
+                );
+            }
+        }
     }
 
     /// Segments and documents published after `commits` single-document
@@ -2085,7 +2837,7 @@ mod tests {
             if run_docs >= LARGE_SEGMENT_DOCS {
                 if run.len() > 1 {
                     index
-                        .concat_merge_run(&run)
+                        .concat_merge_run(&run, usize::MAX)
                         .expect("fold into one large segment");
                 }
                 run.clear();
@@ -2147,7 +2899,7 @@ mod tests {
             .expect("a CASS commit never runs the engine tier merge");
         let total = index.doc_count().expect("doc count");
         assert!(total > MAX_FOLD_OUTPUT_DOCS);
-        let before = index.segment_count();
+        let before = index.segment_count().expect("segment count before folding");
         index
             .force_merge_with_output_cap(u64::MAX)
             .expect("the fold is planned within the posting limit");
@@ -2380,6 +3132,410 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fold_concurrency_override_parses_positive_integers_only() {
+        assert_eq!(lexical_fold_concurrency_override_from(None), None);
+        assert_eq!(lexical_fold_concurrency_override_from(Some("")), None);
+        assert_eq!(lexical_fold_concurrency_override_from(Some("0")), None);
+        assert_eq!(lexical_fold_concurrency_override_from(Some("-2")), None);
+        assert_eq!(lexical_fold_concurrency_override_from(Some("many")), None);
+        assert_eq!(
+            lexical_fold_concurrency_override_from(Some(" 3 ")),
+            NonZeroUsize::new(3)
+        );
+        assert_eq!(
+            lexical_fold_concurrency_override_from(Some("1_0")),
+            NonZeroUsize::new(10)
+        );
+    }
+
+    /// Every run in flight is budgeted at the per-output-byte factor; the
+    /// runs in flight fit in the available-memory share, never exceed the
+    /// engine default or the run count, and an override wins.
+    #[test]
+    fn fold_concurrency_is_bounded_by_memory_runs_and_the_engine_default() {
+        let n = |value: usize| NonZeroUsize::new(value).expect("nonzero");
+        let gib = 1_u64 << 30;
+        let per_run = gib * FOLD_RUN_RESIDENT_BYTES_PER_OUTPUT_BYTE;
+        let share = FOLD_MEMORY_SHARE_DIVISOR;
+        // Nothing to overlap, or no memory reading: one run at a time.
+        assert_eq!(lexical_fold_concurrency(0, gib, None, Some(u64::MAX)), n(1));
+        assert_eq!(lexical_fold_concurrency(1, gib, None, Some(u64::MAX)), n(1));
+        assert_eq!(lexical_fold_concurrency(8, gib, None, None), n(1));
+        // The runs in flight fit in the share of available memory.
+        assert_eq!(
+            lexical_fold_concurrency(8, gib, None, Some(share * per_run * 2 - 1)),
+            n(1)
+        );
+        assert_eq!(
+            lexical_fold_concurrency(8, gib, None, Some(share * per_run * 2)),
+            n(2)
+        );
+        assert_eq!(
+            lexical_fold_concurrency(8, gib, None, Some(share * per_run * 3)),
+            n(3)
+        );
+        assert_eq!(
+            lexical_fold_concurrency(8, gib / 4, None, Some(share * per_run)),
+            n(4),
+            "smaller runs fit more at once"
+        );
+        // The engine default is the ceiling, and the run count bounds it.
+        assert_eq!(
+            lexical_fold_concurrency(8, gib, None, Some(u64::MAX)),
+            DEFAULT_CONCAT_MERGE_RUN_CONCURRENCY
+        );
+        assert_eq!(lexical_fold_concurrency(3, gib, None, Some(u64::MAX)), n(3));
+        assert_eq!(lexical_fold_concurrency(2, 0, None, Some(1)), n(1));
+        assert_eq!(lexical_fold_concurrency(2, 0, None, Some(u64::MAX)), n(2));
+        // An override is honoured up to the run count, whatever the memory.
+        assert_eq!(lexical_fold_concurrency(8, gib, Some(n(6)), None), n(6));
+        assert_eq!(lexical_fold_concurrency(3, gib, Some(n(6)), Some(0)), n(3));
+        assert_eq!(
+            lexical_fold_concurrency(8, gib, Some(n(1)), Some(u64::MAX)),
+            n(1)
+        );
+    }
+
+    /// Copy a closed index directory tree.
+    fn copy_index_tree(from: &Path, to: &Path) {
+        for entry in std::fs::read_dir(from).expect("read index directory") {
+            let entry = entry.expect("index directory entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("entry type").is_dir() {
+                std::fs::create_dir_all(&target).expect("create directory");
+                copy_index_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).expect("copy index file");
+            }
+        }
+    }
+
+    /// Two byte-identical copies of a closed, single-shard generation of
+    /// `segments` committed segments of uneven content.
+    fn copied_fold_fixtures(segments: u64) -> (tempfile::TempDir, tempfile::TempDir) {
+        let first = tempfile::tempdir().expect("fold fixture directory");
+        {
+            let config = QuillConfig {
+                deterministic_ingest: true,
+                ..cass_quill_config()
+            };
+            let mut index = QuillCassIndex::open_or_create_with_config(first.path(), &config)
+                .expect("open fold fixture");
+            for segment in 0..segments {
+                let batch: Vec<_> = (0..6 + segment % 3)
+                    .map(|msg_idx| {
+                        sample(
+                            &format!("fold-{segment}"),
+                            msg_idx,
+                            &format!("fold token{} wave{} message", msg_idx % 5, segment % 4),
+                        )
+                    })
+                    .collect();
+                index.add_cass_documents(&batch).expect("index fold batch");
+                index.commit().expect("commit fold batch");
+            }
+        }
+        let second = tempfile::tempdir().expect("fold fixture copy");
+        copy_index_tree(first.path(), second.path());
+        (first, second)
+    }
+
+    fn manifest_segments(index: &QuillCassIndex) -> Vec<frankensearch::quill::ManifestSegment> {
+        index
+            .index
+            .snapshot()
+            .expect("snapshot")
+            .segments()
+            .iter()
+            .map(|segment| segment.manifest().clone())
+            .collect()
+    }
+
+    fn fixed_fold_run(sources: &[u64], output_segment_id: u64) -> ConcatMergeRun {
+        ConcatMergeRun {
+            source_segment_ids: sources.to_vec(),
+            output_segment_id,
+            created_unix_s: 1_700_000_000,
+        }
+    }
+
+    const FOLD_QUERIES: [&str; 5] = ["fold", "token3", "wave1 message", "token*", "fold-7"];
+
+    /// Publish a large allocated-ID gap without creating a large segment.
+    /// Every input remains dense. Only a concat crossing the gap would need
+    /// multi-GiB dense metadata, so Quill's real size check refuses it.
+    fn gh556_sparse_fold_fixture() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("sparse fold directory");
+        for half in 0..2 {
+            if half == 1 {
+                let path = directory.path();
+                drive(|cx| async move {
+                    let mut keeper =
+                        KeeperSnapshot::open_writer(&cx, path, CASS_SEMANTIC_SCHEMA).await?;
+                    let mut next = keeper.snapshot()?.next_manifest()?;
+                    next.docid_high_watermark = 1 << 29;
+                    keeper
+                        .publish_with_intent(
+                            &cx,
+                            &next,
+                            frankensearch::quill::PublishIntent::PreserveLiveDocuments,
+                        )
+                        .await?;
+                    Ok::<(), KeeperError>(())
+                })
+                .expect("drive fixture publication")
+                .expect("publish reserved document IDs");
+            }
+            let mut index =
+                QuillCassIndex::open_or_create(directory.path()).expect("open fixture writer");
+            for offset in 0..4 {
+                index
+                    .add_cass_documents(&[sample("sparse", 4 * half + offset, "fold sparse")])
+                    .expect("append searchable document");
+                index.commit().expect("publish dense segment");
+            }
+        }
+        directory
+    }
+
+    #[test]
+    fn gh556_oversized_fold_keeps_published_prefix_and_finishes_remaining_runs() {
+        for concurrency in [NonZeroUsize::MIN, NonZeroUsize::new(3).expect("nonzero")] {
+            let directory = gh556_sparse_fold_fixture();
+            let mut index = QuillCassIndex::open_or_create(directory.path()).expect("reopen");
+            let before = manifest_segments(&index);
+            assert_eq!(before.len(), 8);
+            assert!(before[4].docid_lo >= 1 << 29);
+            let ids: Vec<_> = before.iter().map(|segment| segment.segment_id).collect();
+            let planned = [
+                fixed_fold_run(&ids[..2], 0xF01D_0101),
+                fixed_fold_run(&ids[2..6], 0xF01D_0102),
+                fixed_fold_run(&ids[6..], 0xF01D_0103),
+            ];
+            let hits = |index: &QuillCassIndex| {
+                generation_witness(index, &["fold"])
+                    .into_iter()
+                    .filter(|line| !line.starts_with("segment "))
+                    .collect::<Vec<_>>()
+            };
+            let expected = hits(&index);
+            assert!(!index.concat_merge_planned(&planned[1]).expect("size check"));
+            assert_eq!(manifest_segments(&index), before, "refusal must not publish");
+            index
+                .publish_fold_runs(&planned, concurrency)
+                .expect("fold both sides of the refused run and its neighbors");
+            let after = manifest_segments(&index);
+            assert_eq!(after.len(), 4);
+            assert_eq!(after[0].segment_id, planned[0].output_segment_id);
+            assert_eq!(after[3].segment_id, planned[2].output_segment_id);
+            for (merged, sources) in after.iter().zip(before.chunks_exact(2)) {
+                assert_eq!(merged.docid_lo, sources[0].docid_lo);
+                assert_eq!(merged.docid_hi, sources[1].docid_hi);
+                assert_eq!(merged.doc_count, 2);
+            }
+            // The irreducible two-segment refusal is a no-op, without a
+            // phantom publication or a retry against the same pair.
+            let across = [after[1].segment_id, after[2].segment_id];
+            assert!(
+                !index
+                    .concat_merge_run(&across, usize::MAX)
+                    .expect("leave pair")
+            );
+            assert_eq!(manifest_segments(&index), after);
+            drop(index);
+            let mut reopened = QuillCassIndex::open_or_create(directory.path()).expect("reopen");
+            assert_eq!(hits(&reopened), expected, "ranks, identities and counts");
+            reopened
+                .add_cass_documents(&[sample("sparse", 8, "next append")])
+                .expect("append after bounded fold");
+            reopened.commit().expect("publish later document");
+            assert_eq!(reopened.doc_count().expect("count later document"), 9);
+        }
+    }
+
+    #[test]
+    fn gh556_mid_ingest_fold_publishes_at_most_one_smaller_run() {
+        let directory = gh556_sparse_fold_fixture();
+        let mut index = QuillCassIndex::open_or_create(directory.path()).expect("reopen");
+        let _cap = lexical_merge_max_output_bytes_for_test(u64::MAX);
+        assert!(
+            index
+                .fold_largest_small_run(i64::MAX)
+                .expect("bounded fold")
+        );
+        let after = manifest_segments(&index);
+        assert_eq!(after.len(), 5);
+        assert_eq!(after[0].doc_count, 4);
+        assert!(after[1..].iter().all(|segment| segment.doc_count == 1));
+    }
+
+    /// Under the same output identities, the concurrent fold publishes the
+    /// serial fold's segments byte for byte (same `file_xxh3`, length, docid
+    /// range, seal sequence) in plan order, and a stop after any prefix of
+    /// runs leaves the serial fold's state.
+    #[test]
+    fn concurrent_fold_publishes_the_serial_folds_bytes_in_plan_order() {
+        let (serial_dir, concurrent_dir) = copied_fold_fixtures(12);
+        let mut serial = QuillCassIndex::open_or_create(serial_dir.path()).expect("open serial");
+        let mut concurrent =
+            QuillCassIndex::open_or_create(concurrent_dir.path()).expect("open concurrent");
+        let before = manifest_segments(&serial);
+        assert_eq!(before, manifest_segments(&concurrent), "copies start equal");
+        let ids: Vec<u64> = before.iter().map(|segment| segment.segment_id).collect();
+        assert_eq!(ids.len(), 12);
+        let outputs = [0xF01D_0001_u64, 0xF01D_0002, 0xF01D_0003, 0xF01D_0004];
+        assert!(outputs.iter().all(|output| !ids.contains(output)));
+        // Disjoint consecutive runs of uneven length; segment 5 stays alone.
+        let planned = [
+            fixed_fold_run(&ids[0..2], outputs[0]),
+            fixed_fold_run(&ids[2..5], outputs[1]),
+            fixed_fold_run(&ids[6..8], outputs[2]),
+            fixed_fold_run(&ids[8..12], outputs[3]),
+        ];
+        let four = NonZeroUsize::new(4).expect("nonzero");
+
+        serial
+            .publish_fold_runs(&planned[..2], NonZeroUsize::MIN)
+            .expect("serial prefix");
+        concurrent
+            .publish_fold_runs(&planned[..2], four)
+            .expect("concurrent prefix");
+        assert_eq!(
+            manifest_segments(&serial),
+            manifest_segments(&concurrent),
+            "a stop after two runs leaves the same published prefix"
+        );
+
+        serial
+            .publish_fold_runs(&planned[2..], NonZeroUsize::MIN)
+            .expect("serial rest");
+        concurrent
+            .publish_fold_runs(&planned[2..], four)
+            .expect("concurrent rest");
+        let folded = manifest_segments(&serial);
+        assert_eq!(folded, manifest_segments(&concurrent));
+        assert_eq!(
+            folded
+                .iter()
+                .map(|segment| segment.segment_id)
+                .collect::<Vec<_>>(),
+            vec![outputs[0], outputs[1], ids[5], outputs[2], outputs[3]],
+            "outputs replace their runs in manifest order"
+        );
+        assert!(
+            folded
+                .windows(2)
+                .all(|pair| pair[0].docid_hi <= pair[1].docid_lo),
+            "{folded:?}"
+        );
+        assert_eq!(
+            generation_witness(&serial, &FOLD_QUERIES),
+            generation_witness(&concurrent, &FOLD_QUERIES)
+        );
+        let expected_docs: u64 = (0..12).map(|segment| 6 + segment % 3).sum();
+        assert_eq!(serial.doc_count().expect("doc count"), expected_docs);
+        assert_eq!(concurrent.doc_count().expect("doc count"), expected_docs);
+    }
+
+    /// A run that cannot publish fails the concurrent fold with the serial
+    /// fold's error, naming that run, after the same earlier runs published.
+    #[test]
+    fn concurrent_fold_fails_where_the_serial_fold_fails_and_keeps_its_prefix() {
+        let (serial_dir, concurrent_dir) = copied_fold_fixtures(10);
+        let mut serial = QuillCassIndex::open_or_create(serial_dir.path()).expect("open serial");
+        let mut concurrent =
+            QuillCassIndex::open_or_create(concurrent_dir.path()).expect("open concurrent");
+        let ids: Vec<u64> = manifest_segments(&serial)
+            .iter()
+            .map(|segment| segment.segment_id)
+            .collect();
+        // The second run's output id is still live (a source of the third).
+        let planned = [
+            fixed_fold_run(&ids[0..2], 0xF01D_0011),
+            fixed_fold_run(&ids[2..5], ids[6]),
+            fixed_fold_run(&ids[5..9], 0xF01D_0013),
+        ];
+        let serial_error = format!(
+            "{:#}",
+            serial
+                .publish_fold_runs(&planned, NonZeroUsize::MIN)
+                .expect_err("serial fold must refuse a live output id")
+        );
+        let concurrent_error = format!(
+            "{:#}",
+            concurrent
+                .publish_fold_runs(&planned, NonZeroUsize::new(4).expect("nonzero"))
+                .expect_err("concurrent fold must refuse a live output id")
+        );
+        assert_eq!(concurrent_error, serial_error);
+        assert!(
+            serial_error.starts_with("concat-merging 3 Quill CASS segments: "),
+            "{serial_error}"
+        );
+        let after = manifest_segments(&concurrent);
+        assert_eq!(after, manifest_segments(&serial));
+        assert_eq!(after.len(), 9, "only the first run published");
+        assert_eq!(after[0].segment_id, 0xF01D_0011);
+        assert_eq!(
+            generation_witness(&serial, &FOLD_QUERIES),
+            generation_witness(&concurrent, &FOLD_QUERIES)
+        );
+    }
+
+    /// The production capped fold, concurrent and one run at a time, folds
+    /// the same plan into the same generation: segment layout, seal order,
+    /// live count, and ranked answers with score bits. Only the randomly
+    /// drawn output ids (random in the serial fold as well) differ.
+    #[test]
+    fn concurrent_capped_fold_folds_the_serial_plan_into_the_same_generation() {
+        let (serial_dir, concurrent_dir) = copied_fold_fixtures(12);
+        let mut serial = QuillCassIndex::open_or_create(serial_dir.path()).expect("open serial");
+        let mut concurrent =
+            QuillCassIndex::open_or_create(concurrent_dir.path()).expect("open concurrent");
+        let before = serial
+            .published_segment_fold_profile()
+            .expect("fold profile");
+        let cap = estimated_fold_output_bytes(&before[..3]);
+        let planned = plan_capped_merge_runs(&before, cap);
+        assert!(planned.len() >= 3, "several runs to overlap: {planned:?}");
+        let folded_away: usize = planned.iter().map(|run| run.len() - 1).sum();
+
+        serial
+            .fold_capped_runs(cap, usize::MAX, NonZeroUsize::new(1))
+            .expect("serial capped fold");
+        concurrent
+            .fold_capped_runs(cap, usize::MAX, NonZeroUsize::new(4))
+            .expect("concurrent capped fold");
+        let layout = |index: &QuillCassIndex| {
+            manifest_segments(index)
+                .into_iter()
+                .map(|segment| {
+                    (
+                        segment.seal_seq,
+                        segment.docid_lo,
+                        segment.docid_hi,
+                        segment.doc_count,
+                        segment.tombstones,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(layout(&serial), layout(&concurrent));
+        assert_eq!(layout(&serial).len(), before.len() - folded_away);
+        assert_eq!(
+            generation_witness(&serial, &FOLD_QUERIES),
+            generation_witness(&concurrent, &FOLD_QUERIES)
+        );
+        let input_ids: Vec<u64> = before.iter().map(|segment| segment.segment_id).collect();
+        let new_ids: Vec<u64> = manifest_segments(&concurrent)
+            .iter()
+            .map(|segment| segment.segment_id)
+            .filter(|id| !input_ids.contains(id))
+            .collect();
+        assert_eq!(new_ids.len(), planned.len(), "one fresh id per run");
+    }
+
     // GH #446: the sampler's decision core — first sample is a baseline, then
     // footprint growth OR a real CPU advance counts as engine work; a frozen
     // engine (nothing written, no CPU) never ticks.
@@ -2453,6 +3609,25 @@ mod tests {
         );
     }
 
+    /// Dropping a probe ends its sampler at once. It used to sleep out the
+    /// rest of a whole sample interval first, which put a one-second floor
+    /// on every storage open and Quill index drop: an empty `cass index`
+    /// took 2.4 s, all of it in two such waits.
+    #[test]
+    fn dropping_a_liveness_probe_does_not_wait_out_the_sample_interval() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let probe = EngineLivenessProbe::spawn(vec![tmp.path().to_path_buf()], Arc::new(|| {}));
+        // Let the sampler enter its wait.
+        std::thread::sleep(Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        drop(probe);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < ENGINE_LIVENESS_SAMPLE_INTERVAL / 2,
+            "dropping the probe took {elapsed:?}"
+        );
+    }
+
     #[test]
     fn engine_liveness_sample_reads_real_footprint_and_cpu() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -2483,6 +3658,27 @@ mod tests {
                 "getrusage must work on unix"
             );
         }
+    }
+
+    #[test]
+    fn quill_reader_validation_ticks_the_installed_heartbeat() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut index = QuillCassIndex::open_or_create(tmp.path()).expect("open");
+        index
+            .add_cass_documents(&[sample("s1", 0, "verified reader work")])
+            .expect("accumulate");
+        index.commit().expect("commit");
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Arc::clone(&ticks);
+        index.set_heartbeat(Some(Arc::new(move || {
+            sink.fetch_add(1, Ordering::Relaxed);
+        })));
+        index.reader().expect("validated reader");
+        assert!(ticks.load(Ordering::Relaxed) > 0);
+        index.set_heartbeat(None);
+        let before = ticks.load(Ordering::Relaxed);
+        index.reader().expect("read without heartbeat");
+        assert_eq!(ticks.load(Ordering::Relaxed), before);
     }
 
     /// Real sink work must reach the heartbeat: accumulate and commit each
@@ -2542,6 +3738,139 @@ mod tests {
         }
     }
 
+    /// A batch varied in every column the projection reads: absent optional
+    /// fields, non-ASCII words, content past the edge-ngram prefix and preview
+    /// caps, and empty content.
+    fn projection_batch(len: u64) -> Vec<QuillCassDocument> {
+        (0..len)
+            .map(|msg_idx| {
+                let mut document = sample(&format!("source-{}", msg_idx % 7), msg_idx, "");
+                document.content = match msg_idx % 5 {
+                    0 => String::new(),
+                    1 => "naïve café — 東京 🦀 rust-lang ".repeat(1 + (msg_idx % 3) as usize),
+                    2 => format!("token{msg_idx} longwordprefixcapture ").repeat(300),
+                    3 => format!("short message {msg_idx}"),
+                    _ => format!("error: test {msg_idx} failed in function import TODO"),
+                };
+                if msg_idx % 3 == 0 {
+                    document.title = None;
+                }
+                if msg_idx % 4 == 0 {
+                    document.workspace = None;
+                    document.workspace_original = None;
+                }
+                if msg_idx % 6 == 0 {
+                    document.origin_host = Some(format!("host-{}", msg_idx % 2));
+                }
+                document.conversation_id = (msg_idx % 11 != 0).then_some((msg_idx / 10) as i64);
+                document.created_at = (msg_idx % 13 != 0).then_some(1_700_000_000 + msg_idx as i64);
+                document
+            })
+            .collect()
+    }
+
+    /// Projecting on the rayon pool must hand the engine exactly the serial
+    /// projection, document for document and in input order, from both the
+    /// owned and the borrowed entry points.
+    #[test]
+    fn pooled_projection_matches_the_serial_projection_in_input_order() {
+        let documents = projection_batch(1_500);
+        let serial: Vec<SchemaDocument> = documents
+            .iter()
+            .map(legacy_v9::to_schema_document)
+            .collect();
+        let refs: Vec<CassDocumentRef<'_>> =
+            documents.iter().map(QuillCassDocument::as_ref).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("projection pool");
+        let (owned, borrowed) = pool.install(|| {
+            (
+                project_cass_documents(&documents),
+                project_cass_document_refs(&refs),
+            )
+        });
+        assert_eq!(owned, serial, "owned batch");
+        assert_eq!(borrowed, serial, "borrowed batch");
+        set_serial_projection_for_ab(true);
+        let incumbent = project_cass_document_refs(&refs);
+        set_serial_projection_for_ab(false);
+        assert_eq!(incumbent, serial, "the A/B incumbent arm");
+        assert!(project_cass_document_refs(&[]).is_empty());
+        assert!(project_cass_documents(&[]).is_empty());
+    }
+
+    /// Segment layout, live count, and ranked hits (score bits, global docid,
+    /// document id) of one committed generation.
+    fn generation_witness(index: &QuillCassIndex, queries: &[&str]) -> Vec<String> {
+        let mut witness: Vec<String> = index
+            .published_segment_fold_profile()
+            .expect("segment profile")
+            .iter()
+            .map(|segment| {
+                format!(
+                    "segment {}..{} docs {}",
+                    segment.docid_lo, segment.docid_hi, segment.doc_count
+                )
+            })
+            .collect();
+        witness.push(format!("live {}", index.doc_count().expect("doc count")));
+        let reader = index.reader().expect("reader");
+        let parser = frankensearch::quill::query::CassQueryParser::new(CASS_SEMANTIC_SCHEMA)
+            .expect("CASS query parser");
+        for query in queries {
+            let parsed = parser.parse(
+                query,
+                &frankensearch::quill::query::CassQueryFilters::default(),
+            );
+            let page = search_paginated(&reader, &parsed.query, 500, 0, true).expect("search");
+            witness.push(format!("{query:?} total {:?}", page.total_count));
+            witness.extend(page.hits.iter().map(|hit| {
+                format!(
+                    "{:08x} {} {}",
+                    hit.bm25_score.to_bits(),
+                    hit.global_docid,
+                    hit.document_id
+                )
+            }));
+        }
+        witness
+    }
+
+    /// The pooled projection must build the same generation as the serial
+    /// one through the add and the upsert entry points.
+    #[test]
+    fn pooled_projection_indexes_the_same_generation_as_the_serial_projection() {
+        let documents = projection_batch(600);
+        let refs: Vec<CassDocumentRef<'_>> =
+            documents.iter().map(QuillCassDocument::as_ref).collect();
+        let queries = ["error", "token5*", "café", "東京", "short message", "rust"];
+        let build = |serial: bool| {
+            set_serial_projection_for_ab(serial);
+            let directory = tempfile::tempdir().expect("bridge index directory");
+            let mut index =
+                QuillCassIndex::open_or_create(directory.path()).expect("open or create");
+            for batch in refs.chunks(128) {
+                index.add_cass_document_refs(batch).expect("add batch");
+            }
+            index.commit().expect("commit adds");
+            let added = generation_witness(&index, &queries);
+            index
+                .upsert_cass_document_refs(&refs[100..300])
+                .expect("upsert batch");
+            index.commit().expect("commit upserts");
+            let upserted = generation_witness(&index, &queries);
+            set_serial_projection_for_ab(false);
+            (added, upserted)
+        };
+        let incumbent = build(true);
+        let candidate = build(false);
+        assert!(incumbent.0.len() > queries.len() + 2, "{:?}", incumbent.0);
+        assert_eq!(candidate.0, incumbent.0, "added generation");
+        assert_eq!(candidate.1, incumbent.1, "upserted generation");
+    }
+
     /// The bridge must drive a full write/commit/read cycle from sync code.
     ///
     /// This is the claim the whole module exists to support: cass's
@@ -2561,6 +3890,200 @@ mod tests {
         assert_eq!(index.doc_count().expect("doc count"), 2);
     }
 
+    /// Counting documents on a writer reads its verified snapshot. A reader
+    /// open re-hashes every segment, so a no-op `cass index` that asked for
+    /// the count several times read the whole lexical index each time.
+    #[test]
+    fn writer_doc_count_tracks_commits_without_opening_a_reader() {
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let mut index = QuillCassIndex::open_or_create(directory.path()).expect("open or create");
+        index
+            .add_cass_documents(&[sample("alpha", 0, "first published document")])
+            .expect("index one document");
+        index.commit().expect("commit");
+        let opens = reader_open_count();
+        assert_eq!(index.doc_count().expect("doc count"), 1);
+        index
+            .add_cass_documents(&[sample("beta", 1, "second published document")])
+            .expect("index another document");
+        assert_eq!(
+            index.doc_count().expect("doc count before commit"),
+            1,
+            "an uncommitted document is not published"
+        );
+        index.commit().expect("commit");
+        assert_eq!(index.doc_count().expect("doc count"), 2);
+        assert_eq!(reader_open_count(), opens, "doc_count opened a reader");
+        // A fresh reader agrees with the writer's count.
+        assert_eq!(
+            index.reader().expect("reader").doc_count().expect("count"),
+            2
+        );
+    }
+
+    /// GH #539: merge-policy and progress observations must not admit a new
+    /// reader (and hash the whole archive) after every incremental commit.
+    #[test]
+    fn writer_segment_count_tracks_commits_without_opening_a_reader() {
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let mut index = QuillCassIndex::open_or_create(directory.path()).expect("open or create");
+        let opens = reader_open_count();
+        assert_eq!(index.segment_count().expect("empty segment count"), 0);
+        assert_eq!(index.doc_count().expect("empty document count"), 0);
+
+        for batch in 0..3_u64 {
+            index
+                .add_cass_documents(&[sample(
+                    &format!("batch-{batch}"),
+                    0,
+                    "a committed segment count fixture",
+                )])
+                .expect("index one document");
+            assert_eq!(
+                index.segment_count().expect("count before commit"),
+                usize::try_from(batch).expect("small count"),
+                "uncommitted documents do not add a published segment"
+            );
+            assert_eq!(index.doc_count().expect("count before commit"), batch);
+            index.commit().expect("commit batch");
+            for _ in 0..3 {
+                assert_eq!(
+                    index.segment_count().expect("count after commit"),
+                    usize::try_from(batch + 1).expect("small count")
+                );
+                assert_eq!(index.doc_count().expect("count after commit"), batch + 1);
+            }
+            index.commit().expect("no-op commit");
+            assert_eq!(
+                index.segment_count().expect("count after no-op commit"),
+                usize::try_from(batch + 1).expect("small count"),
+                "a no-op commit does not add a segment"
+            );
+        }
+        assert_eq!(
+            reader_open_count(),
+            opens,
+            "observing committed counts opened a reader"
+        );
+        let reader = index.reader().expect("independent reader");
+        assert_eq!(reader.segment_count().expect("reader segment count"), 3);
+        assert_eq!(reader.doc_count().expect("reader document count"), 3);
+    }
+
+    #[test]
+    fn writer_segment_count_tracks_merge_and_deletion_without_opening_a_reader() {
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let mut index = QuillCassIndex::open_or_create(directory.path()).expect("open or create");
+        for batch in 0..5_u64 {
+            index
+                .add_cass_documents(&[sample(
+                    &format!("batch-{batch}"),
+                    0,
+                    "merge and deletion count fixture",
+                )])
+                .expect("index one document");
+            index.commit().expect("commit batch");
+        }
+        let opens = reader_open_count();
+        assert_eq!(index.segment_count().expect("count before merge"), 5);
+        assert!(
+            index
+                .optimize_if_idle(1_700_000_000_000)
+                .expect("merge idle segments")
+        );
+        assert_eq!(index.segment_count().expect("count after merge"), 1);
+        assert_eq!(index.doc_count().expect("document count after merge"), 5);
+        assert!(
+            !index
+                .optimize_if_idle(1_700_000_000_001)
+                .expect("no-op optimization")
+        );
+        assert_eq!(
+            reader_open_count(),
+            opens,
+            "the merge decision or count opened a reader"
+        );
+        {
+            let reader = index.reader().expect("independent merged reader");
+            assert_eq!(reader.segment_count().expect("reader segment count"), 1);
+            assert_eq!(reader.doc_count().expect("reader document count"), 5);
+        }
+
+        let opens = reader_open_count();
+        let removed = sample("batch-0", 0, "merge and deletion count fixture");
+        let removed_id = legacy_v9::cass_document_identity(
+            &removed.source_id,
+            frankensearch::quill::cass::CassConversationKey::new(
+                &removed.source_path,
+                removed.conversation_id,
+            ),
+            removed.msg_idx,
+        );
+        index
+            .delete_cass_document_ids(&[removed_id])
+            .expect("delete one document");
+        assert_eq!(index.segment_count().expect("count after deletion"), 1);
+        assert_eq!(index.doc_count().expect("document count after deletion"), 4);
+        assert_eq!(reader_open_count(), opens, "deletion count opened a reader");
+        {
+            let reader = index.reader().expect("independent reader after deletion");
+            assert_eq!(reader.segment_count().expect("reader segment count"), 1);
+            assert_eq!(reader.doc_count().expect("reader document count"), 4);
+        }
+
+        let opens = reader_open_count();
+        index.delete_all().expect("publish empty successor");
+        index.commit().expect("no-op commit after clearing");
+        assert_eq!(index.segment_count().expect("empty segment count"), 0);
+        assert_eq!(index.doc_count().expect("empty document count"), 0);
+        assert_eq!(reader_open_count(), opens, "empty count opened a reader");
+        let reader = index.reader().expect("independent empty reader");
+        assert_eq!(reader.segment_count().expect("reader segment count"), 0);
+        assert_eq!(reader.doc_count().expect("reader document count"), 0);
+    }
+
+    /// Without an admitted writer, the path-only observation keeps reader
+    /// validation and distinguishes an unavailable publication from zero.
+    #[test]
+    fn live_segment_count_requires_a_readable_published_index() {
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let opens = reader_open_count();
+        assert_eq!(live_segment_count(directory.path()), None);
+        assert_eq!(
+            reader_open_count(),
+            opens,
+            "missing manifest opened a reader"
+        );
+
+        let mut index = QuillCassIndex::open_or_create(directory.path()).expect("open or create");
+        assert_eq!(live_segment_count(directory.path()), Some(0));
+        index
+            .add_cass_documents(&[sample("alpha", 0, "validated segment count")])
+            .expect("index one document");
+        index.commit().expect("commit");
+        drop(index);
+        assert_eq!(live_segment_count(directory.path()), Some(1));
+
+        // Both slots must be corrupt: a valid previous MANIFEST is a
+        // legitimate recovery source, so damaging only the current slot
+        // would not make the publication unreadable.
+        std::fs::write(
+            directory.path().join(QUILL_INDEX_MARKER),
+            b"corrupt manifest",
+        )
+        .expect("corrupt current manifest");
+        std::fs::write(
+            directory.path().join("MANIFEST.prev"),
+            b"corrupt previous manifest",
+        )
+        .expect("corrupt previous manifest");
+        assert_eq!(
+            live_segment_count(directory.path()),
+            None,
+            "unreadable is not an empty index"
+        );
+    }
+
     /// A reentrant bridge call must not re-enter `block_on` on one runtime.
     ///
     /// The thread-local slot is emptied while a future is in flight precisely
@@ -2574,7 +4097,80 @@ mod tests {
             // A second bridge call while the first future is being driven.
             index.doc_count()
         });
-        assert_eq!(nested.expect("nested doc count"), 0);
+        assert_eq!(
+            nested
+                .expect("initialize nested bridge")
+                .expect("nested doc count"),
+            0
+        );
+    }
+
+    /// Linux cannot reserve a worker stack larger than its user address
+    /// space. Exercise that real startup error without changing global limits
+    /// or replacing the runtime with a fake failure, then retry normal indexing.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn bridge_runtime_spawn_failure_is_recoverable() -> Result<()> {
+        assert!(
+            shutdown_driver(),
+            "clear any cached bridge before the refusal"
+        );
+        let operation_started = std::cell::Cell::new(false);
+        let failure = drive_with_runtime_builder(
+            || RuntimeBuilder::current_thread().thread_stack_size(1_usize << 60),
+            |_cx| {
+                operation_started.set(true);
+                async {}
+            },
+        );
+        let error = failure.expect_err("Linux must reject the impossible worker stack");
+        let runtime_error = error
+            .downcast_ref::<asupersync::error::Error>()
+            .expect("retain the concrete Asupersync startup error");
+        assert_eq!(runtime_error.kind(), asupersync::error::ErrorKind::Internal);
+        assert!(
+            runtime_error
+                .to_string()
+                .contains("failed to spawn worker thread"),
+            "{error:#}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("check available memory and process/thread limits, then retry"),
+            "{error:#}"
+        );
+        assert!(
+            !operation_started.get(),
+            "startup failure must not invoke the operation"
+        );
+        assert!(DRIVER.with(|slot| slot.borrow().is_none()));
+
+        // The failed initialization must not poison either retry or publication.
+        // Use the ordinary facade and a searchable document, not a success stub.
+        let directory = tempfile::tempdir()?;
+        let mut index = QuillCassIndex::open_or_create(directory.path())?;
+        index.add_cass_documents(&[sample(
+            "runtime-retry",
+            0,
+            "recoveredneedle after a runtime startup refusal",
+        )])?;
+        index.commit()?;
+        let reader = index.reader()?;
+        let parser = frankensearch::quill::query::CassQueryParser::new(CASS_SEMANTIC_SCHEMA)
+            .expect("CASS query parser");
+        let parsed = parser.parse(
+            "recoveredneedle",
+            &frankensearch::quill::query::CassQueryFilters::default(),
+        );
+        let page = search_paginated(&reader, &parsed.query, 10, 0, true)?;
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.total_count, Some(1));
+        assert_eq!(page.doc_count, 1);
+        drop(reader);
+        drop(index);
+        assert!(shutdown_driver(), "the retried bridge must drain");
+        Ok(())
     }
 
     #[test]
@@ -2621,7 +4217,7 @@ mod tests {
                     assert_eq!(restored.capabilities(), mapping.capabilities());
                     count
                 });
-                assert_eq!(nested, 1);
+                assert_eq!(nested.expect("initialize nested bridge"), 1);
                 assert_caller();
                 let reader = index.reader().expect("published reader");
                 let parser =
@@ -2895,6 +4491,40 @@ mod tests {
         );
     }
 
+    /// The test-only merge cap is seen by the thread that set it and by no
+    /// other, and its guard restores the effective cap: the forced-resume
+    /// tests set a 32 MiB cap through the process environment, which split
+    /// the folds of the segment-count tests running beside them.
+    #[test]
+    fn test_merge_output_cap_stays_on_the_thread_that_set_it() {
+        let effective = || {
+            lexical_merge_max_output_bytes_from(
+                dotenvy::var(CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES_ENV)
+                    .ok()
+                    .as_deref(),
+            )
+        };
+        let small = 32 * 1024 * 1024;
+        {
+            let _cap = lexical_merge_max_output_bytes_for_test(small);
+            assert_eq!(lexical_merge_max_output_bytes(), small);
+            {
+                let _inner = lexical_merge_max_output_bytes_for_test(small / 2);
+                assert_eq!(lexical_merge_max_output_bytes(), small / 2);
+            }
+            assert_eq!(
+                lexical_merge_max_output_bytes(),
+                small,
+                "a nested guard restores the outer cap"
+            );
+            let elsewhere = std::thread::spawn(lexical_merge_max_output_bytes)
+                .join()
+                .expect("cap on another thread");
+            assert_eq!(elsewhere, effective(), "another thread keeps its own cap");
+        }
+        assert_eq!(lexical_merge_max_output_bytes(), effective());
+    }
+
     /// GH #456: under a cap that fits only some of the session segments, the
     /// end-of-rebuild fold still folds what fits, keeps every document
     /// searchable, and never assembles more than the cap in one output.
@@ -2993,7 +4623,7 @@ mod tests {
         assert_eq!(live.sealed_docs, 3);
         assert_eq!(live.tombstones, 0);
         assert!(live.segments >= 1, "a commit seals at least one segment");
-        assert!(!live.recovered_from_previous);
+        assert_eq!(live.source, QuillManifestSource::Current);
         assert_eq!(live.live_docs, index.doc_count().expect("engine count"));
 
         index.delete_all().expect("publish the hollow successor");
@@ -3005,6 +4635,53 @@ mod tests {
             "the hollow successor is a later generation"
         );
         assert_eq!(index.doc_count().expect("engine count"), 0);
+    }
+
+    /// mknmt: the live count names the slot it was read from. A corrupt
+    /// current MANIFEST is read through `MANIFEST.prev`, which lacks the
+    /// newest publish, and a writer open only retires the corrupt slot:
+    /// without durability sidecars nothing on disk restores that publish.
+    #[test]
+    fn manifest_source_names_the_slot_a_read_serves() {
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let mut index = QuillCassIndex::open_or_create(directory.path()).expect("open");
+        index
+            .add_cass_documents(&[sample("slot", 0, "alpha")])
+            .expect("first batch");
+        index.commit().expect("first publish");
+        index
+            .add_cass_documents(&[sample("slot", 1, "beta")])
+            .expect("second batch");
+        index.commit().expect("second publish");
+        drop(index);
+        let current = manifest_live_doc_count(directory.path()).expect("current slot");
+        assert_eq!(current.source, QuillManifestSource::Current);
+        assert_eq!(current.live_docs, 2);
+
+        let manifest = directory.path().join(QUILL_INDEX_MARKER);
+        let mut bytes = std::fs::read(&manifest).expect("read MANIFEST");
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        std::fs::write(&manifest, &bytes).expect("corrupt MANIFEST");
+        let corrupt = manifest_live_doc_count(directory.path()).expect("previous slot");
+        assert_eq!(
+            corrupt.source,
+            QuillManifestSource::PreviousAfterCorruptCurrent
+        );
+        assert!(corrupt.generation < current.generation);
+        assert_eq!(
+            corrupt.live_docs, 1,
+            "MANIFEST.prev lacks the newest publish"
+        );
+
+        drop(QuillCassIndex::open_or_create(directory.path()).expect("writer open"));
+        let retired = manifest_live_doc_count(directory.path()).expect("previous slot");
+        assert_eq!(
+            retired.source,
+            QuillManifestSource::PreviousAfterMissingCurrent,
+            "a writer open retires the corrupt slot; it cannot restore the newest publish"
+        );
+        assert_eq!(retired.live_docs, 1);
     }
 
     /// The streaming-ingest fold merges one run per call and then honours the
@@ -3116,6 +4793,70 @@ mod tests {
         index.force_merge().expect("force merge");
         assert_eq!(published_segment_count(&index), 1);
         assert_eq!(index.doc_count().expect("doc count"), sessions * 2 + 1);
+    }
+
+    /// GH #518 (frankensearch#41): a two-word query's dictionary work grows
+    /// with the segment count, not its square. Quill 0.3.4 (cass 0.10.0)
+    /// re-charged one dictionary unit per segment for every cached term
+    /// statistic, so each segment of each of the query's eight term streams
+    /// (two words x title, content and both prefix fields) paid for every
+    /// segment: about 8 x 120 x 120 = 115,200 units here, and the whole
+    /// 10,000,000 in the report. The budget below sits far under that and far
+    /// over a linear charge.
+    #[test]
+    fn gh518_two_word_query_fuel_is_linear_in_segment_count() {
+        const SEGMENTS: usize = 120;
+        const BUDGET: u64 = 40_000;
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let config = QuillConfig {
+            deterministic_ingest: true,
+            ..cass_quill_config()
+        };
+        let mut index =
+            QuillCassIndex::open_or_create_with_config(directory.path(), &config).expect("open");
+        for session in 0..SEGMENTS {
+            index
+                .add_cass_documents(&[sample(&format!("gh518-{session}"), 0, "git fixture setup")])
+                .expect("index document");
+            index.commit().expect("commit");
+        }
+        assert_eq!(published_segment_count(&index), SEGMENTS);
+
+        let open_with_budget = |query_fuel_budget: u64| {
+            let path = directory.path().to_path_buf();
+            drive(|cx| async move {
+                QuillSearchIndex::open_with_schema(
+                    &cx,
+                    path,
+                    CASS_SEMANTIC_SCHEMA,
+                    QuillConfig {
+                        query_fuel_budget,
+                        ..cass_quill_config()
+                    },
+                )
+                .await
+            })
+            .expect("initialize reader bridge")
+            .expect("open reader")
+        };
+        let parser = frankensearch::quill::query::CassQueryParser::new(CASS_SEMANTIC_SCHEMA)
+            .expect("CASS query parser");
+        let query = parser
+            .parse(
+                "git fixture",
+                &frankensearch::quill::query::CassQueryFilters::default(),
+            )
+            .query;
+
+        let page = search_paginated(&open_with_budget(BUDGET), &query, 4, 0, false)
+            .expect("a two-word query over 120 segments fits a linear budget");
+        assert_eq!(page.hits.len(), 4);
+
+        // Control: this reader meters the query, so the pass above is the
+        // budget holding rather than metering being off.
+        let error = search_paginated(&open_with_budget(10), &query, 4, 0, false)
+            .expect_err("ten units cannot cover 120 segments");
+        assert!(is_query_fuel_exhausted(&error), "{error:#}");
     }
 
     /// Fuel exhaustion is recognised by the engine's own error text, anywhere
@@ -3337,5 +5078,352 @@ mod tests {
             .map(|metadata| metadata.len())
             .sum();
         assert_eq!(after.live_bytes, referenced + bookkeeping);
+    }
+
+    /// Words of the fold A/B corpus: rank `r` of a 60,000-word vocabulary
+    /// drawn with weight about `1 / (r + 8)`, so common words have long
+    /// posting lists and most words are rare, as in agent transcripts.
+    struct FoldAbVocabulary {
+        cumulative: Vec<f64>,
+    }
+
+    impl FoldAbVocabulary {
+        fn new() -> Self {
+            let mut total = 0.0;
+            let cumulative = (0..60_000_u32)
+                .map(|rank| {
+                    total += 1.0 / (f64::from(rank) + 8.0);
+                    total
+                })
+                .collect();
+            Self { cumulative }
+        }
+
+        /// Append `bytes` (about) of text for message `seed` to `out`.
+        fn text(&self, seed: u64, bytes: usize, out: &mut String) {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let total = *self.cumulative.last().expect("vocabulary");
+            while out.len() < bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let draw = (state >> 11) as f64 / (1_u64 << 53) as f64 * total;
+                let rank = self.cumulative.partition_point(|&edge| edge < draw);
+                out.push_str(&format!("w{rank:x} "));
+            }
+        }
+    }
+
+    /// Message length of document `doc`: an uneven mix around `mean` bytes
+    /// with an occasional long tool-output-like body.
+    fn fold_ab_message_bytes(doc: u64, mean: usize) -> usize {
+        const MIX: [usize; 8] = [1, 2, 4, 8, 8, 12, 14, 15];
+        if doc.is_multiple_of(97) {
+            return mean * 8;
+        }
+        (mean * MIX[usize::try_from(doc % 8).expect("small")] / 8).max(16)
+    }
+
+    fn fold_ab_status_mib(field: &str) -> f64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(field)?
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .map_or(f64::NAN, |kib| kib / 1024.0)
+    }
+
+    const FOLD_AB_QUERIES: [&str; 6] = ["w3", "w1f", "w2a7", "w5 w9", "\"w0 w1\"", "w1a*"];
+
+    /// Child half of `fold_concurrency_benchmark_arms`: fold a fresh copy of
+    /// the parent's generation with the production `force_merge` (its fold
+    /// concurrency from the environment the parent set), sampling RSS every
+    /// 50 ms. Prints one `FOLD_AB_RUN` line.
+    fn fold_ab_child(arm: &str) {
+        let var = |key: &str| dotenvy::var(key).expect(key);
+        let base = PathBuf::from(var("CASS_FOLD_AB_BASE"));
+        let round: usize = var("CASS_FOLD_AB_ROUND").parse().expect("round");
+        let scratch =
+            tempfile::TempDir::new_in(var("CASS_FOLD_AB_DIR")).expect("child scratch directory");
+        let copy_started = std::time::Instant::now();
+        copy_index_tree(&base, scratch.path());
+        let copy_ms = copy_started.elapsed().as_secs_f64() * 1000.0;
+        let mut index = QuillCassIndex::open_or_create(scratch.path()).expect("open the copy");
+        let profile = index
+            .published_segment_fold_profile()
+            .expect("fold profile");
+        let runs = plan_capped_merge_runs(&profile, lexical_merge_max_output_bytes());
+        let largest_run_bytes = largest_planned_fold_output_bytes(&profile, &runs);
+        let concurrency = lexical_fold_concurrency(
+            runs.len(),
+            largest_run_bytes,
+            lexical_fold_concurrency_override(),
+            crate::indexer::responsiveness::available_memory_bytes(),
+        );
+        let rss_before = fold_ab_status_mib("VmRSS:");
+        let anon_before = fold_ab_status_mib("RssAnon:");
+        let stop = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let (mut rss_max, mut anon_max) = (0.0_f64, 0.0_f64);
+                while !stop.load(Ordering::Relaxed) {
+                    rss_max = rss_max.max(fold_ab_status_mib("VmRSS:"));
+                    anon_max = anon_max.max(fold_ab_status_mib("RssAnon:"));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                (rss_max, anon_max)
+            })
+        };
+        let started = std::time::Instant::now();
+        index.force_merge().expect("fold the copy");
+        let fold_ms = started.elapsed().as_secs_f64() * 1000.0;
+        stop.store(true, Ordering::Relaxed);
+        let (fold_rss_max, fold_anon_max) = sampler.join().expect("sampler");
+        let witness = generation_witness(&index, &FOLD_AB_QUERIES);
+        let mut hasher = blake3::Hasher::new();
+        for line in &witness {
+            hasher.update(line.as_bytes());
+            hasher.update(b"\n");
+        }
+        let run = serde_json::json!({
+            "arm": arm,
+            "round": round,
+            "fold_ms": fold_ms,
+            "copy_ms": copy_ms,
+            "segments_before": profile.len(),
+            "segments_after": index.segment_count().expect("segment count"),
+            "docs": index.doc_count().expect("doc count"),
+            "runs": runs.len(),
+            "largest_run_bytes": largest_run_bytes,
+            "concurrency": concurrency.get(),
+            "rss_before_mib": rss_before,
+            "anon_before_mib": anon_before,
+            "fold_rss_max_mib": fold_rss_max,
+            "fold_anon_max_mib": fold_anon_max,
+            "hwm_mib": fold_ab_status_mib("VmHWM:"),
+            "witness": hasher.finalize().to_hex().to_string(),
+            "witness_lines": witness.len(),
+        });
+        eprintln!("FOLD_AB_RUN {run}");
+    }
+
+    /// Same-binary A/B of the end-of-rebuild fold: the parent ingests one
+    /// production-config generation (`CASS_FOLD_AB_DOCS` CASS documents of
+    /// `CASS_FOLD_AB_MESSAGE_BYTES` mean bytes in batches of 6,400, committed
+    /// every `CASS_FOLD_AB_COMMIT_EVERY` documents), then re-runs this test
+    /// binary once per arm and round (alternating order, one unrecorded
+    /// warm-up round). Each child folds its own copy with `force_merge`. The
+    /// incumbent and null arms fold one run at a time
+    /// (`CASS_LEXICAL_FOLD_CONCURRENCY=1`); the candidate uses the production
+    /// default, or `CASS_FOLD_AB_CANDIDATE_CONCURRENCY`. Every child must
+    /// publish the same layout and the same ranked answers (score bits).
+    #[test]
+    #[ignore = "fold concurrency A/B; run explicitly with --ignored --nocapture"]
+    fn fold_concurrency_benchmark_arms() {
+        if let Ok(arm) = dotenvy::var("CASS_FOLD_AB_CHILD_ARM") {
+            fold_ab_child(&arm);
+            return;
+        }
+        let size = |key: &str, default: u64| {
+            dotenvy::var(key)
+                .ok()
+                .and_then(|value| value.replace('_', "").parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(default)
+        };
+        let docs = size("CASS_FOLD_AB_DOCS", 1 << 21);
+        let mean_bytes = usize::try_from(size("CASS_FOLD_AB_MESSAGE_BYTES", 1024)).expect("bytes");
+        let commit_every = size("CASS_FOLD_AB_COMMIT_EVERY", 1 << 19);
+        let rounds = size("CASS_FOLD_AB_ROUNDS", 3);
+        let root = dotenvy::var("CASS_FOLD_AB_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let base = tempfile::TempDir::new_in(&root).expect("base generation directory");
+
+        let build_started = std::time::Instant::now();
+        {
+            let vocabulary = FoldAbVocabulary::new();
+            let mut index = QuillCassIndex::open_or_create(base.path()).expect("open base");
+            let mut doc = 0_u64;
+            let mut since_commit = 0_u64;
+            while doc < docs {
+                let end = (doc + 6_400).min(docs);
+                let batch: Vec<QuillCassDocument> = (doc..end)
+                    .into_par_iter()
+                    .map(|doc| {
+                        let conversation = doc / 256;
+                        let mut content = String::new();
+                        vocabulary.text(doc, fold_ab_message_bytes(doc, mean_bytes), &mut content);
+                        QuillCassDocument {
+                            agent: ["codex", "claude", "gemini"]
+                                [usize::try_from(conversation % 3).expect("small")]
+                            .to_owned(),
+                            workspace: Some(format!("/work/ws{}", conversation % 16)),
+                            workspace_original: None,
+                            source_path: format!("/sessions/fold-ab-{conversation:06}.jsonl"),
+                            msg_idx: doc % 256,
+                            created_at: Some(1_700_000_000 + i64::try_from(doc).expect("small")),
+                            title: Some(format!("fold ab session {conversation}")),
+                            content,
+                            source_id: "local".to_owned(),
+                            origin_kind: "local".to_owned(),
+                            origin_host: None,
+                            conversation_id: Some(i64::try_from(conversation).expect("small")),
+                        }
+                    })
+                    .collect();
+                index.add_cass_documents(&batch).expect("index base batch");
+                since_commit += end - doc;
+                doc = end;
+                if since_commit >= commit_every || doc == docs {
+                    index.commit().expect("commit base");
+                    since_commit = 0;
+                }
+            }
+        }
+        let index = QuillCassIndex::open_or_create(base.path()).expect("reopen base");
+        let profile = index.published_segment_fold_profile().expect("profile");
+        let runs = plan_capped_merge_runs(&profile, lexical_merge_max_output_bytes());
+        eprintln!(
+            "FOLD_AB_SHAPE {}",
+            serde_json::json!({
+                "docs": docs,
+                "mean_message_bytes": mean_bytes,
+                "commit_every": commit_every,
+                "segments": profile.len(),
+                "generation_bytes": profile.iter().map(|segment| segment.file_len).sum::<u64>(),
+                "runs": runs.len(),
+                "run_sources": runs.iter().map(Vec::len).collect::<Vec<_>>(),
+                "largest_run_bytes": largest_planned_fold_output_bytes(&profile, &runs),
+                "build_ms": build_started.elapsed().as_millis() as u64,
+                "rounds": rounds,
+                "available_parallelism":
+                    std::thread::available_parallelism().map_or(1, usize::from),
+                "available_memory_bytes": crate::indexer::responsiveness::available_memory_bytes(),
+            })
+        );
+        drop(index);
+
+        let arms = ["incumbent", "candidate", "null"];
+        let exe = std::env::current_exe().expect("test binary");
+        let mut runs_seen: Vec<serde_json::Value> = Vec::new();
+        for round in 0..=rounds {
+            let order: Vec<&str> = if round % 2 == 0 {
+                arms.to_vec()
+            } else {
+                arms.iter().rev().copied().collect()
+            };
+            for arm in order {
+                let mut command = std::process::Command::new(&exe);
+                command
+                    .args([
+                        "search::quill_bridge::tests::fold_concurrency_benchmark_arms",
+                        "--exact",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("CASS_FOLD_AB_CHILD_ARM", arm)
+                    .env("CASS_FOLD_AB_BASE", base.path())
+                    .env("CASS_FOLD_AB_DIR", &root)
+                    .env("CASS_FOLD_AB_ROUND", round.to_string());
+                match (arm, dotenvy::var("CASS_FOLD_AB_CANDIDATE_CONCURRENCY")) {
+                    ("candidate", Ok(requested)) => {
+                        command.env(CASS_LEXICAL_FOLD_CONCURRENCY_ENV, requested);
+                    }
+                    ("candidate", Err(_)) => {
+                        command.env_remove(CASS_LEXICAL_FOLD_CONCURRENCY_ENV);
+                    }
+                    _ => {
+                        command.env(CASS_LEXICAL_FOLD_CONCURRENCY_ENV, "1");
+                    }
+                }
+                let output = command.output().expect("run fold A/B child");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "fold A/B child {arm} round {round} failed: {}",
+                    stderr.lines().rev().take(40).collect::<Vec<_>>().join("\n")
+                );
+                for line in stderr.lines() {
+                    if let Some(json) = line.strip_prefix("FOLD_AB_RUN ") {
+                        eprintln!("{line}");
+                        runs_seen.push(serde_json::from_str(json).expect("run json"));
+                    }
+                }
+            }
+        }
+
+        let percentile = |mut samples: Vec<f64>, q: f64| {
+            samples.sort_by(f64::total_cmp);
+            samples
+                .get(((samples.len().max(1) - 1) as f64 * q).round() as usize)
+                .copied()
+                .unwrap_or(f64::NAN)
+        };
+        let recorded: Vec<&serde_json::Value> = runs_seen
+            .iter()
+            .filter(|run| run["round"].as_u64() != Some(0))
+            .collect();
+        for arm in arms {
+            let mut summary = serde_json::Map::new();
+            summary.insert("arm".into(), serde_json::json!(arm));
+            for metric in [
+                "fold_ms",
+                "hwm_mib",
+                "fold_rss_max_mib",
+                "fold_anon_max_mib",
+            ] {
+                let mine: Vec<&&serde_json::Value> =
+                    recorded.iter().filter(|run| run["arm"] == arm).collect();
+                let values: Vec<f64> = mine.iter().filter_map(|run| run[metric].as_f64()).collect();
+                let ratios: Vec<f64> = mine
+                    .iter()
+                    .filter_map(|run| {
+                        let incumbent = recorded.iter().find(|other| {
+                            other["arm"] == "incumbent" && other["round"] == run["round"]
+                        })?;
+                        Some(run[metric].as_f64()? / incumbent[metric].as_f64()?)
+                    })
+                    .collect();
+                summary.insert(
+                    metric.into(),
+                    serde_json::json!({
+                        "p50": percentile(values.clone(), 0.5),
+                        "min": percentile(values.clone(), 0.0),
+                        "max": percentile(values, 1.0),
+                        "ratio_p50": percentile(ratios.clone(), 0.5),
+                        "ratio_min": percentile(ratios.clone(), 0.0),
+                        "ratio_max": percentile(ratios, 1.0),
+                    }),
+                );
+            }
+            eprintln!("FOLD_AB_SUMMARY {}", serde_json::Value::Object(summary));
+        }
+        let distinct: std::collections::BTreeSet<String> = runs_seen
+            .iter()
+            .map(|run| {
+                format!(
+                    "{} {} {} {}",
+                    run["witness"], run["witness_lines"], run["docs"], run["segments_after"]
+                )
+            })
+            .collect();
+        assert_eq!(
+            distinct.len(),
+            1,
+            "arms folded different generations: {distinct:#?}"
+        );
+        assert_eq!(
+            runs_seen.len(),
+            usize::try_from(rounds + 1).expect("small") * arms.len()
+        );
     }
 }

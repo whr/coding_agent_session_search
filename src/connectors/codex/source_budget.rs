@@ -15,12 +15,16 @@ mod empty_source;
 mod recovery;
 mod snapshot;
 
+pub(crate) use recovery::{SourceAdmissionFailures, SourceFailureReason, for_each_source_failure};
+pub(crate) use snapshot::{can_attempt_active_jsonl_source, guarded_active_jsonl_source};
+
 use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use franken_agent_detection::DiscoveredSourceRole;
+use franken_agent_detection::connectors::codex;
 use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
 use serde::Serialize;
 
@@ -80,9 +84,12 @@ impl ScanLimits {
         // FAD 0.3.0 selects its streaming parser only for lowercase jsonl.
         // Its other branch uses read_capped; raising that ceiling here would
         // silently certify skipped legacy data as successfully consumed.
+        // FAD 0.3.6 streams a compressed .jsonl.zst too, holding its decoded
+        // text to this same budget (GH #513).
         if path
             .extension()
             .is_some_and(|extension| extension == "jsonl")
+            || codex::is_compressed_rollout(path)
         {
             self.jsonl_bytes
         } else {
@@ -96,6 +103,12 @@ impl ScanLimits {
             ..IncompleteScan::default()
         }
     }
+}
+
+/// Let pre-parse diagnostics obey the same format-specific admission policy.
+/// The connector still owns rejection reporting and source completion.
+pub(crate) fn source_read_budget(path: &Path) -> Result<u64> {
+    Ok(ScanLimits::from_env()?.for_path(path))
 }
 
 struct ScanAdmission {
@@ -264,21 +277,50 @@ fn observed_over_limit(source: &DiscoveredSourceFile) -> Option<u64> {
 }
 
 fn observed_over_limit_with_limit(source: &DiscoveredSourceFile, limit: u64) -> Option<u64> {
+    let compressed = codex::is_compressed_rollout(&source.source_path);
     if source.provider_slug != "codex"
         || source.role != DiscoveredSourceRole::PrimarySessionLog
-        || !source
-            .source_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("jsonl") || extension.eq_ignore_ascii_case("json")
-            })
+        || !(compressed
+            || source
+                .source_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("jsonl")
+                        || extension.eq_ignore_ascii_case("json")
+                }))
     {
         return None;
     }
     // Refuse before primary parsing; never emit a truncated prefix as complete.
     let metadata = std::fs::metadata(&source.source_path).ok()?;
-    (metadata.is_file() && metadata.len() > limit).then_some(metadata.len())
+    if !metadata.is_file() {
+        return None;
+    }
+    let observed = if compressed {
+        snapshot::open_regular_source(&source.source_path)
+            .map_or(metadata.len(), |(file, opened)| {
+                text_len(&source.source_path, &file, opened.len())
+            })
+    } else {
+        metadata.len()
+    };
+    (observed > limit).then_some(observed)
+}
+
+/// The length of a rollout's text: its file length or, for a compressed
+/// rollout, the decoded length its zstd frame header declares. Codex records
+/// that length when it compresses a rollout; one that declares none is sized
+/// by its file (FAD still holds its decoded text to the budget).
+fn text_len(path: &Path, file: &std::fs::File, file_len: u64) -> u64 {
+    if !codex::is_compressed_rollout(path) {
+        return file_len;
+    }
+    let mut source = file;
+    codex::compressed_rollout_declared_len(&mut source)
+        .ok()
+        .flatten()
+        .unwrap_or(file_len)
 }
 
 pub(super) fn scan(
@@ -442,6 +484,12 @@ fn scan_with_admission(
         // Deliberately outside the enrichment error match: sink/storage errors
         // must abort even when a caller returns the same concrete error type.
         let source_path = conversation.source_path.clone();
+        let _complete_source_delivery = state
+            .borrow()
+            .snapshot
+            .as_ref()
+            .context("Codex delivery has no admitted source snapshot")?
+            .guard_complete_delivery(&source_path)?;
         on_conversation(conversation)?;
         let mut state = state.borrow_mut();
         state.delivered_conversation = true;

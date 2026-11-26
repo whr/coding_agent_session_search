@@ -18,7 +18,10 @@
 #   scripts/gate.sh                 # fmt, clippy, lib tests, targeted integration, goldens
 #   scripts/gate.sh --lib-filter 'quill_bridge::tests health_watermark'   # narrow the lib run
 #   scripts/gate.sh --no-lib        # skip the lib suite (e.g. while bet45 wedge is open)
+#   scripts/gate.sh --no-bin        # skip the cass bin's own unit tests (stage bin-cass)
 #   scripts/gate.sh --local         # run stages locally (only where rch is not required)
+#   scripts/gate.sh --print-remote-script  # inspect the batch without admitting or executing it
+#   GATE_RCH=/path/to/qualified/rch scripts/gate.sh  # select a client without replacing the shared installation
 #   GATE_RETRIES=40 GATE_RETRY_SLEEP=90 scripts/gate.sh   # keep retrying fleet refusals
 #
 # Exit code: 0 when every stage exited 0, 1 otherwise, 103 if the fleet refused
@@ -27,9 +30,35 @@
 set -uo pipefail
 
 test_log_counts() {
-    awk '
+    local log="$1"
+    shift
+    local filters_nl=""
+    if [ "$#" -gt 0 ]; then
+        printf -v filters_nl '%s\n' "$@"
+    fi
+    GATE_TEST_FILTERS="$filters_nl" awk '
+        BEGIN {
+            n = split(ENVIRON["GATE_TEST_FILTERS"], raw_filters, "\n")
+            for (i = 1; i <= n; i++) {
+                if (length(raw_filters[i]) > 0) {
+                    filters[++filter_count] = raw_filters[i]
+                }
+            }
+        }
         /^running [0-9]+ tests?$/ {
             announced[++depth] = $2
+            next
+        }
+        depth == 1 && /^test [^ ].* \.\.\. ok$/ {
+            line = $0
+            sub(/^test /, "", line)
+            sub(/ \.\.\. ok$/, "", line)
+            sub(/ - should panic$/, "", line)
+            for (f = 1; f <= filter_count; f++) {
+                if (index(line, filters[f]) > 0) {
+                    matched[f]++
+                }
+            }
             next
         }
         /^test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out/ {
@@ -44,10 +73,16 @@ test_log_counts() {
         }
         /^test result:/ { incomplete++ }
         END {
-            if (binaries == 0 || empty > 0 || incomplete > 0 || depth != 0) exit 1
+            for (f = 1; f <= filter_count; f++) {
+                if (!matched[f]) {
+                    printf "gate: test filter matched 0 passing tests: %s\n", filters[f] > "/dev/stderr"
+                    unmatched++
+                }
+            }
+            if (binaries == 0 || empty > 0 || incomplete > 0 || depth != 0 || unmatched > 0) exit 1
             printf "PASSED=%d BINARIES=%d\n", passed, binaries
         }
-    ' "$1"
+    ' "$log"
 }
 
 verify_receipt() {
@@ -133,6 +168,43 @@ prepare_compile_inputs() (
     [ "$freshness_rc" -eq 0 ]
 )
 
+verify_ubs_rust_engine() {
+    local engine="$1" proof_dir="$2" probe matches errors
+    if [ -z "$engine" ] || [ ! -x "$engine" ]; then
+        echo "gate: Rust UBS requires an executable ast-grep; refusing a partial scan" >&2
+        return 2
+    fi
+    probe="$proof_dir/ubs-rust-engine-probe.rs"
+    matches="$proof_dir/ubs-rust-engine-probe.jsonl"
+    errors="$proof_dir/ubs-rust-engine-probe.stderr"
+    printf '%s\n' 'pub fn gate_probe() { panic!("scanner engine control"); }' > "$probe" || return 2
+    if ! timeout 30 "$engine" run --lang rust --pattern 'panic!($$$ARGS)' --json=stream "$probe" > "$matches" 2> "$errors"; then
+        cat "$errors" >&2
+        echo "gate: ast-grep failed its Rust parser control; refusing a partial scan" >&2
+        return 2
+    fi
+    # A conditional heredoc is corrupted by Bash 5.2's declare -f output.
+    # Keep the validator as a quoted argument so the remote batch preserves it.
+    if ! python3 -c '
+import json
+import sys
+from pathlib import Path
+
+probe = Path(sys.argv[1]).resolve()
+matches = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines() if line.strip()]
+if len(matches) != 1:
+    raise SystemExit("Rust parser control must report exactly one match")
+if Path(matches[0]["file"]).resolve() != probe:
+    raise SystemExit("Rust parser control returned another source")
+if not matches[0]["text"].startswith("panic!"):
+    raise SystemExit("Rust parser control did not recognize the panic")
+' "$probe" "$matches"; then
+        echo "gate: ast-grep returned an invalid Rust parser control; refusing a partial scan" >&2
+        return 2
+    fi
+    echo "UBS_RUST_AST_ENGINE=$engine UBS_RUST_AST_PROBE=passed"
+}
+
 # Exercise the exact receipt parser without admitting a build or substituting
 # tools. The shell regression suite feeds it recorded terminal-output shapes.
 if [ "${1:-}" = --verify-receipt ]; then
@@ -141,11 +213,21 @@ if [ "${1:-}" = --verify-receipt ]; then
     exit $?
 fi
 if [ "${1:-}" = --verify-test-log ]; then
-    test_log_counts "$2"
+    shift
+    test_log_counts "$@"
     exit $?
 fi
 if [ "${1:-}" = --verify-fmt ]; then
     run_fmt
+    exit $?
+fi
+if [ "${1:-}" = --verify-ubs-rust-engine ]; then
+    if [ "$#" -ne 2 ]; then
+        echo "gate: --verify-ubs-rust-engine requires one executable path" >&2
+        exit 2
+    fi
+    proof_dir="$(mktemp -d -t cass-gate-ast.XXXXXX)" || exit 2
+    verify_ubs_rust_engine "$2" "$proof_dir"
     exit $?
 fi
 if [ "${1:-}" = --verify-compile-inputs ]; then
@@ -156,13 +238,25 @@ fi
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)" || exit 1
 cd "$PROJECT_ROOT" || exit 1
 
+# GitHub Actions is permanently off (owner, 2026-10-09: "NO GH ACTIONS,
+# PERIOD!!! EVER!!! we ONLY ever use /dsr"). A workflow file is never a
+# verification or publication lane: fixes parked in them for a job that never
+# runs sat unapplied on main (bead nqbwq). Refuse to gate a tree carrying one.
+if [ -d .github/workflows ] && [ -n "$(ls -A .github/workflows)" ]; then
+    echo "gate: .github/workflows must stay empty (GitHub Actions is off; verify with scripts/gate.sh, release with dsr):" >&2
+    ls -A .github/workflows >&2
+    exit 2
+fi
+
 LIB_FILTER=""
 RUN_LIB=1
 RUN_INTEGRATION=1
+RUN_BIN=1
 RUN_GOLDENS=1
 LOCAL=0
 REGEN_GOLDENS=0
 RUN_DOCS_TRUTH=0
+PRINT_REMOTE_SCRIPT=0
 UBS_FILES=()
 # Each entry is `<test-binary>` or `<test-binary>:<filter words>`; the filter
 # is passed after `--` so one admission can run only the tests a change touches.
@@ -171,7 +265,9 @@ UBS_FILES=()
 # there is invisible to every golden. pages_bundle holds the Pages viewer's
 # safety checks (CSP, sanitizer, crypto worker, auth expiry, service worker);
 # 20 of them sat red for days because no gate ran the target (2l1b0.77).
-INTEGRATION_TESTS=(cli_robot bookmarks_cli search_metamorphic pages_bundle)
+# search_service compiles the `cass serve` sources and their unit tests (the
+# cass bin itself is `test = false`); 8 of them sat red for 9 days (5188e).
+INTEGRATION_TESTS=(cli_robot bookmarks_cli search_metamorphic pages_bundle search_service)
 while [ $# -gt 0 ]; do
     case "$1" in
         --lib-filter) LIB_FILTER="$2"; shift 2 ;;
@@ -190,10 +286,12 @@ while [ $# -gt 0 ]; do
         # second run with `--no-lib` for integration + goldens.
         --lib-only) RUN_INTEGRATION=0; RUN_GOLDENS=0; shift ;;
         --no-goldens) RUN_GOLDENS=0; shift ;;
+        --no-bin) RUN_BIN=0; shift ;;
         # README ↔ code truth (WS-A.9): key bindings, `cass … --flag` usages
         # and env vars, checked with the debug binary the integration stage
         # just built. Opt-in until the README is clean against main.
         --docs-truth) RUN_DOCS_TRUTH=1; shift ;;
+        --print-remote-script) PRINT_REMOTE_SCRIPT=1; shift ;;
         -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -238,7 +336,7 @@ if [ -f .ubsignore ] && [ "${#UBS_FILES[@]}" -gt 0 ]; then
     ubs_kept=()
     for path in "${UBS_FILES[@]}"; do
         if [ -n "${ubs_ignored[${path#./}]:-}" ]; then
-            echo "gate: UBS skips .ubsignore path ${path}"
+            echo "gate: UBS skips .ubsignore path ${path}" >&2
         else
             ubs_kept+=("$path")
         fi
@@ -271,7 +369,7 @@ SOURCE_DIFF="$(source_digest)" || exit 1
 # (green on one worker, red on another for the same tree). No build or test
 # reads them, so they are not inputs this gate can or needs to verify.
 SOURCE_PATHS="$(git ls-files --cached --others --exclude-standard -z -- \
-    Cargo.toml Cargo.lock rust-toolchain.toml build.rs src tests benches scripts \
+    Cargo.toml Cargo.lock rust-toolchain.toml build.rs build_support src tests benches scripts \
     .cargo .github README.md ':(exclude,glob)**/.beads/**' | \
     sort -zu | gzip -c | base64 -w0)" || exit 1
 SOURCE_CONTENT="$(printf '%s' "$SOURCE_PATHS" | base64 -d | gzip -d | \
@@ -282,6 +380,11 @@ SOURCE_CONTENT="$(printf '%s' "$SOURCE_PATHS" | base64 -d | gzip -d | \
 run_tests() {
     local stage="$1"
     shift
+    local -a filters=()
+    while [ "${1:-}" = --filter ]; do
+        filters+=("$2")
+        shift 2
+    done
     local log rc counts
     local -a statuses
     log="$(mktemp -t cass-gate-tests.XXXXXX)"
@@ -290,7 +393,7 @@ run_tests() {
     rc=${statuses[0]}
     [ "${statuses[1]}" -eq 0 ] || rc=1
     if [ "$rc" -eq 0 ]; then
-        if counts="$(test_log_counts "$log")"; then
+        if counts="$(test_log_counts "$log" "${filters[@]}")"; then
             echo "TEST_COUNT=${stage} ${counts}"
         else
             echo "gate: ${stage} has missing or empty test binaries (log=${log})" >&2
@@ -301,8 +404,9 @@ run_tests() {
 }
 
 run_ubs() {
-    local expected actual scanner installed expected_sha expected_contract_sha tool_dir
-    expected="$(tr -d '[:space:]' < .github/workflows/ubs-version.txt)"
+    local expected actual scanner installed installed_modules expected_sha expected_contract_sha tool_dir
+    local source rust_source=0 ast_engine="" ast_sha="" scanner_rc
+    expected="$(tr -d '[:space:]' < scripts/ubs-version.txt)"
     # The runner verifies its language modules against embedded release hashes.
     # Updating the pin also requires reviewing the new runner digest here.
     if [ "$expected" != v5.4.4 ]; then
@@ -318,10 +422,16 @@ run_ubs() {
     installed="$(command -v ubs || true)"
     if [ -n "$installed" ] && [ "$(sha256sum "$installed" | cut -d' ' -f1)" = "$expected_sha" ]; then
         cp "$installed" "$scanner" || return 1
+        # Reuse the pinned bundle without sharing its writable cache. The
+        # runner still verifies every copied module/helper against its pins.
+        installed_modules="$(dirname "$installed")/modules"
+        if [ -d "$installed_modules" ]; then
+            cp -R "$installed_modules" "$tool_dir/modules" || return 1
+        fi
     else
         echo "gate: acquiring pinned UBS ${expected} in ${tool_dir}"
         curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-            --max-time 60 --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' \
+            --max-time 60 --user-agent 'cass-gate (+https://github.com/Dicklesworthstone/coding_agent_session_search)' \
             "https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/${expected}/ubs" \
             --output "$scanner" || return 1
     fi
@@ -333,10 +443,13 @@ run_ubs() {
     # runner without its contract would classify every explicit target as
     # unsupported and exit without scanning anything.
     mkdir -p "$tool_dir/modules" || return 1
-    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-        --max-time 60 --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' \
-        "https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/${expected}/modules/contract.json" \
-        --output "$tool_dir/modules/contract.json" || return 1
+    if [ ! -f "$tool_dir/modules/contract.json" ] || \
+       [ "$(sha256sum "$tool_dir/modules/contract.json" | cut -d' ' -f1)" != "$expected_contract_sha" ]; then
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --max-time 60 --user-agent 'cass-gate (+https://github.com/Dicklesworthstone/coding_agent_session_search)' \
+            "https://raw.githubusercontent.com/Dicklesworthstone/ultimate_bug_scanner/${expected}/modules/contract.json" \
+            --output "$tool_dir/modules/contract.json" || return 1
+    fi
     if [ "$(sha256sum "$tool_dir/modules/contract.json" | cut -d' ' -f1)" != "$expected_contract_sha" ]; then
         echo "gate: UBS routing contract bytes differ from the pinned release" >&2
         return 1
@@ -350,8 +463,25 @@ run_ubs() {
         return 0
     fi
     printf 'UBS_FILE=%s\n' "$@"
+    for source in "$@"; do
+        [[ "$source" = *.rs ]] && rust_source=1
+    done
+    if [ "$rust_source" -eq 1 ]; then
+        ast_engine="$(command -v ast-grep)" || ast_engine=""
+        if [ -n "$ast_engine" ]; then
+            ast_sha="$(sha256sum "$ast_engine" | cut -d' ' -f1)" || return 2
+        fi
+        verify_ubs_rust_engine "$ast_engine" "$tool_dir" || return 2
+        echo "UBS_RUST_AST_SHA256=$ast_sha"
+    fi
     # Text retains categories and source samples needed to diagnose a red gate.
     bash "$scanner" --module-dir="$tool_dir/modules" --no-auto-update --format=text --ci --fail-on-warning "$@"
+    scanner_rc=$?
+    if [ "$rust_source" -eq 1 ] && [ "$(sha256sum "$ast_engine" | cut -d' ' -f1)" != "$ast_sha" ]; then
+        echo "gate: ast-grep changed during the Rust scan; refusing its result" >&2
+        return 2
+    fi
+    return "$scanner_rc"
 }
 
 # Every stage records its own exit code and preserves complete test output.
@@ -359,7 +489,10 @@ lib_stage=""
 if [ "$RUN_LIB" = 1 ]; then
     # A wedged test (the bet45 class: a producer parked forever at ~0 CPU)
     # would otherwise hold the fleet admission until the job's own ceiling.
-    # `timeout` turns that into a loud EXIT=124 on this stage instead.
+    # `timeout` turns that into a loud EXIT=124 on this stage instead. It
+    # bounds the test run only: lib-build compiles first, because a loaded
+    # worker can spend the whole budget compiling (gate b82: lib-tests EXIT=124
+    # before any test ran, after a 72-minute clippy compile).
     LIB_TIMEOUT="${GATE_LIB_TIMEOUT_SECS:-2400}"
     if [[ ! "$LIB_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
         echo "gate: GATE_LIB_TIMEOUT_SECS must be a positive integer" >&2
@@ -367,14 +500,22 @@ if [ "$RUN_LIB" = 1 ]; then
     fi
     read -r -a filter_words <<< "$LIB_FILTER"
     filter_args=""
-    [ "${#filter_words[@]}" -eq 0 ] || printf -v filter_args ' %q' "${filter_words[@]}"
-    lib_stage="run_tests lib-tests timeout ${LIB_TIMEOUT} cargo test --locked -j ${BUILD_JOBS} --lib -- --test-threads=${BUILD_JOBS} ${filter_args};"
+    filter_check_args=""
+    if [ "${#filter_words[@]}" -gt 0 ]; then
+        printf -v filter_args ' %q' "${filter_words[@]}"
+        for fw in "${filter_words[@]}"; do
+            printf -v fw_q ' --filter %q' "$fw"
+            filter_check_args+="$fw_q"
+        done
+    fi
+    lib_stage="cargo test --locked -j ${BUILD_JOBS} --lib --no-run; echo STAGE=lib-build EXIT=\$?; \
+run_tests lib-tests${filter_check_args} timeout ${LIB_TIMEOUT} cargo test --locked -j ${BUILD_JOBS} --lib -- --test-threads=${BUILD_JOBS} ${filter_args};"
 fi
 # Every stage the remote script will run, in order. The receipt check below
 # requires each one to report: a job cut short by the fleet's SSH ceiling
 # leaves later stages missing, and a missing stage is RED, never green.
 EXPECTED_STAGES=(source-identity source-freshness fmt clippy)
-[ "$RUN_LIB" = 1 ] && EXPECTED_STAGES+=(lib-tests)
+[ "$RUN_LIB" = 1 ] && EXPECTED_STAGES+=(lib-build lib-tests)
 integration_stage=""
 if [ "$RUN_INTEGRATION" = 1 ]; then
     declare -A integration_targets=()
@@ -396,10 +537,39 @@ if [ "$RUN_INTEGRATION" = 1 ]; then
         fi
         read -r -a filter_words <<< "$filter"
         filter_args=""
-        [ "${#filter_words[@]}" -eq 0 ] || printf -v filter_args ' %q' "${filter_words[@]}"
-        integration_stage+="run_tests test-${t} cargo test --locked -j ${BUILD_JOBS} --test ${t} -- --test-threads=${BUILD_JOBS} ${filter_args};"
+        filter_check_args=""
+        if [ "${#filter_words[@]}" -gt 0 ]; then
+            printf -v filter_args ' %q' "${filter_words[@]}"
+            for fw in "${filter_words[@]}"; do
+                printf -v fw_q ' --filter %q' "$fw"
+                filter_check_args+="$fw_q"
+            done
+        fi
+        integration_stage+="run_tests test-${t}${filter_check_args} cargo test --locked -j ${BUILD_JOBS} --test ${t} -- --test-threads=${BUILD_JOBS} ${filter_args};"
         EXPECTED_STAGES+=("test-${t}")
     done
+fi
+if [ "$RUN_INTEGRATION" = 1 ] && [ "$RUN_BIN" = 1 ]; then
+    # The cass bin is `test = false`, so the unit tests of its own modules
+    # (logical_archive's backup/restore codec, the CLI modules) ran in no gate;
+    # one hung for hours unseen (m5cob). search_service's share runs as
+    # --test search_service. Every other skip names the bead whose fix
+    # removes it.
+    BIN_TIMEOUT="${GATE_BIN_TIMEOUT_SECS:-900}"
+    if [[ ! "$BIN_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+        echo "gate: GATE_BIN_TIMEOUT_SECS must be a positive integer" >&2
+        exit 2
+    fi
+    BIN_SKIPS=(
+        search_service::
+        logical_archive::import::publication_tests::publication_materializes_wal_rows_without_borrowing_replay_sidecars # svhcf
+        logical_archive::export::ordering_tests::explicit_or_unattested_collations_keep_binary_order_and_verify # p94yt
+    )
+    printf -v bin_skip_args ' --skip %q' "${BIN_SKIPS[@]}"
+    # As for lib-tests, the timeout bounds the test run, not the compile.
+    integration_stage+="cargo test --locked -j ${BUILD_JOBS} --bin cass --no-run; echo STAGE=bin-build EXIT=\$?; \
+run_tests bin-cass timeout ${BIN_TIMEOUT} cargo test --locked -j ${BUILD_JOBS} --bin cass -- --test-threads=${BUILD_JOBS}${bin_skip_args};"
+    EXPECTED_STAGES+=(bin-build bin-cass)
 fi
 golden_regen_stage=""
 golden_stage=""
@@ -425,8 +595,21 @@ fi;"
     EXPECTED_STAGES+=(docs-build docs-binary-identity docs-truth)
 fi
 
-REMOTE_SCRIPT="$(declare -f test_log_counts run_tests run_fmt run_ubs prepare_compile_inputs)
-set -o pipefail
+# RCH does not forward ambient Cargo settings unless they are allowlisted,
+# and its worker profile can then replace the requested debug-info setting.
+# Carry only these build-resource choices in the actual batch. Unset values
+# retain worker defaults; assertion, feature, scanner and timeout policy stays
+# unchanged. Quote values as shell data, including empty or invalid values,
+# so Cargo still validates them instead of executing or silently dropping them.
+cargo_profile_env=""
+for cargo_env_key in CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG; do
+    if [[ -v "$cargo_env_key" ]]; then
+        printf -v cargo_env_export 'export %s=%q\n' "$cargo_env_key" "${!cargo_env_key}"
+        cargo_profile_env+="$cargo_env_export"
+    fi
+done
+REMOTE_SCRIPT="$(declare -f test_log_counts run_tests run_fmt run_ubs prepare_compile_inputs verify_ubs_rust_engine)
+${cargo_profile_env}set -o pipefail
 echo SOURCE_HEAD=${SOURCE_HEAD}
 prepare_compile_inputs '${SOURCE_PATHS}' '${SOURCE_CONTENT}' || exit 1
 run_fmt; echo STAGE=fmt EXIT=\$?; \
@@ -437,6 +620,11 @@ run_ubs ${UBS_FILES_ARG}; echo STAGE=ubs EXIT=\$?; echo STAGE=job-complete EXIT=
 # admission before any product test runs. UBS remains mandatory and blocking.
 EXPECTED_STAGES+=(ubs job-complete)
 
+if [ "$PRINT_REMOTE_SCRIPT" = 1 ]; then
+    printf '%s\n' "$REMOTE_SCRIPT"
+    exit 0
+fi
+
 run_once() {
     # Match .cargo/config.toml: storage futures have exceeded a 16 MiB stack.
     # This is virtual address reservation; pages are committed as needed.
@@ -444,7 +632,7 @@ run_once() {
         env CARGO_TARGET_DIR="$TARGET_DIR" RUST_MIN_STACK=134217728 UBS_MODULE_TIMEOUT="$UBS_TIMEOUT" bash -c "$REMOTE_SCRIPT"
         return $?
     fi
-    RCH_REQUIRE_REMOTE=1 rch exec --job --result-dir tests/golden -- env CARGO_TARGET_DIR="$TARGET_DIR" RUST_MIN_STACK=134217728 UBS_MODULE_TIMEOUT="$UBS_TIMEOUT" bash -c "$REMOTE_SCRIPT"
+    RCH_REQUIRE_REMOTE=1 "${GATE_RCH:-rch}" exec --job --result-dir tests/golden -- env CARGO_TARGET_DIR="$TARGET_DIR" RUST_MIN_STACK=134217728 UBS_MODULE_TIMEOUT="$UBS_TIMEOUT" bash -c "$REMOTE_SCRIPT"
 }
 
 # The receipt survives a RED run for post-mortem (GATE_RECEIPT_FILE overrides).

@@ -40,6 +40,17 @@ fn base_cmd(temp_home: &std::path::Path) -> Command {
     cmd.env("XDG_CONFIG_HOME", temp_home.join(".config"));
     // Specific overrides if needed (some might fallback to other paths, but HOME usually covers it)
     cmd.env("CODEX_HOME", temp_home.join(".codex"));
+    // HOME does not isolate Claude Code on Windows (its home comes from the
+    // profile known folder) or under an inherited CLAUDE_CONFIG_DIR; either
+    // way the host's real sessions would be indexed into the test archive.
+    cmd.env("CLAUDE_CONFIG_DIR", temp_home.join(".claude"));
+    // Once the data dir holds agent_search.db, the Aider connector's default
+    // roots are the working directory (depth 5) and HOME. Inheriting the test
+    // runner's cwd, the checkout root, indexed its Aider histories
+    // (tests/fixtures/aider, plus a git-ignored one a checkout may hold) into
+    // every archive here, so exact conversation counts failed. A test that
+    // needs a different working directory still sets its own.
+    cmd.current_dir(temp_home);
     cmd
 }
 
@@ -398,6 +409,9 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
             .env("CODEX_HOME", home.join(".codex"))
+            // On Windows the default ~/.cursor/projects is the profile known
+            // folder, which ignores HOME and USERPROFILE.
+            .env("CASS_CURSOR_PROJECTS_ROOT", home.join(".cursor/projects"))
             .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
             .env("RUST_MIN_STACK", "134217728");
         cmd
@@ -425,7 +439,9 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
     fs::create_dir_all(&transcript_dir).unwrap();
     let transcript = transcript_dir.join("gh459-session.jsonl");
     fs::write(&transcript, "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"gh459needle retained chat\"}]}}\n").unwrap();
-    fs::File::open(&transcript)
+    fs::File::options()
+        .write(true)
+        .open(&transcript)
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(100)))
         .unwrap();
@@ -635,7 +651,9 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
     assert_eq!(search_count(Some(&correct)), 0);
     let sidecar = project.join(".workspace-trusted");
     fs::write(&sidecar, json!({"workspacePath":correct}).to_string()).unwrap();
-    fs::File::open(&sidecar)
+    fs::File::options()
+        .write(true)
+        .open(&sidecar)
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(100)))
         .unwrap();
@@ -723,7 +741,9 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
         0
     );
     fs::write(&sidecar, "{malformed").unwrap();
-    fs::File::open(&sidecar)
+    fs::File::options()
+        .write(true)
+        .open(&sidecar)
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(100)))
         .unwrap();
@@ -1040,6 +1060,71 @@ fn index_full_rebuilds() {
     ]);
 
     cmd2.assert().success();
+}
+
+/// zp0fp (GH #374): `index --full` over an archive whose SQLite header is
+/// destroyed refuses as data corruption (exit 5, kind `storage`, not
+/// retryable), routes to the doctor recovery that can rebuild from a verified
+/// raw mirror instead of an external `sqlite3 '.recover'`, and leaves the
+/// archive's bytes untouched. Before: exit 9, kind `index`, retryable, and a
+/// suggestion to bypass the guard.
+#[test]
+fn index_refuses_a_malformed_archive_with_the_doctor_recovery_route() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    base_cmd(tmp.path())
+        .args(["index", "--json", "--data-dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+
+    let db_path = data_dir.join("agent_search.db");
+    let mut damaged = fs::read(&db_path).unwrap();
+    damaged[..100].fill(0);
+    fs::write(&db_path, &damaged).unwrap();
+
+    let output = base_cmd(tmp.path())
+        .args(["index", "--full", "--json", "--data-dir"])
+        .arg(&data_dir)
+        .env("CASS_AUTO_REFRESH", "0")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    // A failed `index --json` run reports through its own result payload
+    // (`success: false` with top-level `kind`/`retryable` and the message in
+    // `error`); failures before the run use the `{"error": {...}}` envelope.
+    let error = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find_map(|payload| match &payload["error"] {
+            serde_json::Value::Object(_) => Some(payload["error"].clone()),
+            serde_json::Value::String(message) if payload["kind"].is_string() => {
+                Some(serde_json::json!({
+                    "kind": payload["kind"],
+                    "retryable": payload["retryable"],
+                    "message": message,
+                }))
+            }
+            _ => None,
+        })
+        .expect("a JSON error report");
+    assert_eq!(error["kind"], "storage", "{error}");
+    assert_eq!(error["retryable"], false, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("malformed"), "{message}");
+    assert!(message.contains("cass doctor --fix --json"), "{message}");
+    assert!(
+        message.contains("cass doctor repair --dry-run --json"),
+        "{message}"
+    );
+    assert!(!message.contains(".recover'"), "{message}");
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        damaged,
+        "the refusal must leave the archive untouched"
+    );
 }
 
 #[test]
@@ -1491,6 +1576,194 @@ fn make_codex_session(
     file
 }
 
+/// dnluu: the index command must publish freshness evidence after its final
+/// canonical writes and WAL checkpoint. Search must not be needed to repair
+/// the evidence before the health preflight can accept a successful index.
+#[test]
+fn index_publishes_fresh_lexical_authority_after_full_incremental_noop_and_force_runs() {
+    use coding_agent_search::franken_sync::compat::ConnectionExt;
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("data");
+    let codex_home = home.join(".codex");
+    let command = || {
+        let mut cmd = base_cmd(home);
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", &codex_home)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("RUST_MIN_STACK", "134217728")
+            .arg("--data-dir")
+            .arg(&data_dir);
+        cmd
+    };
+
+    make_codex_session(
+        &codex_home,
+        "2026/11/05",
+        "rollout-freshness-initial.jsonl",
+        "freshlexicalinitial",
+    );
+    for stage in ["full", "incremental", "noop", "force"] {
+        if stage == "incremental" {
+            make_codex_session(
+                &codex_home,
+                "2026/11/05",
+                "rollout-freshness-appended.jsonl",
+                "freshlexicalappended",
+            );
+        }
+        let mut index = command();
+        index.args(["index", "--json", "--no-progress-events"]);
+        if stage == "full" {
+            index.arg("--full");
+        } else if stage == "force" {
+            index.arg("--force-rebuild");
+        }
+        let output = index.output().expect("run index journey step");
+        assert!(
+            output.status.success(),
+            "{stage}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["success"], true, "{stage}: {payload}");
+
+        // Read both truth surfaces before any search can self-heal the index.
+        for surface in ["status", "health"] {
+            let output = command()
+                .args([surface, "--json", "--stale-threshold", "3600"])
+                .output()
+                .expect("read index readiness");
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{stage} {surface}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(state["healthy"], true, "{stage} {surface}: {state}");
+            assert_eq!(
+                state["index"]["status"], "ready",
+                "{stage} {surface}: {state}"
+            );
+            assert_eq!(state["index"]["fresh"], true, "{stage} {surface}: {state}");
+        }
+        let keyword = if stage == "full" {
+            "freshlexicalinitial"
+        } else {
+            "freshlexicalappended"
+        };
+        let output = command()
+            .args(["search", keyword, "--robot", "--mode", "lexical"])
+            .output()
+            .expect("search indexed session");
+        assert!(output.status.success(), "{stage}: {output:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            payload["hits"].as_array().unwrap().len(),
+            2,
+            "{stage}: {payload}"
+        );
+    }
+
+    // Apply the existing large-incremental policy to this small fixture. Its
+    // metadata writes change the epoch, but a routine run with no audit budget
+    // must not scan the corpus or turn counts into a fresh content proof.
+    let checkpoint_path = coding_agent_search::search::tantivy::expected_index_dir(&data_dir)
+        .join(".lexical-rebuild-state.json");
+    let before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&checkpoint_path).unwrap()).unwrap();
+    let output = command()
+        .env(
+            "CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES",
+            "0",
+        )
+        .args(["index", "--json", "--no-progress-events"])
+        .output()
+        .expect("run incremental index with deferred content audit");
+    assert!(output.status.success(), "{output:?}");
+    let deferred: serde_json::Value =
+        serde_json::from_slice(&fs::read(&checkpoint_path).unwrap()).unwrap();
+    assert_eq!(
+        deferred["completed_source_epoch"], before["completed_source_epoch"],
+        "a deferred content audit must not renew the source epoch"
+    );
+    let output = command()
+        .args(["health", "--json", "--stale-threshold", "3600"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["index"]["status"], "unverified", "{state}");
+
+    // An explicit full index remains able to certify the same archive even
+    // when automatic incremental auditing is disabled.
+    let output = command()
+        .env(
+            "CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES",
+            "0",
+        )
+        .args(["index", "--full", "--json", "--no-progress-events"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let output = command()
+        .args(["health", "--json", "--stale-threshold", "3600"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["index"]["status"], "ready", "{state}");
+    assert_eq!(state["index"]["fresh"], true, "{state}");
+
+    // A same-count canonical edit outside indexing must still invalidate the
+    // published proof. Fixing the successful journey must not certify by counts
+    // alone or stamp a new epoch onto content that Quill has never indexed.
+    let storage = FrankenStorage::open(&data_dir.join("agent_search.db")).unwrap();
+    assert_eq!(storage.total_message_count().unwrap(), 4);
+    let changed = storage
+        .raw()
+        .execute_compat(
+            "UPDATE messages SET content = ?1 WHERE idx = 0",
+            coding_agent_search::franken_sync::params!["changedcanonicalmessage"],
+        )
+        .unwrap();
+    assert_eq!(changed, 2);
+    assert_eq!(storage.total_message_count().unwrap(), 4);
+    storage.close_without_checkpoint().unwrap();
+    for surface in ["status", "health"] {
+        let output = command()
+            .args([surface, "--json", "--stale-threshold", "3600"])
+            .output()
+            .expect("read readiness after canonical edit");
+        assert_eq!(
+            output.status.code(),
+            Some(if surface == "health" { 1 } else { 0 }),
+            "{surface}: {output:?}"
+        );
+        let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(state["healthy"], false, "{surface}: {state}");
+        assert_eq!(state["index"]["status"], "unverified", "{surface}: {state}");
+        assert_eq!(state["index"]["fresh"], false, "{surface}: {state}");
+    }
+}
+
 #[test]
 #[serial]
 fn watch_once_indexes_real_aider_session_with_deferred_tantivy_open() {
@@ -1592,7 +1865,9 @@ fn gh478_watch_once_retains_codex_hint_when_symlink_target_has_no_provider_marke
         "unrequestedneighborneedle",
     );
     for source in [&regular, &real, &neighbor] {
-        fs::File::open(source)
+        fs::File::options()
+            .write(true)
+            .open(source)
             .unwrap()
             .set_times(
                 fs::FileTimes::new()
@@ -2797,6 +3072,233 @@ fn gh413_full_rebuild_drains_when_one_conversation_exceeds_the_inflight_budget()
     }
 }
 
+/// GH #483: `cass index --full --rebuild-profile bounded` runs the documented
+/// single-core, low-memory rebuild on a skewed corpus (one long conversation
+/// ahead of many small ones), indexes every message, reports the settings it
+/// used and where each came from, and leaves both kinds of conversation
+/// searchable. An explicit `CASS_TANTIVY_REBUILD_*` value still beats the
+/// preset; the default run reports no preset values; an unknown preset is a
+/// usage error.
+///
+/// No-claim: this proves the preset reaches the live rebuild on a tiny
+/// corpus. It does not measure peak RSS or wall time on the reporter's 504K
+/// message archive, and resume after SIGTERM is the source-ledger's contract.
+#[test]
+#[serial]
+fn gh483_bounded_rebuild_profile_indexes_a_skewed_corpus_and_reports_its_settings() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let codex_root = data_dir.join(".codex").join("sessions");
+    fs::create_dir_all(&codex_root).unwrap();
+
+    let write_session = |name: &str, session_id: &str, turns: &[(String, String)]| {
+        let mut sample = serde_json::to_string(&serde_json::json!({
+            "timestamp": "2025-09-30T15:42:34.559Z",
+            "type": "session_meta",
+            "payload": {"id": session_id, "cwd": "/test/workspace", "cli_version": "0.42.0"}
+        }))
+        .unwrap();
+        sample.push('\n');
+        for (user, assistant) in turns {
+            for (role, kind, text) in [
+                ("user", "input_text", user),
+                ("assistant", "text", assistant),
+            ] {
+                sample.push_str(
+                    &serde_json::to_string(&serde_json::json!({
+                        "timestamp": "2025-09-30T15:42:36.190Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": role,
+                            "content": [{"type": kind, "text": text}]
+                        }
+                    }))
+                    .unwrap(),
+                );
+                sample.push('\n');
+            }
+        }
+        fs::write(codex_root.join(name), sample).unwrap();
+    };
+    let giant_turns: Vec<(String, String)> = (0..600)
+        .map(|turn| {
+            (
+                format!("gh483 giant question {turn} about the wedged archive"),
+                format!("gh483 giant answer {turn}"),
+            )
+        })
+        .chain(std::iter::once((
+            "gh483 giant late needle".to_string(),
+            "gh483 giant closing answer".to_string(),
+        )))
+        .collect();
+    write_session("rollout-giant.jsonl", "gh483-giant", &giant_turns);
+    for small in 0..40 {
+        write_session(
+            &format!("rollout-small-{small:02}.jsonl"),
+            &format!("gh483-small-{small:02}"),
+            &[(
+                format!("gh483 small marker {small:02}"),
+                format!("gh483 small reply {small:02}"),
+            )],
+        );
+    }
+    let expected_messages = 2 * giant_turns.len() + 2 * 40;
+
+    let index = |extra_env: &[(&str, &str)], profile: Option<&str>| {
+        let mut cmd = base_cmd(tmp.path());
+        cmd.env("CODEX_HOME", data_dir.join(".codex"));
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        cmd.args([
+            "index",
+            "--full",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "--no-progress-events",
+        ]);
+        if let Some(profile) = profile {
+            cmd.args(["--rebuild-profile", profile]);
+        }
+        let output = cmd
+            .timeout(std::time::Duration::from_secs(600))
+            .output()
+            .expect("run cass index");
+        assert!(
+            output.status.success(),
+            "index --full {profile:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("index json")
+    };
+    let settings_by_env = |report: &serde_json::Value| {
+        report["rebuild_profile"]["settings"]
+            .as_array()
+            .expect("settings array")
+            .iter()
+            .map(|setting| {
+                (
+                    setting["env"].as_str().unwrap().to_string(),
+                    (
+                        setting["value"].as_u64().unwrap(),
+                        setting["source"].clone(),
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    let bounded = index(&[], Some("bounded"));
+    assert_eq!(bounded["conversations"], 41, "{bounded}");
+    assert_eq!(bounded["messages"], expected_messages, "{bounded}");
+    let profile = &bounded["rebuild_profile"];
+    assert_eq!(profile["name"], "bounded");
+    let settings = settings_by_env(&bounded);
+    assert_eq!(settings.len(), 5, "{profile}");
+    for (env, expected) in [
+        ("CASS_TANTIVY_REBUILD_WORKERS", 1),
+        ("CASS_TANTIVY_REBUILD_PAGE_PREP_WORKERS", 1),
+        ("CASS_TANTIVY_REBUILD_PIPELINE_CHANNEL_SIZE", 1),
+        ("CASS_TANTIVY_REBUILD_BATCH_FETCH_CONVERSATIONS", 64),
+        ("CASS_TANTIVY_REBUILD_COMMIT_EVERY_MESSAGE_BYTES", 64 << 20),
+    ] {
+        assert_eq!(
+            settings.get(env),
+            Some(&(expected, serde_json::json!("profile"))),
+            "{env}: {profile}"
+        );
+    }
+    let effective = &profile["effective"];
+    assert_eq!(effective["workers"], 1, "{profile}");
+    assert_eq!(effective["page_prep_workers"], 1, "{profile}");
+    assert_eq!(effective["staged_merge_workers"], 1, "{profile}");
+    assert_eq!(effective["pipeline_channel_size"], 1, "{profile}");
+    assert_eq!(
+        effective["steady_batch_fetch_conversations"], 64,
+        "{profile}"
+    );
+    assert_eq!(
+        effective["steady_commit_every_message_bytes"],
+        64 << 20,
+        "{profile}"
+    );
+
+    for needle in ["gh483 giant late needle", "gh483 small marker 37"] {
+        let output = base_cmd(tmp.path())
+            .env("CODEX_HOME", data_dir.join(".codex"))
+            .args([
+                "search",
+                needle,
+                "--json",
+                "--mode",
+                "lexical",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run cass search");
+        assert!(
+            output.status.success(),
+            "search {needle:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let hits = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .expect("search json")["hits"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            hits.iter().any(|hit| hit["content"]
+                .as_str()
+                .is_some_and(|content| content.contains(needle))),
+            "no hit for {needle:?} after the bounded rebuild: {hits:?}"
+        );
+    }
+
+    // An explicit operator value beats the preset, and says so.
+    let overridden = index(&[("CASS_TANTIVY_REBUILD_WORKERS", "2")], Some("bounded"));
+    assert_eq!(overridden["messages"], expected_messages);
+    let settings = settings_by_env(&overridden);
+    assert_eq!(
+        settings.get("CASS_TANTIVY_REBUILD_WORKERS"),
+        Some(&(2, serde_json::json!("env")))
+    );
+    assert_eq!(
+        settings.get("CASS_TANTIVY_REBUILD_PIPELINE_CHANNEL_SIZE"),
+        Some(&(1, serde_json::json!("profile")))
+    );
+    assert_eq!(overridden["rebuild_profile"]["effective"]["workers"], 2);
+
+    // Without the flag nothing is preset.
+    let default = index(&[], None);
+    assert_eq!(default["messages"], expected_messages);
+    assert_eq!(default["rebuild_profile"]["name"], "default");
+    assert_eq!(
+        default["rebuild_profile"]["settings"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        default["rebuild_profile"]["effective"]["pipeline_channel_size"],
+        4
+    );
+
+    base_cmd(tmp.path())
+        .args([
+            "index",
+            "--full",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "--rebuild-profile",
+            "tiny",
+        ])
+        .assert()
+        .code(2);
+}
+
 /// GH #439 / WS-B.2c: the post-publish fallback-FTS repair runs after the
 /// lexical generation is published, in phase 0, and used to emit no liveness
 /// signal — so the stall watchdog killed healthy `cass index --full` runs on
@@ -3895,16 +4397,13 @@ fn gh439_slow_post_publish_fts_repair_is_not_aborted_while_it_heartbeats() {
     );
 }
 
-/// GH #382 / g3zyo: the index run's final `wal_checkpoint(TRUNCATE)` is bounded.
-/// On an archive whose frankensqlite writable path loops, that checkpoint never
-/// returned and every run hung after a successful publish. Positive observable:
-/// with the checkpoint parked past a 1 s budget the run still exits 0 within
-/// seconds and leaves the WAL sidecar in place (non-empty) for the next opener;
-/// a plain `cass index` afterwards, unparked, truncates it. Planted negative:
-/// the unparked run truncating the sidecar is what proves the parked run really
-/// skipped the checkpoint rather than never issuing one. No-claim: this proves
-/// the bound, not that the engine no longer loops (that is frankensqlite
-/// 8d012706a, consumed with its release).
+/// GH #382 / #515: final checkpoint timeout must end the process that still
+/// owns the writable operation. Returning success used to detach its thread
+/// and release maintenance admission while that writer could continue. The
+/// same 1 s budget now exits 70 with a checkpoint-timeout diagnostic; durable
+/// messages remain intact and a separate unparked index can recover immediately.
+/// This deliberately changes the old timeout-success contract. A successful
+/// checkpoint still exits 0 and truncates the WAL as before.
 #[test]
 fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
     let tmp = TempDir::new().unwrap();
@@ -3912,6 +4411,7 @@ fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
     let data_dir = home.join("cass_data");
     fs::create_dir_all(&data_dir).unwrap();
     seed_fts_liveness_sessions(home);
+    let db_path = data_dir.join("agent_search.db");
     let wal_path = data_dir.join("agent_search.db-wal");
 
     let started = std::time::Instant::now();
@@ -3926,6 +4426,7 @@ fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
         ])
         .arg(&data_dir)
         .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
         // Discrimination by wall clock: a full run of this fixture takes up
         // to ~30 s on a loaded debug-build fleet worker, so the park is 60 s
         // against a 1 s budget — a run that waited for the parked checkpoint
@@ -3938,12 +4439,76 @@ fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
     let elapsed = started.elapsed();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "a final checkpoint that outlives its budget must not fail the run (GH #382); \
+    assert_eq!(
+        output.status.code(),
+        Some(70),
+        "a timed-out checkpoint must terminate its writer before releasing admission; \
          status={:?}\nstdout={stdout}\nstderr={stderr}",
         output.status
     );
+    let timeout = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find(|value| value["kind"] == "wal-checkpoint-timeout")
+        .unwrap_or_else(|| panic!("no checkpoint-timeout envelope on stderr:\n{stderr}"));
+    assert_eq!(timeout["success"], false, "{timeout}");
+    assert_eq!(timeout["code"], 70, "{timeout}");
+    assert_eq!(timeout["retryable"], true, "{timeout}");
+    assert_eq!(timeout["context"], "index run", "{timeout}");
+    assert_eq!(timeout["deadline_ms"], 1_000, "{timeout}");
+    let status = base_cmd(home)
+        .current_dir(home)
+        .args(["status", "--json", "--data-dir"])
+        .arg(&data_dir)
+        .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .output()
+        .expect("run cass status after the reaped checkpoint");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap_or_else(|err| {
+        panic!(
+            "status --json must print JSON ({err}); stdout={} stderr={}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        )
+    });
+    assert_eq!(
+        status["rebuild"]["active"], false,
+        "a reaped checkpoint owner must not retain active indexing admission: {status}"
+    );
+    let archive_contents = || {
+        use coding_agent_search::franken_sync::compat::{
+            ConnectionExt, OpenFlags, RowExt, open_with_flags,
+        };
+
+        let connection =
+            open_with_flags(&db_path.to_string_lossy(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("strictly read the durable archive after checkpoint process exit");
+        let messages = connection
+            .query_map_collect(
+                "SELECT content FROM messages ORDER BY content",
+                &[],
+                |row| row.get_typed::<String>(0),
+            )
+            .expect("canonical messages");
+        for row in connection.query("PRAGMA integrity_check").unwrap() {
+            assert_eq!(row.get_typed::<String>(0).unwrap(), "ok");
+        }
+        assert!(
+            connection
+                .query("PRAGMA foreign_key_check")
+                .unwrap()
+                .is_empty()
+        );
+        connection.close_without_checkpoint().unwrap();
+        messages
+    };
+    let expected_messages = [
+        "fts liveness alpha",
+        "fts liveness alpha_response",
+        "fts liveness beta",
+        "fts liveness beta_response",
+    ];
+    assert_eq!(archive_contents(), expected_messages);
     let parked_elapsed = elapsed;
     // A WAL that still carries frames is larger than its 32-byte header; a
     // truncated one (frankensqlite keeps the header on TRUNCATE) is exactly 32.
@@ -3951,7 +4516,7 @@ fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
     let wal_bytes_after_parked_run = fs::metadata(&wal_path).map(|meta| meta.len()).unwrap_or(0);
     assert!(
         wal_bytes_after_parked_run > WAL_HEADER_BYTES,
-        "the skipped checkpoint must leave the WAL frames for the next opener; \
+        "the interrupted checkpoint must leave the WAL frames for the next opener; \
          wal_bytes={wal_bytes_after_parked_run}\nstderr={stderr}"
     );
 
@@ -3961,6 +4526,7 @@ fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
         .args(["index", "--json", "--no-progress-events", "--data-dir"])
         .arg(&data_dir)
         .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
         .output()
         .expect("run a plain cass index without the park");
     let plain_elapsed = started.elapsed();
@@ -3968,6 +4534,12 @@ fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
         output.status.success(),
         "the next plain run must succeed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(archive_contents(), expected_messages);
+    assert!(
+        fs::read(data_dir.join("index-run.lock"))
+            .unwrap()
+            .is_empty()
     );
     // The bound, measured against the same worker's load: a run that waited
     // for the 60 s park would take at least the plain run plus 60 s; a
@@ -4054,6 +4626,17 @@ fn gh439_parked_post_publish_fts_repair_still_aborts_with_the_index_stalled_enve
 /// proves the resume contract, not its scale.
 #[test]
 fn gh440_plain_index_resumes_a_force_rebuild_killed_between_commit_and_checkpoint() {
+    assert_plain_index_recovers_killed_lexical_commit(false);
+}
+
+/// GH #496: the final ingest tail must enter the durable pending-commit
+/// protocol before segment folding, even when no periodic commit was due.
+#[test]
+fn gh496_plain_index_resumes_a_fresh_tail_killed_between_commit_and_checkpoint() {
+    assert_plain_index_recovers_killed_lexical_commit(true);
+}
+
+fn assert_plain_index_recovers_killed_lexical_commit(final_tail: bool) {
     use std::io::Write;
     use std::process::{Command as StdCommand, Stdio};
 
@@ -4116,10 +4699,18 @@ fn gh440_plain_index_resumes_a_force_rebuild_killed_between_commit_and_checkpoin
         "fixture must contain canonical messages excluded from lexical search: {initial_checkpoint}"
     );
 
-    // Force-rebuild with one commit per conversation and park after the
-    // second commit, inside the commit-to-checkpoint window.
-    let sentinel = data_dir.join("gh440-kill-sentinel.json");
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("cass"))
+    // Keep the original middle-batch case at one commit per conversation,
+    // parked after commit two. The tail case disables periodic commits and
+    // parks at the first commit, after every canonical document was ingested.
+    let kill_after_commits = if final_tail { "1" } else { "2" };
+    let commit_conversations = if final_tail { "1000" } else { "1" };
+    let sentinel = data_dir.join(if final_tail {
+        "gh496-tail-kill-sentinel.json"
+    } else {
+        "gh440-kill-sentinel.json"
+    });
+    let mut rebuild = StdCommand::new(assert_cmd::cargo::cargo_bin!("cass"));
+    rebuild
         .current_dir(home)
         .args([
             "index",
@@ -4140,7 +4731,10 @@ fn gh440_plain_index_resumes_a_force_rebuild_killed_between_commit_and_checkpoin
             "CASS_TEST_LEXICAL_REBUILD_KILL_AFTER_COMMIT_SENTINEL",
             &sentinel,
         )
-        .env("CASS_TEST_LEXICAL_REBUILD_KILL_AFTER_COMMITS", "2")
+        .env(
+            "CASS_TEST_LEXICAL_REBUILD_KILL_AFTER_COMMITS",
+            kill_after_commits,
+        )
         .env(
             "CASS_TEST_LEXICAL_REBUILD_KILL_AFTER_COMMIT_SLEEP_MS",
             "60000",
@@ -4150,15 +4744,34 @@ fn gh440_plain_index_resumes_a_force_rebuild_killed_between_commit_and_checkpoin
             "CASS_TANTIVY_REBUILD_INITIAL_BATCH_FETCH_CONVERSATIONS",
             "1",
         )
-        .env("CASS_TANTIVY_REBUILD_COMMIT_EVERY_CONVERSATIONS", "1")
+        .env(
+            "CASS_TANTIVY_REBUILD_COMMIT_EVERY_CONVERSATIONS",
+            commit_conversations,
+        )
         .env(
             "CASS_TANTIVY_REBUILD_INITIAL_COMMIT_EVERY_CONVERSATIONS",
-            "1",
+            commit_conversations,
         )
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn force-rebuild");
+        .stderr(Stdio::null());
+    if final_tail {
+        // Child-local limits exceed this six-session corpus across every
+        // periodic commit trigger; inherited small benchmark settings must
+        // not turn the final-tail test into another middle-batch test.
+        for name in [
+            "CASS_TANTIVY_REBUILD_INITIAL_COMMIT_EVERY_MESSAGES",
+            "CASS_TANTIVY_REBUILD_COMMIT_EVERY_MESSAGES",
+        ] {
+            rebuild.env(name, "1000000");
+        }
+        for name in [
+            "CASS_TANTIVY_REBUILD_INITIAL_COMMIT_EVERY_MESSAGE_BYTES",
+            "CASS_TANTIVY_REBUILD_COMMIT_EVERY_MESSAGE_BYTES",
+        ] {
+            rebuild.env(name, "16777216");
+        }
+    }
+    let mut child = rebuild.spawn().expect("spawn force-rebuild");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     let payload: serde_json::Value = loop {
@@ -4172,7 +4785,7 @@ fn gh440_plain_index_resumes_a_force_rebuild_killed_between_commit_and_checkpoin
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "force-rebuild never reached the second staged commit"
+            "force-rebuild never reached staged commit {kill_after_commits}"
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
@@ -4182,10 +4795,22 @@ fn gh440_plain_index_resumes_a_force_rebuild_killed_between_commit_and_checkpoin
         committed_docs > checkpoint_docs,
         "the kill window must have the authority ahead of the checkpoint: {payload}"
     );
+    if final_tail {
+        assert_eq!(
+            committed_docs,
+            initial_checkpoint["indexed_docs"].as_u64().unwrap(),
+            "the interrupted tail commit must contain the full native document set: {payload}"
+        );
+    }
     // 7qirz: mid-rebuild, the lock names the rebuild, not the last preflight
     // step (which is what #483/#497 operators saw for a whole 42-minute pass).
+    // Windows refuses reads of a byte range another process holds locked
+    // (os error 33), so cass mirrors the lock's metadata into
+    // index-run.lock.meta and reads that on a lock conflict
+    // (asset_state::index_run_lock_metadata_sidecar_path). Do the same.
     let lock = fs::read_to_string(data_dir.join("index-run.lock"))
-        .expect("index-run.lock while the rebuild is parked");
+        .or_else(|_| fs::read_to_string(data_dir.join("index-run.lock.meta")))
+        .expect("index-run.lock (or its metadata sidecar) while the rebuild is parked");
     assert!(
         lock.lines().any(|line| line == "phase=lexical:rebuild"),
         "the lock must name the active rebuild: {lock}"
@@ -4542,10 +5167,27 @@ fn gh453_back_to_back_runs_report_retired_segments_and_size_headroom_from_live_b
         "the live figure must exclude the retired files: {snapshot:?}"
     );
     assert_eq!(
+        snapshot.db_growth_allowance_bytes,
+        snapshot.db_bundle_bytes / 16,
+        "{snapshot:?}"
+    );
+    assert!(
+        snapshot.migration_copy_bytes == 0
+            || snapshot.migration_copy_bytes == snapshot.db_bundle_bytes,
+        "the db is copied whole or not at all: {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.lexical_rebuild_basis_bytes, snapshot.lexical_index_bytes,
+        "a live index sizes the rebuild: {snapshot:?}"
+    );
+    assert_eq!(
         snapshot.required_bytes,
-        (512_u64 * 1024 * 1024)
-            .max(snapshot.db_bundle_bytes * 2 + snapshot.lexical_index_bytes * 2),
-        "the requirement doubles only live bytes: {snapshot:?}"
+        (512_u64 * 1024 * 1024).max(
+            snapshot.lexical_rebuild_basis_bytes * 9 / 4
+                + snapshot.db_growth_allowance_bytes
+                + snapshot.migration_copy_bytes
+        ),
+        "the requirement charges only live lexical bytes: {snapshot:?}"
     );
     let retired_note = snapshot
         .notes
@@ -4762,8 +5404,11 @@ struct Gh453Snapshot {
     retired_segment_files: u64,
     retired_segment_bytes: u64,
     lexical_index_bytes: u64,
+    lexical_rebuild_basis_bytes: u64,
     recursive_index_bytes: u64,
     db_bundle_bytes: u64,
+    db_growth_allowance_bytes: u64,
+    migration_copy_bytes: u64,
     required_bytes: u64,
     notes: Vec<String>,
 }
@@ -4891,8 +5536,11 @@ fn gh453_snapshot(home: &std::path::Path, data_dir: &std::path::Path) -> Gh453Sn
         retired_segment_files: field("retired_segment_files"),
         retired_segment_bytes: field("retired_segment_bytes"),
         lexical_index_bytes: field("lexical_index_bytes"),
+        lexical_rebuild_basis_bytes: field("lexical_rebuild_basis_bytes"),
         recursive_index_bytes,
         db_bundle_bytes: field("db_bundle_bytes"),
+        db_growth_allowance_bytes: field("db_growth_allowance_bytes"),
+        migration_copy_bytes: field("migration_copy_bytes"),
         required_bytes: field("required_bytes"),
         notes: readiness["notes"]
             .as_array()
@@ -4903,5 +5551,552 @@ fn gh453_snapshot(home: &std::path::Path, data_dir: &std::path::Path) -> Gh453Sn
                     .collect()
             })
             .unwrap_or_default(),
+    }
+}
+
+/// Rows of `sql` as stock SQLite's CLI reads them, strictly read-only.
+fn stock_sqlite_json(db: &std::path::Path, sql: &str) -> Vec<serde_json::Value> {
+    let output = std::process::Command::new("sqlite3")
+        .args(["-readonly", "-json"])
+        .arg(db)
+        .arg(sql)
+        .output()
+        .expect("run the stock sqlite3 CLI");
+    assert!(
+        output.status.success(),
+        "sqlite3 {sql:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("sqlite3 output is UTF-8");
+    if stdout.trim().is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str(&stdout).expect("sqlite3 -json output parses")
+}
+
+/// Texts in `expected` with no stored copy, and stored texts nobody wrote.
+fn payload_mismatches(expected: &[String], stored: &[String]) -> (usize, usize) {
+    let mut remaining = std::collections::HashMap::<&str, usize>::new();
+    for text in expected {
+        *remaining.entry(text.as_str()).or_default() += 1;
+    }
+    let mut unexpected = 0;
+    for text in stored {
+        match remaining.get_mut(text.as_str()) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => unexpected += 1,
+        }
+    }
+    (remaining.values().sum(), unexpected)
+}
+
+/// gi7k7 (#516): FrankenSQLite's 0.4.10 data-integrity advisory (bd-obwsy)
+/// covers inserts inside an explicit transaction that could corrupt a table
+/// b-tree, which stock SQLite reports as "Rowid N out of order". Every
+/// `cass index` batch writes variable-width rows inside explicit
+/// transactions. This drives the real `cass index --full` over 2,000 messages
+/// 50 to 3,200 characters wide, then has stock SQLite verify the archive:
+/// integrity_check, exact counts, and every message payload.
+#[test]
+fn index_full_variable_width_corpus_passes_stock_sqlite_verification() {
+    let sqlite3_available = std::process::Command::new("sqlite3")
+        .arg("-version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !sqlite3_available {
+        eprintln!(
+            "skipping index_full_variable_width_corpus_passes_stock_sqlite_verification: \
+             the stock verification requires the sqlite3 CLI"
+        );
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let sessions = home.join(".codex/sessions/2026/10/17");
+    fs::create_dir_all(&sessions).unwrap();
+    let data_dir = home.join("cass_data");
+
+    // Deterministic widths and text without a rand dependency (PCG constants).
+    let mut state: u64 = 0x0b5e_0b5e;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    let mut expected = Vec::new();
+    for session in 0..20_u64 {
+        let id = format!("00000000-0000-4000-8000-{session:012}");
+        let mut lines = vec![
+            serde_json::json!({
+                "timestamp": "2026-10-17T10:00:00.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": id,
+                    "timestamp": "2026-10-17T10:00:00.000Z",
+                    "cwd": format!("/tmp/obwsy/{session}"),
+                    "originator": "codex_cli_rs",
+                    "cli_version": "0.1.0"
+                }
+            })
+            .to_string(),
+        ];
+        for message in 0..100_u64 {
+            let width = 50 + usize::try_from(next() % 3_151).unwrap();
+            let mut text = format!("obwsy s{session} m{message} ");
+            while text.len() < width {
+                text.push(char::from(b'a' + u8::try_from(next() % 26).unwrap()));
+            }
+            let (role, kind) = if message % 2 == 0 {
+                ("user", "input_text")
+            } else {
+                ("assistant", "output_text")
+            };
+            lines.push(
+                serde_json::json!({
+                    "timestamp": format!(
+                        "2026-10-17T10:{:02}:{:02}.000Z",
+                        (message + 1) / 60,
+                        (message + 1) % 60
+                    ),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": role,
+                        "content": [{"type": kind, "text": text}]
+                    }
+                })
+                .to_string(),
+            );
+            expected.push(text);
+        }
+        fs::write(
+            sessions.join(format!("rollout-2026-10-17T10-00-00-{id}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+
+    base_cmd(home)
+        .current_dir(home)
+        .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .args(["index", "--full", "--json", "--data-dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+
+    let db = data_dir.join("agent_search.db");
+    assert_eq!(
+        stock_sqlite_json(&db, "PRAGMA integrity_check"),
+        vec![serde_json::json!({"integrity_check": "ok"})],
+        "stock SQLite must find the archive intact"
+    );
+    assert_eq!(
+        stock_sqlite_json(
+            &db,
+            "SELECT (SELECT count(*) FROM conversations) AS conversations, \
+             (SELECT count(*) FROM messages) AS messages",
+        ),
+        vec![serde_json::json!({"conversations": 20, "messages": 2000})]
+    );
+    let stored: Vec<String> = stock_sqlite_json(&db, "SELECT content FROM messages")
+        .into_iter()
+        .map(|row| row["content"].as_str().expect("content is text").to_owned())
+        .collect();
+    assert_eq!(
+        payload_mismatches(&expected, &stored),
+        (0, 0),
+        "every written message must be stored exactly once, byte for byte"
+    );
+
+    // The comparison is not vacuous: one altered text is one missing and one
+    // unexpected payload.
+    let mut altered = expected.clone();
+    altered[1_000].push('!');
+    assert_eq!(payload_mismatches(&altered, &stored), (1, 1));
+}
+
+/// Bead 962e8 (GH #458): stale-on-read catch-up, the scheduled incremental
+/// job and the daemon timer run `cass index --background` without
+/// `--semantic`, so every ingest left the semantic index behind the archive
+/// and semantic search was refused until someone reran `cass index --semantic`.
+/// A background run now extends an existing semantic index by the delta.
+/// Planted negative: a foreground `cass index` (unchanged behavior) leaves the
+/// new message semantically unsearchable. No-bulk guard: an archive without a
+/// semantic index gets none from a background run. The same holds for a tier
+/// published only by `cass models backfill`, which records its own vector
+/// space's watermark and no other.
+#[test]
+fn background_index_keeps_an_existing_semantic_index_current() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let project = home.join(".claude/projects/-bg-semantic");
+    fs::create_dir_all(&project).unwrap();
+    let session = project.join("bg-semantic.jsonl");
+    let append = |ordinal: usize, text: &str| {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&session)
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "type": "user", "sessionId": "bg-semantic",
+                "uuid": format!("bg-semantic-{ordinal}"),
+                "timestamp": format!("2025-11-12T18:3{ordinal}:18.697Z"),
+                "cwd": home.to_string_lossy(),
+                "message": {"role": "user", "content": text}
+            })
+        )
+        .unwrap();
+    };
+    let cass = |data_dir: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CASS_SEMANTIC_EMBEDDER", "hash")
+            .env("RUST_MIN_STACK", "134217728")
+            .args(args)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .timeout(std::time::Duration::from_secs(180));
+        cmd.output().unwrap()
+    };
+    let index = |data_dir: &std::path::Path, args: &[&str]| {
+        let output = cass(data_dir, args);
+        assert!(
+            output.status.success(),
+            "{args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let semantic_top = |data_dir: &std::path::Path, query: &str| {
+        let output = cass(
+            data_dir,
+            &[
+                "search",
+                query,
+                "--mode",
+                "semantic",
+                "--no-maintenance",
+                "--json",
+                "--limit",
+                "1",
+            ],
+        );
+        if !output.status.success() {
+            return Err(output.status.code());
+        }
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        Ok(payload["hits"][0]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
+    };
+
+    let data_dir = home.join("data");
+    append(1, "zzbgalpha first durable note about the parser");
+    index(
+        &data_dir,
+        &[
+            "index",
+            "--full",
+            "--semantic",
+            "--embedder",
+            "hash",
+            "--json",
+        ],
+    );
+    let first = semantic_top(&data_dir, "zzbgalpha").expect("semantic search after --semantic");
+    assert!(first.contains("zzbgalpha"), "top hit: {first}");
+
+    append(2, "zzbgomega appended after the semantic index was built");
+    // Foreground incremental run: unchanged, so the semantic index now lags
+    // the archive and semantic search refuses it.
+    index(&data_dir, &["index", "--embedder", "hash", "--json"]);
+    assert_eq!(
+        semantic_top(&data_dir, "zzbgomega"),
+        Err(Some(15)),
+        "a foreground run must not extend the semantic index"
+    );
+
+    // Background run (what auto-refresh, the scheduler and the daemon spawn):
+    // the lexical scan finds nothing new, but the semantic delta catches up.
+    index(
+        &data_dir,
+        &["index", "--background", "--embedder", "hash", "--json"],
+    );
+    let caught_up =
+        semantic_top(&data_dir, "zzbgomega").expect("semantic search after background run");
+    assert!(caught_up.contains("zzbgomega"), "top hit: {caught_up}");
+    let still = semantic_top(&data_dir, "zzbgalpha").expect("older vectors stay served");
+    assert!(still.contains("zzbgalpha"), "top hit: {still}");
+
+    // No bulk pass: a background run never creates a semantic index.
+    let lexical_only = home.join("lexical-only");
+    index(&lexical_only, &["index", "--full", "--json"]);
+    index(
+        &lexical_only,
+        &["index", "--background", "--embedder", "hash", "--json"],
+    );
+    let vectors = lexical_only.join("vector_index");
+    let fsvi_files = fs::read_dir(&vectors)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "fsvi"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        fsvi_files, 0,
+        "background run must not bulk-embed an archive"
+    );
+
+    // A tier published only by `cass models backfill` (the nightly scheduler's
+    // path) had no embed watermark, so background runs could not extend it and
+    // every ingest turned semantic search off until the next backfill. The
+    // backfill now records its own vector space's watermark.
+    let backfilled = home.join("backfilled");
+    index(&backfilled, &["index", "--full", "--json"]);
+    index(
+        &backfilled,
+        &[
+            "models",
+            "backfill",
+            "--tier",
+            "fast",
+            "--embedder",
+            "hash",
+            "--json",
+        ],
+    );
+    {
+        use coding_agent_search::storage::sqlite::FrankenStorage;
+        let storage = FrankenStorage::open_readonly(&backfilled.join("agent_search.db")).unwrap();
+        let max_id = storage.max_message_id().unwrap();
+        assert!(max_id.is_some());
+        assert_eq!(
+            storage.get_last_embedded_message_id("fnv1a-384").unwrap(),
+            max_id,
+            "a published backfill certifies its own vector space"
+        );
+        assert_eq!(
+            storage.get_last_embedded_message_id("minilm-384").unwrap(),
+            None,
+            "and no other"
+        );
+        storage.close().unwrap();
+    }
+    let served = semantic_top(&backfilled, "zzbgomega").expect("semantic search after backfill");
+    assert!(served.contains("zzbgomega"), "top hit: {served}");
+
+    append(3, "zzbgdelta appended after the backfill published");
+    index(&backfilled, &["index", "--embedder", "hash", "--json"]);
+    assert_eq!(
+        semantic_top(&backfilled, "zzbgdelta"),
+        Err(Some(15)),
+        "a foreground run must not extend the backfilled tier"
+    );
+    index(
+        &backfilled,
+        &["index", "--background", "--embedder", "hash", "--json"],
+    );
+    let caught_up = semantic_top(&backfilled, "zzbgdelta")
+        .expect("backfilled tier served after background run");
+    assert!(caught_up.contains("zzbgdelta"), "top hit: {caught_up}");
+    let still = semantic_top(&backfilled, "zzbgalpha").expect("backfilled vectors stay served");
+    assert!(still.contains("zzbgalpha"), "top hit: {still}");
+}
+
+#[test]
+#[cfg(unix)]
+fn background_semantic_backlog_resumes_under_append_budget() {
+    use coding_agent_search::search::semantic_manifest::SemanticManifest;
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+    use serde_json::{Value, json};
+
+    const EMBEDDER_ID: &str = "fnv1a-384";
+    const TOTAL: usize = 67;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let project = home.join(".claude/projects/-semantic-backlog");
+    fs::create_dir_all(&project).unwrap();
+    let data_dir = home.join("data");
+    let content = |ordinal: usize| {
+        format!(
+            "backlogrecord{ordinal} preserves the complete parser investigation and its durable implementation notes"
+        )
+    };
+    let add_session = |ordinal: usize| {
+        let session = format!("semantic-backlog-{ordinal:03}");
+        let record = json!({
+            "type": "user", "sessionId": session,
+            "uuid": format!("backlog-message-{ordinal}"),
+            "timestamp": "2025-11-12T18:30:18.697Z",
+            "cwd": home.to_string_lossy(),
+            "message": {"role": "user", "content": content(ordinal)}
+        });
+        fs::write(
+            project.join(format!("{session}.jsonl")),
+            format!("{record}\n"),
+        )
+        .unwrap();
+    };
+    let cass = |args: &[&str], append_budget: Option<&str>| {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CASS_SEMANTIC_EMBEDDER", "hash")
+            .env("RUST_MIN_STACK", "134217728")
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .timeout(std::time::Duration::from_secs(180));
+        if let Some(budget) = append_budget {
+            cmd.env("CASS_SEMANTIC_APPEND_MAX_BYTES", budget);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let background = ["index", "--background", "--embedder", "hash", "--json"];
+
+    add_session(0);
+    cass(
+        &[
+            "index",
+            "--full",
+            "--semantic",
+            "--embedder",
+            "hash",
+            "--json",
+        ],
+        None,
+    );
+    // First establish a certified generation. Otherwise an uncertified legacy
+    // tier already takes reconciliation and would not expose the append bug.
+    add_session(1);
+    cass(&background, None);
+    let prior = SemanticManifest::load(&data_dir).unwrap().unwrap();
+    let certificate = &prior.coverage[EMBEDDER_ID];
+    assert_eq!(certificate.doc_count, 2);
+    assert!(prior.checkpoint.is_none());
+    let artifact_path = data_dir.join(&certificate.artifact_path);
+    let parent_path = data_dir.join(&certificate.parent_path);
+    let artifact_bytes = fs::read(&artifact_path).unwrap();
+    let parent_bytes = fs::read(&parent_path).unwrap();
+
+    for ordinal in 2..TOTAL {
+        add_session(ordinal);
+    }
+    // A complete atomic append cannot fit this budget. Maintenance must admit
+    // the tail before inference and checkpoint a bounded reconciliation pass.
+    cass(&background, Some("4096"));
+    let partial = SemanticManifest::load(&data_dir).unwrap().unwrap();
+    let checkpoint = partial.checkpoint.as_ref().expect("durable backlog cursor");
+    assert_eq!(checkpoint.embedder_id, EMBEDDER_ID);
+    assert!(checkpoint.docs_embedded > certificate.doc_count);
+    assert!(checkpoint.docs_embedded < TOTAL as u64);
+    assert!(!checkpoint.cursor_exhausted);
+    assert_eq!(partial.fast_tier, prior.fast_tier);
+    assert_eq!(partial.coverage.get(EMBEDDER_ID), Some(certificate));
+    assert_eq!(fs::read(&artifact_path).unwrap(), artifact_bytes);
+    assert_eq!(fs::read(&parent_path).unwrap(), parent_bytes);
+    {
+        let storage = FrankenStorage::open_readonly(&data_dir.join("agent_search.db")).unwrap();
+        assert_eq!(storage.total_conversation_count().unwrap(), TOTAL);
+        assert_eq!(storage.total_message_count().unwrap(), TOTAL);
+        assert_eq!(
+            storage.get_last_embedded_message_id(EMBEDDER_ID).unwrap(),
+            Some(certificate.max_message_id),
+            "a partial candidate must not acknowledge the unembedded tail"
+        );
+        storage.close().unwrap();
+    }
+
+    // This fresh process must resume the saved cursor despite the old serving
+    // certificate still being valid and the append budget remaining too small.
+    cass(&background, Some("4096"));
+    let completed = SemanticManifest::load(&data_dir).unwrap().unwrap();
+    assert!(completed.checkpoint.is_none(), "backlog did not finish");
+    let complete_certificate = &completed.coverage[EMBEDDER_ID];
+    let artifact = completed.fast_tier.as_ref().unwrap();
+    assert!(artifact.ready);
+    assert!(complete_certificate.matches_artifact(artifact));
+    assert_eq!(artifact.doc_count, TOTAL as u64);
+    assert_eq!(complete_certificate.parent_count, TOTAL as u64);
+    {
+        let storage = FrankenStorage::open_readonly(&data_dir.join("agent_search.db")).unwrap();
+        let max_id = storage.max_message_id().unwrap();
+        assert_eq!(Some(complete_certificate.max_message_id), max_id);
+        assert_eq!(
+            storage.get_last_embedded_message_id(EMBEDDER_ID).unwrap(),
+            max_id
+        );
+        assert_eq!(storage.total_message_count().unwrap(), TOTAL);
+        storage.close().unwrap();
+    }
+    // Real hash inference is a deterministic lifecycle control; these checks
+    // cover old/new retrieval without making a native-model quality claim.
+    for ordinal in [0, TOTAL - 1] {
+        let query = content(ordinal);
+        let output = cass(
+            &[
+                "search",
+                &query,
+                "--mode",
+                "semantic",
+                "--no-maintenance",
+                "--json",
+                "--limit",
+                "1",
+            ],
+            None,
+        );
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["hits"][0]["content"].as_str(), Some(query.as_str()));
     }
 }

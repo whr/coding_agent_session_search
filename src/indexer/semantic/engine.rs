@@ -8,7 +8,7 @@ use crate::franken_sync::{
     SqliteValue,
     compat::{ConnectionExt, ParamValue, RowExt},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use frankensearch::index::{
     HNSW_DEFAULT_EF_CONSTRUCTION as FS_HNSW_DEFAULT_EF_CONSTRUCTION,
     HNSW_DEFAULT_M as FS_HNSW_DEFAULT_M, HnswConfig as FsHnswConfig, HnswIndex as FsHnswIndex,
@@ -46,8 +46,22 @@ use crate::search::vector_index::{
 };
 use crate::storage::sqlite::FrankenStorage;
 
+mod coverage;
+mod replay_cache;
+
+pub(crate) use coverage::{
+    SemanticBuildSnapshot, semantic_index_document_digest,
+    semantic_index_document_digest_for_canonical_ids,
+};
+
+#[cfg(all(test, unix))]
+mod coverage_tests;
+#[cfg(test)]
+mod gh525_tests;
 #[cfg(test)]
 mod shard_publication_tests;
+#[cfg(test)]
+mod snapshot_tests;
 
 /// Default embedder batch size — the **maximum row count** per embed batch.
 /// 128 is a sweet spot for short messages: big enough to amortize dispatch
@@ -85,6 +99,9 @@ pub fn expected_vector_space_revision(embedder_id: &str) -> Option<&'static str>
         "minilm-384" => Some(MINILM_VECTOR_SPACE_REVISION),
         "multilingual-minilm-384" => Some(MULTILINGUAL_MINILM_VECTOR_SPACE_REVISION),
         "fnv1a-384" => Some(HASH_VECTOR_SPACE_REVISION),
+        id if crate::search::external_embedder::is_external_identity(id) => {
+            Some(crate::search::external_embedder::EXTERNAL_VECTOR_SPACE_REVISION)
+        }
         _ => None,
     }
 }
@@ -225,10 +242,11 @@ pub struct SemanticBackfillStoragePlan {
     pub max_conversations: usize,
 }
 
-struct BackfillBatchProgress {
+struct BackfillBatchProgress<'a> {
     prior_checkpoint: Option<BuildCheckpoint>,
     embedded_docs: u64,
     last_message_id: Option<i64>,
+    coverage: Option<(&'a FrankenStorage, SemanticBuildSnapshot)>,
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +351,55 @@ struct CompletedBackfillCache {
     artifact: ArtifactRecord,
     vector_space_revision: String,
     last_offset: i64,
+    #[serde(default)]
+    coverage: Option<crate::search::semantic_manifest::SemanticCoverageCertificate>,
+    #[serde(default)]
+    coverage_files: Option<(BackfillFileStamp, BackfillFileStamp)>,
+}
+
+fn completed_coverage_file_stamps(
+    data_dir: &Path,
+    certificate: &crate::search::semantic_manifest::SemanticCoverageCertificate,
+) -> Option<(BackfillFileStamp, BackfillFileStamp)> {
+    crate::search::semantic_coverage::open_semantic_proof_file(
+        data_dir,
+        &certificate.artifact_path,
+    )
+    .ok()?;
+    crate::search::semantic_coverage::open_semantic_proof_file(data_dir, &certificate.parent_path)
+        .ok()?;
+    Some((
+        backfill_file_stamp(&data_dir.join(&certificate.artifact_path))??,
+        backfill_file_stamp(&data_dir.join(&certificate.parent_path))??,
+    ))
+}
+
+fn completed_coverage_boundary_matches(
+    storage: &FrankenStorage,
+    certificate: &crate::search::semantic_manifest::SemanticCoverageCertificate,
+) -> Result<bool> {
+    Ok(storage.semantic_archive_state()?.is_some_and(|state| {
+        state.archive_id == certificate.archive_id && state.mutation_seq == certificate.mutation_seq
+    }) && storage.max_message_id()?.unwrap_or(0) == certificate.max_message_id)
+}
+
+/// The cache is a skip hint, so failing to save it only costs the next run a
+/// reconcile.
+fn persist_completed_backfill_cache(
+    data_dir: &Path,
+    cache_path: &Path,
+    cache: &CompletedBackfillCache,
+) {
+    let saved = (|| -> Result<()> {
+        let mut staged = tempfile::NamedTempFile::new_in(data_dir.join(VECTOR_INDEX_DIR))?;
+        serde_json::to_writer(staged.as_file_mut(), cache)?;
+        staged.as_file().sync_all()?;
+        staged.persist(cache_path)?;
+        Ok(())
+    })();
+    if let Err(error) = saved {
+        tracing::debug!(%error, "completed backfill cache unavailable; next run will reconcile");
+    }
 }
 
 impl SemanticBackfillBatchOutcome {
@@ -1117,6 +1184,22 @@ fn semantic_conversation_has_message_after(
 }
 
 fn total_semantic_conversations(storage: &FrankenStorage) -> Result<u64> {
+    total_semantic_conversations_with_cancel(storage, None)
+}
+
+fn check_semantic_scan_cancelled(
+    cancelled: Option<&crate::search::external_embedder::CancelCheck>,
+) -> Result<()> {
+    if cancelled.is_some_and(|check| check()) {
+        bail!("external_cancelled: canonical scan interrupted; resume the last durable checkpoint");
+    }
+    Ok(())
+}
+
+fn total_semantic_conversations_with_cancel(
+    storage: &FrankenStorage,
+    cancelled: Option<&crate::search::external_embedder::CancelCheck>,
+) -> Result<u64> {
     // `conversation_tail_state.last_message_idx` is the maintained, schema-v18
     // hot cache for every normal non-empty conversation. Merge that compact
     // table with the legacy parent-row cache in Rust, then resolve only the
@@ -1129,7 +1212,23 @@ fn total_semantic_conversations(storage: &FrankenStorage) -> Result<u64> {
     // reproducing #343: correlated EXISTS under COUNT(*) misses the join-loop
     // memo; COUNT(DISTINCT ...) uses a linear seen-set; and GROUP BY retains
     // every source row in per-group vectors.
-    let hot_tail_ids = semantic_hot_tail_ids(storage)?;
+    check_semantic_scan_cancelled(cancelled)?;
+    let hot_tail_ids = if cancelled.is_none() {
+        semantic_hot_tail_ids(storage)?
+    } else {
+        let mut ids = HashSet::new();
+        storage.raw().query_with_params_for_each(
+            "SELECT conversation_id FROM conversation_tail_state WHERE last_message_idx IS NOT NULL ORDER BY conversation_id ASC",
+            &[] as &[SqliteValue],
+            |row| {
+                check_semantic_scan_cancelled(cancelled)
+                    .map_err(|error| crate::franken_sync::FrankenError::Internal(error.to_string()))?;
+                ids.insert(row.get_typed::<i64>(0)?);
+                Ok(())
+            },
+        )?;
+        ids
+    };
     let mut count = 0_u64;
     let mut missing_tail_ids = Vec::new();
     storage
@@ -1140,6 +1239,9 @@ fn total_semantic_conversations(storage: &FrankenStorage) -> Result<u64> {
              ORDER BY id ASC",
             &[] as &[SqliteValue],
             |row| {
+                check_semantic_scan_cancelled(cancelled).map_err(|error| {
+                    crate::franken_sync::FrankenError::Internal(error.to_string())
+                })?;
                 let conversation_id: i64 = row.get_typed(0)?;
                 let legacy_last_message_idx: Option<i64> = row.get_typed(1)?;
                 if legacy_last_message_idx.is_some() || hot_tail_ids.contains(&conversation_id) {
@@ -1153,6 +1255,7 @@ fn total_semantic_conversations(storage: &FrankenStorage) -> Result<u64> {
         .with_context(|| "listing conversations and legacy tail metadata")?;
 
     for conversation_id in missing_tail_ids {
+        check_semantic_scan_cancelled(cancelled)?;
         if semantic_conversation_has_message_after(storage, conversation_id, None)? {
             count = count.saturating_add(1);
         }
@@ -1532,7 +1635,7 @@ pub(crate) struct SemanticPacketContext {
 /// Invariants:
 /// - The `i`th element of `contexts` describes the `i`th packet.
 /// - Returns `Err` if the lengths disagree, so a callsite cannot
-///   silently mis-correlate packets and contexts.
+///   silently mis-correlate ids.
 /// - `source_id_hash` is derived from `packet.payload.provenance.source_id`
 ///   the same way `embedding_inputs_from_conversation_packet` derives
 ///   it from the canonical row, so the produced `EmbeddingInput.source_id`
@@ -1710,18 +1813,24 @@ fn fetch_canonical_embedding_batch_inner_with_caps_and_total(
 
     let conversations = fetch_canonical_embedding_conversations(storage, &conversation_ids)?;
 
-    let mut grouped_messages =
-        storage.fetch_messages_for_lexical_rebuild_batch(&conversation_ids, None, None)?;
+    let (selection, mut grouped_messages) = select_checkpoint_capped_conversations_lazily(
+        conversations,
+        after_message_id,
+        caps,
+        |conversation_id| {
+            if let Some(after_message_id) = after_message_id {
+                storage
+                    .fetch_messages_for_lexical_rebuild_after_id(conversation_id, after_message_id)
+            } else {
+                storage.fetch_messages_for_lexical_rebuild(conversation_id)
+            }
+        },
+    )?;
     let CheckpointCappedSelection {
         conversations,
         last_conversation_id,
         stopped_before_candidate,
-    } = select_checkpoint_capped_conversations(
-        conversations,
-        &mut grouped_messages,
-        after_message_id,
-        caps,
-    );
+    } = selection;
     let (inputs, _) = packet_embedding_inputs_from_materialized_canonical_messages(
         &conversations,
         &mut grouped_messages,
@@ -1756,26 +1865,42 @@ struct CheckpointCappedSelection {
     stopped_before_candidate: bool,
 }
 
-fn select_checkpoint_capped_conversations(
+fn select_checkpoint_capped_conversations_lazily<F>(
     conversations: Vec<CanonicalEmbeddingConversationRow>,
-    grouped_messages: &mut HashMap<i64, Vec<Message>>,
     after_message_id: Option<i64>,
     caps: SemanticCheckpointCaps,
-) -> CheckpointCappedSelection {
+    mut load_messages: F,
+) -> Result<(CheckpointCappedSelection, HashMap<i64, Vec<Message>>)>
+where
+    F: FnMut(i64) -> Result<Vec<Message>>,
+{
     let mut selected = Vec::new();
+    let mut grouped_messages = HashMap::new();
     let mut selected_messages = 0usize;
     let mut selected_bytes = 0u64;
     let mut last_conversation_id = None;
     let mut stopped_before_candidate = false;
 
     for conversation in conversations {
-        let mut messages = grouped_messages
-            .remove(&conversation.conversation_id)
-            .unwrap_or_default();
+        let message_cap_full = caps.message_limited()
+            && !selected.is_empty()
+            && selected_messages >= caps.max_messages;
+        let byte_cap_full =
+            caps.byte_limited() && !selected.is_empty() && selected_bytes >= caps.max_bytes;
+        if message_cap_full || byte_cap_full {
+            stopped_before_candidate = true;
+            break;
+        }
+
+        let mut messages = load_messages(conversation.conversation_id)?;
         if let Some(min_exclusive) = after_message_id {
             messages.retain(|message| message.id.is_some_and(|id| id > min_exclusive));
         }
         if messages.is_empty() {
+            // This candidate was actually inspected. Advancing past it avoids
+            // replaying an all-empty page selected through stale tail metadata.
+            // Unread and over-budget nonempty candidates never reach this arm.
+            last_conversation_id = Some(conversation.conversation_id);
             continue;
         }
 
@@ -1813,11 +1938,14 @@ fn select_checkpoint_capped_conversations(
         selected.push(conversation);
     }
 
-    CheckpointCappedSelection {
-        conversations: selected,
-        last_conversation_id,
-        stopped_before_candidate,
-    }
+    Ok((
+        CheckpointCappedSelection {
+            conversations: selected,
+            last_conversation_id,
+            stopped_before_candidate,
+        },
+        grouped_messages,
+    ))
 }
 
 #[cfg(test)]
@@ -2012,25 +2140,44 @@ where
     (inputs, raw_max_message_id)
 }
 
-pub(crate) fn packet_embedding_inputs_from_storage_since(
+// Keep discovery in message primary-key order. FrankenSQLite's DISTINCT +
+// conversation ordering plan rewinds the messages table even with an id bound,
+// making a small semantic catch-up walk historical messages. Deduplicate while
+// streaming the tail so both the scan and retained IDs follow the actual delta.
+#[cfg(test)]
+const SEMANTIC_CATCH_UP_CONVERSATION_IDS_SQL: &str =
+    "SELECT conversation_id FROM messages WHERE id > ?1 ORDER BY id ASC";
+
+#[cfg(test)]
+fn semantic_catch_up_conversation_ids(
     storage: &FrankenStorage,
     since_message_id: i64,
-) -> Result<CanonicalIncrementalEmbeddingBatch> {
-    let conversation_ids: Vec<i64> = storage
+) -> Result<Vec<i64>> {
+    let mut conversation_ids = BTreeSet::new();
+    storage
         .raw()
-        .query_map_collect(
-            "SELECT DISTINCT m.conversation_id
-             FROM messages m
-             WHERE m.id > ?1
-             ORDER BY m.conversation_id ASC",
-            &[ParamValue::from(since_message_id)],
-            |row| row.get_typed(0),
+        .query_with_params_for_each(
+            SEMANTIC_CATCH_UP_CONVERSATION_IDS_SQL,
+            &[SqliteValue::Integer(since_message_id)],
+            |row| {
+                conversation_ids.insert(row.get_typed::<i64>(0)?);
+                Ok(())
+            },
         )
         .with_context(|| {
             format!(
                 "fetching canonical semantic catch-up conversation ids after message {since_message_id}"
             )
         })?;
+    Ok(conversation_ids.into_iter().collect())
+}
+
+#[cfg(test)]
+pub(crate) fn packet_embedding_inputs_from_storage_since(
+    storage: &FrankenStorage,
+    since_message_id: i64,
+) -> Result<CanonicalIncrementalEmbeddingBatch> {
+    let conversation_ids = semantic_catch_up_conversation_ids(storage, since_message_id)?;
 
     if conversation_ids.is_empty() {
         return Ok(CanonicalIncrementalEmbeddingBatch {
@@ -2406,10 +2553,37 @@ pub struct SemanticIndexer {
     // Only the concrete CASS factory admits the hash and English native
     // MiniLM producers. Multilingual retains uncached batches until qualified.
     exact_reuse: bool,
+    external_cancelled: Option<crate::search::external_embedder::CancelCheck>,
+    replay_cache: replay_cache::CanonicalReplayCache,
 }
 
 impl SemanticIndexer {
     pub fn new(embedder_type: &str, data_dir: Option<&Path>) -> Result<Self> {
+        Self::new_with_cancel(embedder_type, data_dir, std::sync::Arc::new(|| false))
+    }
+
+    /// A job owner can share its cancellation flag with endpoint requests.
+    /// Defaults/local choices do not consult external configuration at all.
+    pub fn new_with_cancel(
+        embedder_type: &str,
+        data_dir: Option<&Path>,
+        cancelled: crate::search::external_embedder::CancelCheck,
+    ) -> Result<Self> {
+        use crate::search::external_embedder::{EXTERNAL_EMBEDDER, ExternalEmbedder};
+
+        if embedder_type.trim().eq_ignore_ascii_case(EXTERNAL_EMBEDDER) {
+            let embedder =
+                ExternalEmbedder::from_env_with_cancel(std::sync::Arc::clone(&cancelled))
+                    .context("external embedding preflight failed; archive text was not sent")?;
+            return Ok(Self {
+                embedder: Box::new(embedder),
+                batch_size: resolved_default_batch_size(),
+                // Endpoint probes do not qualify the local exact-reuse contract.
+                exact_reuse: false,
+                external_cancelled: Some(cancelled),
+                replay_cache: replay_cache::CanonicalReplayCache::default(),
+            });
+        }
         let exact_reuse = embedder_type == "hash"
             || FastEmbedder::canonical_name(embedder_type) == Some("minilm");
         let embedder: Box<dyn Embedder> = match embedder_type {
@@ -2430,7 +2604,42 @@ impl SemanticIndexer {
             embedder,
             batch_size: resolved_default_batch_size(),
             exact_reuse,
+            external_cancelled: None,
+            replay_cache: replay_cache::CanonicalReplayCache::default(),
         })
+    }
+
+    /// Construct a consented provider without global environment mutation.
+    /// Preflight completes before the indexer can read or persist archive rows.
+    pub fn with_external_config(
+        config: crate::search::external_embedder::ExternalEmbeddingConfig,
+        cancelled: crate::search::external_embedder::CancelCheck,
+    ) -> Result<Self> {
+        let embedder = crate::search::external_embedder::ExternalEmbedder::connect(
+            config,
+            std::sync::Arc::clone(&cancelled),
+        )
+        .context("external embedding preflight failed; archive text was not sent")?;
+        Ok(Self {
+            embedder: Box::new(embedder),
+            batch_size: resolved_default_batch_size(),
+            exact_reuse: false,
+            external_cancelled: Some(cancelled),
+            replay_cache: replay_cache::CanonicalReplayCache::default(),
+        })
+    }
+
+    pub(super) fn check_external_cancelled(&self) -> Result<()> {
+        if self
+            .external_cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled())
+        {
+            bail!(
+                "external_cancelled: incomplete batch was not committed; resume the last durable checkpoint"
+            );
+        }
+        Ok(())
     }
 
     pub fn with_batch_size(mut self, batch_size: usize) -> Result<Self> {
@@ -2451,6 +2660,41 @@ impl SemanticIndexer {
 
     pub fn embedder_dimension(&self) -> usize {
         self.embedder.dimension()
+    }
+
+    /// Embed the separately versioned, already bounded title representation.
+    /// Titles never enter message passage splitting or acquire message IDs.
+    pub(crate) fn embed_title_texts(&self, titles: &[&str]) -> Result<Vec<Vec<f32>>> {
+        use crate::search::title_index::{TITLE_MAX_INPUT_CHARS, title_model_revision};
+
+        ensure!(
+            title_model_revision(self.embedder_id()).is_some(),
+            "independent title indexing requires a native or hash embedder"
+        );
+        let mut vectors = Vec::with_capacity(titles.len());
+        for batch in titles.chunks(self.batch_size) {
+            self.check_external_cancelled()?;
+            ensure!(
+                batch.iter().all(|text| !text.is_empty()
+                    && text.chars().take(TITLE_MAX_INPUT_CHARS + 1).count()
+                        <= TITLE_MAX_INPUT_CHARS),
+                "title embedding input violates the bounded representation"
+            );
+            let embedded = self.embedder.embed_batch_sync(batch)?;
+            ensure!(
+                embedded.len() == batch.len(),
+                "title embedding count mismatch"
+            );
+            for vector in &embedded {
+                ensure!(
+                    vector.len() == self.embedder_dimension()
+                        && vector.iter().all(|value| value.is_finite()),
+                    "invalid title embedding dimension or values"
+                );
+            }
+            vectors.extend(embedded);
+        }
+        Ok(vectors)
     }
 
     fn vector_space_revision(&self) -> Result<&'static str> {
@@ -2505,6 +2749,7 @@ impl SemanticIndexer {
     where
         F: FnMut(usize, usize),
     {
+        self.check_external_cancelled()?;
         if messages.is_empty() {
             on_progress(0, 0);
             return Ok(Vec::new());
@@ -2546,6 +2791,7 @@ impl SemanticIndexer {
         // multiple GB. Resolved once per call (not per batch).
         let embed_char_budget = resolved_semantic_embed_batch_char_budget();
         for (window_index, window_slice) in messages.chunks(window).enumerate() {
+            self.check_external_cancelled()?;
             let prepared_window = match prep_memo.as_mut() {
                 Some(cache) => {
                     let stats_before = cache.stats().clone();
@@ -2661,6 +2907,7 @@ impl SemanticIndexer {
             );
         }
 
+        self.check_external_cancelled()?;
         pb.finish_with_message("Embedding complete");
         Ok(embeddings)
     }
@@ -2916,39 +3163,37 @@ impl SemanticIndexer {
         )
         .map_err(|err| anyhow::anyhow!("create fsvi index failed: {err}"))?;
 
+        // The FSVI writer buffers records until finish() publishes its own
+        // temporary file. A rejected row therefore leaves no partial index
+        // at index_path: that path can still own the previous valid generation
+        // and its acknowledged WAL. Drop only the uncommitted writer on error;
+        // never unlink the destination as purported partial-output cleanup.
         let mut records_written = 0_usize;
-        let write_result: Result<()> = (|| {
-            for embedded in embedded_messages {
-                validate_embedding_vector(
-                    &embedded.embedding,
-                    self.embedder_dimension(),
-                    embedded.message_id,
-                )?;
-                let doc_id = semantic_doc_id_for_embedded(&embedded);
-                writer
-                    .write_record(&doc_id, &embedded.embedding)
-                    .map_err(|err| anyhow::anyhow!("write fsvi record failed: {err}"))?;
-                records_written = records_written.saturating_add(1);
-                on_progress(records_written);
-            }
-            Ok(())
-        })();
-
-        if let Err(e) = &write_result {
-            // Clean up partial index file to prevent corruption
-            tracing::warn!("removing partial vector index after write failure: {e}");
-            if let Err(rm_err) = std::fs::remove_file(index_path) {
-                tracing::error!(
-                    "failed to remove partial index file {}: {rm_err}",
-                    index_path.display()
-                );
-            }
-            return Err(anyhow::anyhow!("{e}"));
+        for embedded in embedded_messages {
+            validate_embedding_vector(
+                &embedded.embedding,
+                self.embedder_dimension(),
+                embedded.message_id,
+            )?;
+            let doc_id = semantic_doc_id_for_embedded(&embedded);
+            writer
+                .write_record(&doc_id, &embedded.embedding)
+                .map_err(|err| {
+                    // Preserve both the existing top-level diagnostic and the
+                    // backend's typed cause for callers that inspect the chain.
+                    let message = format!("write fsvi record failed: {err}");
+                    anyhow::Error::new(err).context(message)
+                })?;
+            records_written = records_written.saturating_add(1);
+            on_progress(records_written);
         }
 
-        writer
-            .finish()
-            .map_err(|err| anyhow::anyhow!("finish fsvi index failed: {err}"))?;
+        // Same for publication: callers distinguish a WAL-sidecar refusal
+        // (InvalidConfig { field: "wal_sidecar" }) from an I/O failure.
+        writer.finish().map_err(|err| {
+            let message = format!("finish fsvi index failed: {err}");
+            anyhow::Error::new(err).context(message)
+        })?;
 
         FsVectorIndex::open(index_path)
             .map_err(|err| anyhow::anyhow!("open fsvi index failed: {err}"))
@@ -3029,6 +3274,11 @@ impl SemanticIndexer {
     /// back successfully. The live FSVI and WAL are copied into a private
     /// same-filesystem staging directory before compaction, so reconciliation
     /// never mutates the published artifact before the atomic candidate swap.
+    ///
+    /// Test-only since f6ae407b: production reconciles through
+    /// `delegate::reconcile::run`. The tests here still drive the shared
+    /// `reconcile_index_at_paths` path through this wrapper.
+    #[cfg(test)]
     pub fn reconcile_index_with_canonical_documents(
         &self,
         embedded_messages: Vec<EmbeddedMessage>,
@@ -3048,14 +3298,66 @@ impl SemanticIndexer {
         )
     }
 
+    #[cfg(test)]
     fn reconcile_index_at_paths(
         &self,
-        mut embedded_messages: Vec<EmbeddedMessage>,
+        embedded_messages: Vec<EmbeddedMessage>,
         index_path: &Path,
         final_index_path: &Path,
         tier: TierKind,
         db_fingerprint: &str,
         current_doc_ids: &HashSet<String>,
+    ) -> Result<FsVectorIndex> {
+        self.reconcile_in_private_directory(
+            embedded_messages,
+            final_index_path,
+            current_doc_ids,
+            || {
+                let index_parent = index_path.parent().with_context(|| {
+                    format!(
+                        "semantic reconciliation index path has no parent: {}",
+                        index_path.display()
+                    )
+                })?;
+                fs::create_dir_all(index_parent)?;
+                let temp_prefix = format!(
+                    ".reconcile-{}-{}-{:08x}-",
+                    tier.as_str(),
+                    safe_path_component(self.embedder_id()),
+                    crc32fast::hash(db_fingerprint.as_bytes())
+                );
+                let directory = tempfile::Builder::new()
+                    .prefix(&temp_prefix)
+                    .tempdir_in(index_parent)?;
+                let candidate = directory.path().join("candidate.fsvi");
+                fs::copy(index_path, &candidate).with_context(|| {
+                    format!("snapshot live semantic index {}", index_path.display())
+                })?;
+                let source_wal = fsvi_wal_path_for(index_path);
+                if source_wal.exists() {
+                    fs::copy(&source_wal, fsvi_wal_path_for(&candidate)).with_context(|| {
+                        format!("snapshot live semantic WAL {}", source_wal.display())
+                    })?;
+                }
+                Ok(directory)
+            },
+        )
+    }
+
+    /// Consume an exclusively owned scratch directory, never a published
+    /// pathname disguised as scratch. Ordinary reconciliation creates its
+    /// snapshot lazily; backfill transfers the snapshot it already copied and
+    /// compacted while selecting coverage. No second full-file copy is needed.
+    ///
+    /// Keeping preparation behind FnOnce preserves validation-before-I/O for
+    /// invalid replacements. The directory remains owned until publication or
+    /// error cleanup, and the old-WAL replay probe still runs on its exact image.
+    fn reconcile_in_private_directory(
+        &self,
+        mut embedded_messages: Vec<EmbeddedMessage>,
+        final_index_path: &Path,
+        current_doc_ids: &HashSet<String>,
+        prepare: impl FnOnce() -> Result<tempfile::TempDir>,
     ) -> Result<FsVectorIndex> {
         let mut replacement_doc_ids = HashSet::with_capacity(embedded_messages.len());
         for embedded in &embedded_messages {
@@ -3080,54 +3382,18 @@ impl SemanticIndexer {
             }
         }
 
-        let index_parent = index_path.parent().with_context(|| {
-            format!(
-                "semantic reconciliation index path has no parent: {}",
-                index_path.display()
-            )
-        })?;
-        fs::create_dir_all(index_parent)?;
-        let temp_prefix = format!(
-            ".reconcile-{}-{}-{:08x}-",
-            tier.as_str(),
-            safe_path_component(self.embedder_id()),
-            crc32fast::hash(db_fingerprint.as_bytes())
-        );
-        let staging_dir = tempfile::Builder::new()
-            .prefix(&temp_prefix)
-            .tempdir_in(index_parent)
-            .with_context(|| {
-                format!(
-                    "create semantic reconciliation staging directory in {}",
-                    index_parent.display()
-                )
-            })?;
+        let staging_dir = prepare()?;
         let staging_path = staging_dir.path().join("candidate.fsvi");
-        fs::copy(index_path, &staging_path).with_context(|| {
-            format!(
-                "snapshot live semantic index {} at {}",
-                index_path.display(),
-                staging_path.display()
-            )
-        })?;
-        let live_wal_path = fsvi_wal_path_for(index_path);
+        let live_wal_path = fsvi_wal_path_for(&staging_path);
         let live_wal_snapshot_path = staging_dir.path().join("live.wal.snapshot");
         if live_wal_path.exists() {
             fs::copy(&live_wal_path, &live_wal_snapshot_path).with_context(|| {
                 format!(
-                    "snapshot live semantic WAL {} at {}",
+                    "retain pre-reconciliation WAL {} at {}",
                     live_wal_path.display(),
                     live_wal_snapshot_path.display()
                 )
             })?;
-            fs::copy(&live_wal_snapshot_path, fsvi_wal_path_for(&staging_path)).with_context(
-                || {
-                    format!(
-                        "attach semantic WAL snapshot to candidate {}",
-                        staging_path.display()
-                    )
-                },
-            )?;
         }
 
         let embedded_docs = embedded_messages.len();
@@ -3145,7 +3411,7 @@ impl SemanticIndexer {
                 &staging_path,
             )?
         } else {
-            FsVectorIndex::open(&staging_path).map_err(|err| {
+            FsVectorIndex::open_writer(&staging_path).map_err(|err| {
                 anyhow::anyhow!(
                     "open semantic reconciliation snapshot {}: {err}",
                     staging_path.display()
@@ -3333,6 +3599,28 @@ impl SemanticIndexer {
         last_message_id: Option<i64>,
         sink: &SemanticProgressSink,
     ) -> Result<SemanticBackfillBatchOutcome> {
+        self.run_backfill_batch_with_coverage(
+            messages,
+            data_dir,
+            manifest,
+            plan,
+            last_message_id,
+            sink,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_backfill_batch_with_coverage(
+        &self,
+        messages: &[EmbeddingInput],
+        data_dir: &Path,
+        manifest: &mut SemanticManifest,
+        plan: SemanticBackfillBatchPlan,
+        last_message_id: Option<i64>,
+        sink: &SemanticProgressSink,
+        coverage: Option<(&FrankenStorage, SemanticBuildSnapshot)>,
+    ) -> Result<SemanticBackfillBatchOutcome> {
         if plan.db_fingerprint.trim().is_empty() {
             bail!("semantic backfill requires a non-empty DB fingerprint");
         }
@@ -3367,6 +3655,7 @@ impl SemanticIndexer {
                 },
             );
         }
+        self.check_external_cancelled()?;
         let staged_index = self.write_backfill_staging_index(
             embeddings,
             &staging_path,
@@ -3391,6 +3680,7 @@ impl SemanticIndexer {
                 prior_checkpoint,
                 embedded_docs,
                 last_message_id,
+                coverage,
             },
             sink,
         )
@@ -3402,14 +3692,25 @@ impl SemanticIndexer {
         data_dir: &Path,
         manifest: &mut SemanticManifest,
         plan: SemanticBackfillBatchPlan,
-        progress: BackfillBatchProgress,
+        progress: BackfillBatchProgress<'_>,
         sink: &SemanticProgressSink,
     ) -> Result<SemanticBackfillBatchOutcome> {
+        // Cancellation is admitted before the staging write, never halfway
+        // through its durable checkpoint/publication. Once writing begins,
+        // complete that boundary so a signal cannot strand a newer WAL behind
+        // an older cursor. The CLI observes the signal immediately afterward.
         let BackfillBatchProgress {
             prior_checkpoint,
             embedded_docs,
             last_message_id,
+            coverage,
         } = progress;
+        // Merge against the complete current ledger, then publish with a
+        // lease. A late builder must never erase another embedder's update.
+        let mut expected_manifest = SemanticManifest::load(data_dir)?;
+        if let Some(current) = &expected_manifest {
+            *manifest = current.clone();
+        }
         let manifest_path = SemanticManifest::path(data_dir);
         let staging_path = semantic_staging_index_path(
             data_dir,
@@ -3436,13 +3737,32 @@ impl SemanticIndexer {
         manifest.refresh_backlog(plan.total_conversations, &plan.db_fingerprint);
 
         if complete {
-            let db_fingerprint = plan.db_fingerprint.clone();
+            anyhow::ensure!(
+                coverage.is_some() || !manifest.coverage.contains_key(self.embedder_id()),
+                "semantic publication cannot replace a certified owner without canonical coverage"
+            );
+            let retained_generation = self.retain_published_generation_during_replacement(
+                manifest,
+                plan.tier,
+                &plan.db_fingerprint,
+                &plan.model_revision,
+            );
+            let db_fingerprint = coverage.as_ref().map_or_else(
+                || plan.db_fingerprint.clone(),
+                |(_, snapshot)| snapshot.db_fingerprint.clone(),
+            );
             if staged_index.wal_record_count() > 0 {
                 staged_index.compact().map_err(|err| {
                     anyhow::anyhow!("compact staged semantic index failed: {err}")
                 })?;
             }
             let staged_doc_ids = validated_semantic_index_ids(&staged_index)?;
+            let expected_documents = if let Some((storage, snapshot)) = &coverage {
+                snapshot.verify(storage)?;
+                Some(semantic_index_document_digest(&staged_index)?)
+            } else {
+                None
+            };
             drop(staged_index);
             if sink.is_active() {
                 sink.emit(
@@ -3456,6 +3776,15 @@ impl SemanticIndexer {
                         ..Default::default()
                     },
                 );
+            }
+            // Contract-replacement batches keep the old complete generation
+            // published while staging. Retire it only at the actual publication
+            // boundary, immediately before the fixed destination is replaced.
+            if retained_generation && !manifest.coverage.contains_key(self.embedder_id()) {
+                self.revoke_backfill_serving(data_dir, manifest)?;
+                // Compare against our own successful revocation, not the
+                // ledger from before it or a newly loaded unrelated writer.
+                expected_manifest = Some(manifest.clone());
             }
             // Keep the WAL parked even if publication fails: a failure may
             // follow the rename (for example directory fsync), so restoring it
@@ -3476,7 +3805,7 @@ impl SemanticIndexer {
                 .unwrap_or(final_path.as_path())
                 .to_string_lossy()
                 .to_string();
-            manifest.publish_artifact(ArtifactRecord {
+            let artifact = ArtifactRecord {
                 tier: plan.tier,
                 embedder_id: self.embedder_id().to_string(),
                 model_revision: plan.model_revision,
@@ -3493,9 +3822,23 @@ impl SemanticIndexer {
                     .map_or_else(now_ms, |checkpoint| checkpoint.saved_at_ms),
                 completed_at_ms: now_ms(),
                 ready: true,
-            });
+            };
+            if let Some((storage, snapshot)) = &coverage {
+                let (artifact, certificate) = snapshot.seal(
+                    data_dir,
+                    &final_path,
+                    artifact,
+                    expected_documents
+                        .as_deref()
+                        .context("missing canonical document receipt")?,
+                )?;
+                snapshot.verify(storage)?;
+                manifest.publish_covered_artifact(artifact, certificate)?;
+            } else {
+                manifest.publish_artifact(artifact);
+            }
             manifest.refresh_backlog(plan.total_conversations, &db_fingerprint);
-            manifest.save(data_dir)?;
+            manifest.save_if_unchanged(data_dir, expected_manifest.as_ref())?;
             if sink.is_active() {
                 sink.emit(
                     SemanticProgressEvent::PublishDone,
@@ -3547,7 +3890,7 @@ impl SemanticIndexer {
                 last_message_id: last_message_id.or(prior_last_message_id),
                 cursor_exhausted: plan.cursor_exhausted,
             });
-            manifest.save(data_dir)?;
+            manifest.save_if_unchanged(data_dir, expected_manifest.as_ref())?;
             if sink.is_active() {
                 sink.emit(
                     SemanticProgressEvent::CheckpointSaveDone,
@@ -3672,6 +4015,11 @@ impl SemanticIndexer {
         }?;
         let path = vector_index_path(data_dir, self.embedder_id());
         let recorded_path = data_dir.join(&artifact.index_path);
+        let certified = manifest
+            .coverage
+            .get(self.embedder_id())
+            .is_some_and(|certificate| certificate.matches_artifact(artifact));
+        let candidate_path = if certified { &recorded_path } else { &path };
         (artifact.tier == plan.tier
             && artifact.embedder_id == self.embedder_id()
             && artifact.model_revision == plan.model_revision
@@ -3679,9 +4027,9 @@ impl SemanticIndexer {
             && artifact.chunking_version == CHUNKING_STRATEGY_VERSION
             && artifact.dimension == self.embedder_dimension()
             && semantic_backfill_identity_matches(&artifact.db_fingerprint, &plan.db_fingerprint)
-            && recorded_path == path
-            && path.is_file())
-        .then_some(path)
+            && (recorded_path == path || certified)
+            && candidate_path.is_file())
+        .then_some(candidate_path.clone())
     }
 
     fn revoke_backfill_serving(
@@ -3692,6 +4040,26 @@ impl SemanticIndexer {
         // Complete shard metadata can override an unready monolithic record.
         // Revoke both authorities before scanning or changing any candidate.
         invalidate_identity_stale_semantic_shards(data_dir, self.embedder_id())?;
+        let expected = SemanticManifest::load(data_dir)?;
+        if let Some(current) = &expected {
+            *manifest = current.clone();
+        }
+        // The certified owner is immutable and each returned candidate is
+        // checked against the query's canonical transaction. Builder changes
+        // therefore do not revoke that last complete generation.
+        if [&manifest.fast_tier, &manifest.quality_tier]
+            .into_iter()
+            .flatten()
+            .any(|artifact| {
+                artifact.embedder_id == self.embedder_id()
+                    && manifest
+                        .coverage
+                        .get(self.embedder_id())
+                        .is_some_and(|certificate| certificate.matches_artifact(artifact))
+            })
+        {
+            return Ok(());
+        }
         for artifact in [&mut manifest.fast_tier, &mut manifest.quality_tier]
             .into_iter()
             .flatten()
@@ -3705,8 +4073,57 @@ impl SemanticIndexer {
         {
             hnsw.ready = false;
         }
-        manifest.save(data_dir)?;
+        manifest.save_if_unchanged(data_dir, expected.as_ref())?;
         Ok(())
+    }
+
+    /// A same-corpus contract replacement is private build work, not evidence
+    /// that the last complete generation became invalid. Keep its ledger and
+    /// ANN association intact until the replacement reaches the publication
+    /// boundary. Query admission remains independently strict: this does not
+    /// make an old vector-space revision writable or current for this binary.
+    fn retain_published_generation_during_replacement(
+        &self,
+        manifest: &SemanticManifest,
+        tier: TierKind,
+        db_fingerprint: &str,
+        model_revision: &str,
+    ) -> bool {
+        let artifact = match tier {
+            TierKind::Fast => manifest.fast_tier.as_ref(),
+            TierKind::Quality => manifest.quality_tier.as_ref(),
+        };
+        artifact.is_some_and(|artifact| {
+            artifact.ready
+                && artifact.embedder_id == self.embedder_id()
+                && artifact.db_fingerprint == db_fingerprint
+                && artifact.dimension == self.embedder_dimension()
+                && (artifact.model_revision != model_revision
+                    || artifact.schema_version != SEMANTIC_SCHEMA_VERSION
+                    || artifact.chunking_version != CHUNKING_STRATEGY_VERSION)
+        })
+    }
+
+    fn prepare_backfill_serving(
+        &self,
+        data_dir: &Path,
+        manifest: &mut SemanticManifest,
+        plan: &SemanticBackfillStoragePlan,
+    ) -> Result<()> {
+        if self.retain_published_generation_during_replacement(
+            manifest,
+            plan.tier,
+            &plan.db_fingerprint,
+            &plan.model_revision,
+        ) {
+            tracing::info!(
+                tier = plan.tier.as_str(),
+                embedder = self.embedder_id(),
+                "retaining complete semantic generation while replacement contract builds"
+            );
+            return Ok(());
+        }
+        self.revoke_backfill_serving(data_dir, manifest)
     }
 
     /// Reuse exact canonical identities, never a count or a conversation tail
@@ -3722,7 +4139,23 @@ impl SemanticIndexer {
         candidate: (&Path, SemanticCheckpointCaps),
         sink: &SemanticProgressSink,
     ) -> Result<SemanticBackfillBatchOutcome> {
+        self.check_external_cancelled()?;
+        let mut coverage = SemanticBuildSnapshot::capture(storage, self.embedder_id())?;
         let (candidate_path, caps) = candidate;
+        if let Some(certificate) = manifest.coverage.get(self.embedder_id())
+            && candidate_path == data_dir.join(&certificate.artifact_path)
+        {
+            let mut file = crate::search::semantic_coverage::open_semantic_proof_file(
+                data_dir,
+                &certificate.artifact_path,
+            )?;
+            if crate::search::semantic_coverage::semantic_file_sha256(&mut file)?
+                != certificate.artifact_sha256
+            {
+                return self
+                    .build_backfill_from_storage(storage, data_dir, manifest, plan, caps, sink);
+            }
+        }
         let snapshot_dir = tempfile::Builder::new()
             .prefix(".backfill-reuse-")
             .tempdir_in(data_dir.join(VECTOR_INDEX_DIR))?;
@@ -3733,7 +4166,7 @@ impl SemanticIndexer {
             fs::copy(candidate_wal, fsvi_wal_path_for(&snapshot_path))
                 .context("snapshot semantic backfill candidate WAL")?;
         }
-        let mut snapshot = FsVectorIndex::open(&snapshot_path)
+        let mut snapshot = FsVectorIndex::open_writer(&snapshot_path)
             .map_err(|err| anyhow::anyhow!("open semantic backfill candidate: {err}"))?;
         // Historical hash indexes used the generic "1.0" revision. Those
         // vectors cannot be appended to or served as the current space, but
@@ -3758,7 +4191,7 @@ impl SemanticIndexer {
         {
             bail!("semantic backfill candidate has an incompatible vector space");
         }
-        self.revoke_backfill_serving(data_dir, manifest)?;
+        self.prepare_backfill_serving(data_dir, manifest, &plan)?;
         if snapshot.wal_record_count() > 0 {
             snapshot.compact().map_err(|err| {
                 anyhow::anyhow!("compact semantic backfill candidate snapshot: {err}")
@@ -3766,6 +4199,7 @@ impl SemanticIndexer {
         }
         let mut existing_ids = HashSet::new();
         for record in 0..snapshot.record_count() {
+            self.check_external_cancelled()?;
             if !snapshot.is_deleted(record) {
                 let id = snapshot.doc_id_at(record).map_err(|err| {
                     anyhow::anyhow!("read semantic backfill candidate identity: {err}")
@@ -3777,17 +4211,8 @@ impl SemanticIndexer {
         }
         drop(snapshot);
 
-        let total_conversations = total_semantic_conversations(storage)?;
-        let mut current_ids = HashSet::new();
-        let mut selected_ids = HashSet::new();
-        let mut inputs = Vec::new();
-        let mut selected_conversations = 0usize;
-        let mut selected_messages = 0usize;
-        let mut selected_bytes = 0u64;
-        let mut covered_conversations = 0u64;
-        let mut after_conversation_id = 0i64;
-        let mut last_covered_conversation = 0i64;
-        let mut last_message_id = None;
+        let total_conversations =
+            total_semantic_conversations_with_cancel(storage, self.external_cancelled.as_ref())?;
         sink.emit(
             SemanticProgressEvent::SelectionStart,
             SemanticProgressFields {
@@ -3796,95 +4221,26 @@ impl SemanticIndexer {
                 ..Default::default()
             },
         );
-        loop {
-            // Page actual parent IDs independently of append-tail metadata:
-            // deleting the last message must not strand this scan on a stale
-            // tail cache or make a deleted document count as covered.
-            let conversation_ids: Vec<i64> = storage.raw().query_map_collect(
-                "SELECT id FROM conversations WHERE id > ?1 ORDER BY id LIMIT ?2",
-                &[
-                    ParamValue::from(after_conversation_id),
-                    ParamValue::from(DEFAULT_SEMANTIC_RECONCILIATION_SCAN_CONVERSATIONS as i64),
-                ],
-                |row| row.get_typed(0),
-            )?;
-            if conversation_ids.is_empty() {
-                break;
-            }
-            for conversation_id in conversation_ids {
-                let (conversation_inputs, _) =
-                    packet_embedding_inputs_from_selected_canonical_messages(
-                        storage,
-                        &[conversation_id],
-                        |_| true,
-                    )?;
-                let mut missing = Vec::new();
-                let mut missing_ids = Vec::new();
-                for input in conversation_inputs {
-                    let Some(id) = semantic_doc_id_for_input(&input) else {
-                        continue;
-                    };
-                    if !current_ids.insert(id.clone()) {
-                        bail!("canonical semantic backfill produced duplicate document {id}");
-                    }
-                    if !existing_ids.contains(&id) {
-                        missing_ids.push(id);
-                        missing.push(input);
-                    }
-                }
-                let missing_bytes = missing.iter().fold(0u64, |bytes, input| {
-                    bytes.saturating_add(saturating_u64_from_usize(input.content.len()))
-                });
-                let missing_messages = missing
-                    .iter()
-                    .map(|input| input.message_id)
-                    .collect::<HashSet<_>>()
-                    .len();
-                // Match the existing whole-conversation exception: the first
-                // missing conversation may exceed a message/byte cap by itself.
-                let select = !missing.is_empty()
-                    && selected_conversations < plan.max_conversations.max(1)
-                    && (selected_conversations == 0
-                        || ((!caps.message_limited()
-                            || selected_messages.saturating_add(missing_messages)
-                                <= caps.max_messages)
-                            && (!caps.byte_limited()
-                                || selected_bytes.saturating_add(missing_bytes)
-                                    <= caps.max_bytes)));
-                if missing.is_empty() || select {
-                    covered_conversations = covered_conversations.saturating_add(1);
-                    last_covered_conversation = conversation_id;
-                }
-                if select {
-                    selected_conversations = selected_conversations.saturating_add(1);
-                    selected_messages = selected_messages.saturating_add(missing_messages);
-                    selected_bytes = selected_bytes.saturating_add(missing_bytes);
-                    for input in &missing {
-                        let id = i64::try_from(input.message_id).unwrap_or(i64::MAX);
-                        last_message_id =
-                            Some(last_message_id.map_or(id, |prior: i64| prior.max(id)));
-                    }
-                    selected_ids.extend(missing_ids);
-                    inputs.extend(missing);
-                }
-                after_conversation_id = conversation_id;
-                sink.emit(
-                    SemanticProgressEvent::PacketReplayProgress,
-                    SemanticProgressFields {
-                        last_conversation_id: Some(conversation_id),
-                        rows_processed: Some(saturating_u64_from_usize(current_ids.len())),
-                        conversations_in_batch: Some(saturating_u64_from_usize(
-                            selected_conversations,
-                        )),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
+        let (selection, replay_proof) =
+            self.replay_cache
+                .select(self, storage, data_dir, &plan, &existing_ids, caps, sink)?;
+        let replay_cache::ReconcileSelection {
+            current_ids,
+            selected_ids,
+            inputs,
+            selected_conversations,
+            covered_conversations,
+            last_covered_conversation,
+            last_message_id,
+            ..
+        } = selection;
         let mut covered_ids: HashSet<String> =
             existing_ids.intersection(&current_ids).cloned().collect();
         covered_ids.extend(selected_ids);
         let complete = covered_ids == current_ids;
+        if complete && let Some(snapshot) = &mut coverage {
+            snapshot.prepare_parents(storage, data_dir)?;
+        }
         sink.emit(
             SemanticProgressEvent::SelectionDone,
             SemanticProgressFields {
@@ -3895,6 +4251,10 @@ impl SemanticIndexer {
             },
         );
         let embeddings = self.embed_messages_with_sink(&inputs, sink)?;
+        // Every descriptor-bound selection, cached or freshly replayed, remains
+        // valid only while the canonical archive is unchanged, including across
+        // a potentially long embedding batch.
+        replay_proof.verify(storage)?;
         let embedded_docs = saturating_u64_from_usize(embeddings.len());
         let staging_path = semantic_staging_index_path(
             data_dir,
@@ -3902,13 +4262,14 @@ impl SemanticIndexer {
             self.embedder_id(),
             &plan.db_fingerprint,
         );
-        let staged_index = self.reconcile_index_at_paths(
+        self.check_external_cancelled()?;
+        let staged_index = self.reconcile_in_private_directory(
             embeddings,
-            &snapshot_path,
             &staging_path,
-            plan.tier,
-            &plan.db_fingerprint,
             &covered_ids,
+            // Move the actual TempDir owner, not a reusable path flag. The
+            // existing snapshot and its compacted vectors become the candidate.
+            || Ok(snapshot_dir),
         )?;
         let outcome = self.finish_backfill_batch(
             staged_index,
@@ -3927,6 +4288,11 @@ impl SemanticIndexer {
                 prior_checkpoint: None,
                 embedded_docs,
                 last_message_id,
+                coverage: if complete {
+                    coverage.map(|snapshot| (storage, snapshot))
+                } else {
+                    None
+                },
             },
             sink,
         )?;
@@ -3992,6 +4358,13 @@ impl SemanticIndexer {
         manifest: &SemanticManifest,
         plan: &SemanticBackfillStoragePlan,
     ) -> Result<Option<(PathBuf, CompletedBackfillCache)>> {
+        // An old skip hint cannot bootstrap a coverage certificate. Upgrade
+        // once through canonical reconciliation while retaining its vectors.
+        if storage.semantic_archive_state()?.is_some()
+            && !manifest.coverage.contains_key(self.embedder_id())
+        {
+            return Ok(None);
+        }
         let archive_before = BackfillFilePair::archive(storage);
         let candidate = self.reusable_backfill_candidate(data_dir, manifest, plan);
         let cache_path = data_dir.join(VECTOR_INDEX_DIR).join(format!(
@@ -4012,9 +4385,19 @@ impl SemanticIndexer {
             && let Ok(cache) = serde_json::from_reader::<_, CompletedBackfillCache>(
                 std::io::Read::take(file, 64 * 1024),
             )
-            && cache.version == 1
+            && cache.version == 2
             && cache.archive == *archive
             && cache.artifact == *artifact
+            && cache.coverage.as_ref() == manifest.coverage.get(self.embedder_id())
+            && match &cache.coverage {
+                Some(certificate) => completed_coverage_boundary_matches(storage, certificate)?,
+                None => true,
+            }
+            && cache.coverage.as_ref().is_none_or(|certificate| {
+                certificate.matches_artifact(artifact)
+                    && cache.coverage_files.is_some()
+                    && completed_coverage_file_stamps(data_dir, certificate) == cache.coverage_files
+            })
             && cache.vector_space_revision == self.vector_space_revision()?
             && BackfillFilePair::capture(&path, &fsvi_wal_path_for(&path)).as_ref()
                 == Some(&cache.vectors)
@@ -4034,16 +4417,40 @@ impl SemanticIndexer {
         caps: SemanticCheckpointCaps,
         sink: &SemanticProgressSink,
     ) -> Result<SemanticBackfillBatchOutcome> {
+        self.check_external_cancelled()?;
         let archive_before = BackfillFilePair::archive(storage);
+        let watermark_boundary = storage
+            .semantic_archive_state()?
+            .map(|state| {
+                storage
+                    .max_message_id()
+                    .map(|maximum| (state, maximum.unwrap_or(0)))
+            })
+            .transpose()?;
         let candidate = self.reusable_backfill_candidate(data_dir, manifest, &plan);
         let cache_path = data_dir.join(VECTOR_INDEX_DIR).join(format!(
             ".completed-backfill-{}-{}.json",
             plan.tier.as_str(),
             self.embedder_id()
         ));
-        if let Some((path, cache)) =
+        if let Some((path, mut cache)) =
             self.completed_backfill_cache(storage, data_dir, manifest, &plan)?
         {
+            // A deletion clears the watermark but also moves the archive, so a
+            // cache hit without one is a tier published before per-embedder
+            // watermarks. Record it once and rebind the cache to the archive
+            // as the write left it, so the next unchanged run still skips.
+            if self.certify_embed_watermark(storage, watermark_boundary.as_ref())
+                && let Some(archive) = BackfillFilePair::archive(storage)
+                && match &cache.coverage {
+                    Some(certificate) => completed_coverage_boundary_matches(storage, certificate)?,
+                    None => true,
+                }
+                && BackfillFilePair::archive(storage).as_ref() == Some(&archive)
+            {
+                cache.archive = archive;
+                persist_completed_backfill_cache(data_dir, &cache_path, &cache);
+            }
             let artifact = cache.artifact;
             sink.emit(
                 SemanticProgressEvent::Complete,
@@ -4084,38 +4491,94 @@ impl SemanticIndexer {
         // Publish a cache only when the entire canonical scan observed a
         // stable archive. This is a skip hint, never serving authority: every
         // manifest, producer and artifact check above must also agree.
+        let archive_stable =
+            archive_before.is_some() && BackfillFilePair::archive(storage) == archive_before;
+        // Certify the published generation's watermark before the cache
+        // captures the archive: a later write would move the WAL and cost the
+        // next unchanged run its cache. An archive seen to move during the
+        // scan proves no coverage.
+        if outcome.published && (archive_stable || archive_before.is_none()) {
+            self.certify_embed_watermark(storage, watermark_boundary.as_ref());
+        }
         if outcome.published
-            && let Some(archive) = archive_before
-            && BackfillFilePair::archive(storage).as_ref() == Some(&archive)
-            && let Some(vectors) = BackfillFilePair::capture(
-                &outcome.index_path,
-                &fsvi_wal_path_for(&outcome.index_path),
-            )
+            && archive_stable
+            && let Some(archive) = BackfillFilePair::archive(storage)
             && let Some(artifact) = match tier {
                 TierKind::Fast => manifest.fast_tier.as_ref(),
                 TierKind::Quality => manifest.quality_tier.as_ref(),
             }
+            && match manifest.coverage.get(self.embedder_id()) {
+                Some(certificate) => completed_coverage_boundary_matches(storage, certificate)?,
+                None => true,
+            }
+            && BackfillFilePair::archive(storage).as_ref() == Some(&archive)
+            && let published_path = data_dir.join(&artifact.index_path)
+            && let Some(vectors) =
+                BackfillFilePair::capture(&published_path, &fsvi_wal_path_for(&published_path))
         {
             let cache = CompletedBackfillCache {
-                version: 1,
+                version: 2,
                 archive,
                 vectors,
                 artifact: artifact.clone(),
                 vector_space_revision: self.vector_space_revision()?.into(),
                 last_offset: outcome.last_offset,
+                coverage: manifest.coverage.get(self.embedder_id()).cloned(),
+                coverage_files: manifest
+                    .coverage
+                    .get(self.embedder_id())
+                    .and_then(|certificate| completed_coverage_file_stamps(data_dir, certificate)),
             };
-            let saved = (|| -> Result<()> {
-                let mut staged = tempfile::NamedTempFile::new_in(data_dir.join(VECTOR_INDEX_DIR))?;
-                serde_json::to_writer(staged.as_file_mut(), &cache)?;
-                staged.as_file().sync_all()?;
-                staged.persist(&cache_path)?;
-                Ok(())
-            })();
-            if let Err(error) = saved {
-                tracing::debug!(%error, "completed backfill cache unavailable; next run will reconcile");
-            }
+            persist_completed_backfill_cache(data_dir, &cache_path, &cache);
         }
         Ok(outcome)
+    }
+
+    /// 962e8: a published or verified-unchanged generation holds every
+    /// canonical row of the archive this batch read under the maintenance
+    /// lock (the build path keeps one fingerprint across batches; reconcile
+    /// compares exact document identities), so it certifies its own vector
+    /// space's embed watermark. Background `cass index` runs can then extend a
+    /// backfill-built tier with a delta. Writes only on change and returns
+    /// whether it wrote. Never fails the batch: the tier is already published,
+    /// and a missing watermark only leaves catch-up to the next backfill.
+    fn certify_embed_watermark(
+        &self,
+        storage: &FrankenStorage,
+        boundary: Option<&(crate::storage::sqlite::SemanticArchiveState, i64)>,
+    ) -> bool {
+        if crate::search::external_embedder::is_external_identity(self.embedder_id()) {
+            return false;
+        }
+        let Some((state, max_id)) = boundary else {
+            return false;
+        };
+        let recorded = (|| {
+            let max_id = *max_id;
+            if storage.get_last_embedded_message_id(self.embedder_id())? == Some(max_id) {
+                return Ok(false);
+            }
+            crate::indexer::persist::with_ephemeral_writer(
+                storage,
+                false,
+                "certifying completed semantic coverage",
+                |writer| {
+                    writer.set_last_embedded_message_id_if_unchanged(
+                        self.embedder_id(),
+                        max_id,
+                        state,
+                    )
+                },
+            )
+        })();
+        recorded.unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                embedder_id = self.embedder_id(),
+                "semantic backfill published but could not record its embed watermark"
+            );
+            false
+        })
     }
 
     fn build_backfill_from_storage(
@@ -4127,14 +4590,29 @@ impl SemanticIndexer {
         caps: SemanticCheckpointCaps,
         sink: &SemanticProgressSink,
     ) -> Result<SemanticBackfillBatchOutcome> {
+        let mut coverage = SemanticBuildSnapshot::capture(storage, self.embedder_id())?;
         // A cursor without its vectors proves no coverage. This includes a
         // crash after moving staging to live but before saving the manifest.
         if manifest.checkpoint.as_ref().is_some_and(|checkpoint| {
             checkpoint.tier == plan.tier && checkpoint.embedder_id == self.embedder_id()
         }) {
-            manifest.checkpoint = None;
+            // A missing staging owner must restart at the beginning. Persist
+            // abandonment before prepare_backfill_serving reloads the ledger;
+            // never resurrect its old cursor or erase a concurrent checkpoint.
+            if let Some(current) = SemanticManifest::load(data_dir)? {
+                anyhow::ensure!(
+                    current.checkpoint == manifest.checkpoint,
+                    "semantic checkpoint changed before missing-staging recovery; retry"
+                );
+                let expected = current.clone();
+                *manifest = current;
+                manifest.checkpoint = None;
+                manifest.save_if_unchanged(data_dir, Some(&expected))?;
+            } else {
+                manifest.checkpoint = None;
+            }
         }
-        self.revoke_backfill_serving(data_dir, manifest)?;
+        self.prepare_backfill_serving(data_dir, manifest, &plan)?;
         let prior_checkpoint = manifest.checkpoint.as_ref().filter(|checkpoint| {
             checkpoint.tier == plan.tier
                 && checkpoint.embedder_id == self.embedder_id()
@@ -4178,7 +4656,10 @@ impl SemanticIndexer {
 
         let total_conversations = match cached_total_conversations {
             Some((total, _)) => total,
-            None => match total_semantic_conversations(storage) {
+            None => match total_semantic_conversations_with_cancel(
+                storage,
+                self.external_cancelled.as_ref(),
+            ) {
                 Ok(total) => total,
                 Err(err) => {
                     if sink.is_active() {
@@ -4310,7 +4791,12 @@ impl SemanticIndexer {
             (None, None) => None,
         };
 
-        let outcome = self.run_backfill_batch_with_sink(
+        if batch.cursor_exhausted
+            && let Some(snapshot) = &mut coverage
+        {
+            snapshot.prepare_parents(storage, data_dir)?;
+        }
+        let outcome = self.run_backfill_batch_with_coverage(
             &batch.inputs,
             data_dir,
             manifest,
@@ -4325,6 +4811,11 @@ impl SemanticIndexer {
             },
             next_last_message_id,
             sink,
+            if batch.cursor_exhausted {
+                coverage.map(|snapshot| (storage, snapshot))
+            } else {
+                None
+            },
         );
 
         match &outcome {
@@ -6394,6 +6885,116 @@ mod tests {
     }
 
     #[test]
+    fn gh458_contract_replacement_checkpoints_without_revoking_published_generation() -> Result<()>
+    {
+        let temp = tempdir()?;
+        let storage = FrankenStorage::open(&temp.path().join("agent_search.db"))?;
+        let agent_id = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        for (name, text) in [
+            ("first", "first retained-contract message"),
+            ("second", "second retained-contract message"),
+        ] {
+            storage.insert_conversation_tree(agent_id, None, &test_conversation(name, text))?;
+        }
+
+        let indexer = SemanticIndexer::new("hash", None)?;
+        let db_fingerprint = crate::indexer::lexical_storage_fingerprint_for_storage(&storage)?;
+        let final_path = vector_index_path(temp.path(), indexer.embedder_id());
+        fs::create_dir_all(
+            final_path
+                .parent()
+                .context("semantic index has no parent")?,
+        )?;
+        let published_bytes = b"retained published generation sentinel";
+        fs::write(&final_path, published_bytes)?;
+
+        let mut manifest = SemanticManifest::default();
+        manifest.publish_artifact(ArtifactRecord {
+            tier: TierKind::Fast,
+            embedder_id: indexer.embedder_id().to_owned(),
+            model_revision: "hash".into(),
+            schema_version: SEMANTIC_SCHEMA_VERSION,
+            chunking_version: CHUNKING_STRATEGY_VERSION.wrapping_add(1),
+            dimension: indexer.embedder_dimension(),
+            doc_count: 2,
+            conversation_count: 2,
+            db_fingerprint: db_fingerprint.clone(),
+            index_path: final_path
+                .strip_prefix(temp.path())?
+                .to_string_lossy()
+                .into_owned(),
+            size_bytes: u64::try_from(published_bytes.len())?,
+            started_at_ms: 10,
+            completed_at_ms: 20,
+            ready: true,
+        });
+        manifest.publish_hnsw(crate::search::semantic_manifest::HnswRecord {
+            base_tier: TierKind::Fast,
+            embedder_id: indexer.embedder_id().to_owned(),
+            ef_search: 64,
+            index_path: "vector_index/retained-hnsw.chsw".into(),
+            size_bytes: 17,
+            built_at_ms: 30,
+            ready: true,
+        });
+        manifest.save(temp.path())?;
+        let published = manifest.fast_tier.clone();
+        let ann = manifest.hnsw.clone();
+
+        let run = |manifest: &mut SemanticManifest, max_conversations| {
+            indexer.run_backfill_from_storage(
+                &storage,
+                temp.path(),
+                manifest,
+                SemanticBackfillStoragePlan {
+                    tier: TierKind::Fast,
+                    db_fingerprint: db_fingerprint.clone(),
+                    model_revision: "hash".into(),
+                    max_conversations,
+                },
+            )
+        };
+
+        let checkpointed = run(&mut manifest, 1)?;
+        assert!(!checkpointed.published);
+        assert!(checkpointed.checkpoint_saved);
+        assert_eq!(manifest.fast_tier, published);
+        assert_eq!(manifest.hnsw, ann);
+        assert_eq!(fs::read(&final_path)?, published_bytes);
+        let checkpoint = manifest
+            .checkpoint
+            .as_ref()
+            .context("replacement checkpoint missing")?;
+        assert_eq!(checkpoint.chunking_version, CHUNKING_STRATEGY_VERSION);
+
+        let loaded = SemanticManifest::load(temp.path())?.context("saved manifest missing")?;
+        assert_eq!(loaded.fast_tier, published);
+        assert_eq!(loaded.hnsw, ann);
+        assert!(loaded.checkpoint.is_some());
+
+        let completed = run(&mut manifest, 16)?;
+        assert!(completed.published);
+        assert!(!completed.checkpoint_saved);
+        assert!(manifest.checkpoint.is_none());
+        let replacement = manifest
+            .fast_tier
+            .as_ref()
+            .context("replacement not published")?;
+        assert!(replacement.ready);
+        assert_eq!(replacement.chunking_version, CHUNKING_STRATEGY_VERSION);
+        assert_ne!(manifest.fast_tier, published);
+        assert!(manifest.hnsw.as_ref().is_some_and(|record| !record.ready));
+        assert_ne!(fs::read(&final_path)?, published_bytes);
+        Ok(())
+    }
+
+    #[test]
     fn gh458_backfill_reconciles_same_id_edits_deletions_and_filter_identity() -> Result<()> {
         let temp = tempdir()?;
         let storage = FrankenStorage::open(&temp.path().join("agent_search.db"))?;
@@ -6495,7 +7096,7 @@ mod tests {
     }
 
     #[test]
-    fn gh458_reconcile_revokes_live_and_shard_readiness_until_complete() -> Result<()> {
+    fn gh458_legacy_reconcile_revokes_live_and_shard_readiness_until_complete() -> Result<()> {
         use crate::search::asset_state::{SemanticPreference, semantic_state_from_availability};
         use crate::search::model_manager::SemanticAvailability;
 
@@ -6527,6 +7128,18 @@ mod tests {
             plan.clone(),
         )?;
         assert!(initial.published);
+        // This regression exercises the original strict, uncertified format.
+        // A newly completed native backfill now seals a separate served owner;
+        // explicitly restore the historical mutable-path ledger for this test.
+        let canonical_path = vector_index_path(temp.path(), indexer.embedder_id());
+        let mut legacy = manifest.fast_tier.clone().context("initial artifact")?;
+        legacy.index_path = canonical_path
+            .strip_prefix(temp.path())?
+            .to_string_lossy()
+            .into_owned();
+        manifest.publish_artifact(legacy);
+        manifest.save(temp.path())?;
+        assert!(!manifest.coverage.contains_key(indexer.embedder_id()));
         indexer.build_and_save_index_shards(
             indexer.embed_messages(&packet_embedding_inputs_from_storage(&storage)?)?,
             temp.path(),
@@ -6561,7 +7174,7 @@ mod tests {
         );
         manifest.fast_tier.as_mut().unwrap().ready = true;
         manifest.save(temp.path())?;
-        let live_before = fs::read(&initial.index_path)?;
+        let live_before = fs::read(&canonical_path)?;
         storage.raw().execute(
             "UPDATE messages SET content = 'changed content under existing rowid' WHERE conversation_id <= 3",
         )?;
@@ -6579,7 +7192,7 @@ mod tests {
             )?;
             assert!(!partial.published);
             assert_eq!(partial.embedded_docs, 1);
-            assert_eq!(fs::read(&initial.index_path)?, live_before);
+            assert_eq!(fs::read(&canonical_path)?, live_before);
             let observed = state();
             assert_eq!(observed.fast_tier.current_db_matches, Some(true));
             assert!(!observed.fast_tier.ready);
@@ -7079,11 +7692,17 @@ mod tests {
             writer.finish()?;
         }
         let prior_live = fs::read(&initial.index_path)?;
-        manifest
-            .fast_tier
-            .as_mut()
-            .context("initial artifact")?
-            .chunking_version = 1;
+        let mut legacy = manifest.fast_tier.clone().context("initial artifact")?;
+        legacy.chunking_version = 1;
+        legacy.index_path = initial
+            .index_path
+            .strip_prefix(temp.path())?
+            .to_string_lossy()
+            .into_owned();
+        legacy.doc_count = u64::try_from(legacy_vectors.len())?;
+        legacy.size_bytes = fs::metadata(&initial.index_path)?.len();
+        manifest.publish_artifact(legacy);
+        assert!(!manifest.coverage.contains_key(indexer.embedder_id()));
         manifest.checkpoint = Some(BuildCheckpoint {
             tier: TierKind::Fast,
             embedder_id: indexer.embedder_id().into(),
@@ -7099,6 +7718,11 @@ mod tests {
             cursor_exhausted: false,
         });
         manifest.save(temp.path())?;
+        // A chunking-contract replacement on an unchanged archive keeps the
+        // complete old generation published until the replacement publishes
+        // (5e96ebc6, GH #458); only that boundary retires it.
+        let retained = manifest.fast_tier.clone();
+        assert!(retained.as_ref().is_some_and(|artifact| artifact.ready));
         let first =
             indexer.run_backfill_from_storage(&storage, temp.path(), &mut manifest, plan(1))?;
         assert!(!first.unchanged && !first.published && first.checkpoint_saved);
@@ -7107,13 +7731,7 @@ mod tests {
         assert_eq!(checkpoint.conversations_processed, 1);
         assert_eq!(checkpoint.last_message_id, Some(i64::try_from(long_id)?));
         assert_eq!(checkpoint.docs_embedded, 8);
-        assert!(
-            !manifest
-                .fast_tier
-                .as_ref()
-                .context("revoked artifact")?
-                .ready
-        );
+        assert_eq!(manifest.fast_tier, retained);
         assert_eq!(fs::read(&initial.index_path)?, prior_live);
         let staged = FsVectorIndex::open(&staging)?;
         assert_eq!(staged.embedder_revision(), HASH_VECTOR_SPACE_REVISION);
@@ -7123,9 +7741,13 @@ mod tests {
         let second =
             indexer.run_backfill_from_storage(&storage, temp.path(), &mut resumed, plan(1))?;
         assert!(!second.published);
+        assert_eq!(resumed.fast_tier, retained);
         let done =
             indexer.run_backfill_from_storage(&storage, temp.path(), &mut resumed, plan(1))?;
         assert!(done.published && !done.unchanged);
+        let replacement = resumed.fast_tier.as_ref().context("replacement artifact")?;
+        assert!(replacement.ready);
+        assert_eq!(replacement.chunking_version, CHUNKING_STRATEGY_VERSION);
         let actual = FsVectorIndex::open(&done.index_path)?;
         assert_eq!(actual.embedder_revision(), HASH_VECTOR_SPACE_REVISION);
         assert_eq!(validated_semantic_index_ids(&actual)?, expected);
@@ -7189,6 +7811,18 @@ mod tests {
         }
         legacy.finish()?;
         let prior_bytes = fs::read(&published.index_path)?;
+        // The rewritten builder is an actual legacy generation, not a change
+        // to the independently sealed current generation created above.
+        let mut artifact = manifest.fast_tier.clone().context("initial artifact")?;
+        artifact.index_path = published
+            .index_path
+            .strip_prefix(temp.path())?
+            .to_string_lossy()
+            .into_owned();
+        artifact.size_bytes = u64::try_from(prior_bytes.len())?;
+        manifest.publish_artifact(artifact);
+        manifest.save(temp.path())?;
+        assert!(!manifest.coverage.contains_key(indexer.embedder_id()));
         let first = run(&mut manifest, 1)?;
         assert_eq!(first.embedded_docs, 1);
         assert!(first.checkpoint_saved);
@@ -8149,6 +8783,164 @@ mod tests {
                 .all(|input| input.content.contains("cap-first"))
         );
         assert_eq!(batch.total_conversations, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_catch_up_conversation_discovery_seeks_after_watermark() -> Result<()> {
+        let temp = tempdir()?;
+        let storage = FrankenStorage::open(&temp.path().join("semantic-catch-up.db"))?;
+        let agent_id = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".to_string(),
+            name: "Codex".to_string(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        storage.raw().execute("PRAGMA foreign_keys = OFF")?;
+        storage.raw().execute(&format!(
+            "INSERT INTO conversations(id, agent_id, source_id, external_id, source_path)
+             VALUES (10, {agent_id}, 'local', 'delta-first', '/tmp/delta-first.jsonl'),
+                    (20, {agent_id}, 'local', 'delta-second', '/tmp/delta-second.jsonl'),
+                    (30, {agent_id}, 'local', 'history-only', '/tmp/history-only.jsonl')"
+        ))?;
+        storage.raw().execute(
+            "INSERT INTO messages(id, conversation_id, idx, role, content) VALUES
+             (1, 30, 0, 'user', 'historical conversation'),
+             (1000, 10, 0, 'user', 'at the watermark'),
+             (1001, 20, 0, 'user', 'first appended prompt'),
+             (1003, 10, 1, 'assistant', 'appended assistant answer'),
+             (1004, 20, 1, 'tool', 'appended tool evidence'),
+             (1005, 20, 2, 'system', ''),
+             (1007, 999, 0, 'user', 'orphan must not become semantic evidence')",
+        )?;
+
+        let watermark = 1000_i64;
+        let previous_sql = "SELECT DISTINCT m.conversation_id FROM messages m
+                            WHERE m.id > ?1 ORDER BY m.conversation_id ASC";
+        let previous_ids: Vec<i64> = storage.raw().query_map_collect(
+            previous_sql,
+            &[ParamValue::from(watermark)],
+            |row| row.get_typed(0),
+        )?;
+        let selected = semantic_catch_up_conversation_ids(&storage, watermark)?;
+        assert_eq!(selected, vec![10, 20, 999]);
+        assert_eq!(
+            selected, previous_ids,
+            "discovery preserves ordered unique IDs"
+        );
+
+        let explain = |sql: &str| -> Result<Vec<(String, i64, i64)>> {
+            Ok(storage.raw().query_map_collect(
+                &format!("EXPLAIN {sql}"),
+                &[ParamValue::from(watermark)],
+                |row| Ok((row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?)),
+            )?)
+        };
+        let rootpage: i64 = storage.raw().query_row_map(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'messages'",
+            &[],
+            |row| row.get_typed(0),
+        )?;
+        let message_cursor = |opcodes: &[(String, i64, i64)]| {
+            opcodes
+                .iter()
+                .find_map(|(op, p1, p2)| (op == "OpenRead" && *p2 == rootpage).then_some(*p1))
+                .expect("discovery must open the canonical messages table")
+        };
+        let previous_plan = explain(previous_sql)?;
+        let previous_cursor = message_cursor(&previous_plan);
+        assert!(
+            previous_plan
+                .iter()
+                .any(|(op, p1, _)| op == "Rewind" && *p1 == previous_cursor),
+            "negative control must demonstrate the old historical scan: {previous_plan:?}"
+        );
+
+        let plan = explain(SEMANTIC_CATCH_UP_CONVERSATION_IDS_SQL)?;
+        let cursor = message_cursor(&plan);
+        assert!(
+            plan.iter()
+                .any(|(op, p1, _)| op == "SeekGT" && *p1 == cursor),
+            "discovery must seek strictly past the watermark: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|(op, p1, _)| matches!(op.as_str(), "Rewind" | "Last") && *p1 == cursor),
+            "discovery must not traverse historical messages: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|(op, _, _)| matches!(
+                op.as_str(),
+                "SorterOpen" | "OpenEphemeral" | "OpenAutoindex"
+            )),
+            "discovery must not materialize a SQL sort or DISTINCT table: {plan:?}"
+        );
+
+        let batch = packet_embedding_inputs_from_storage_since(&storage, watermark)?;
+        // Discovery counts touched IDs as before; hydration excludes the orphan
+        // and semantic projection excludes empty content, but retains its cursor.
+        assert_eq!(batch.conversations_in_batch, 3);
+        assert_eq!(batch.raw_max_message_id, Some(1005));
+        assert_eq!(
+            batch
+                .inputs
+                .iter()
+                .map(|input| (input.message_id, input.chunk_idx))
+                .collect::<Vec<_>>(),
+            vec![(1003, 0), (1001, 0), (1004, 0)]
+        );
+        assert_eq!(
+            batch
+                .inputs
+                .iter()
+                .map(|input| (input.content.as_str(), input.role))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "appended assistant answer",
+                    role_code_from_str("assistant").unwrap()
+                ),
+                ("first appended prompt", role_code_from_str("user").unwrap()),
+                (
+                    "appended tool evidence",
+                    role_code_from_str("tool").unwrap()
+                ),
+            ]
+        );
+        assert!(
+            batch
+                .inputs
+                .iter()
+                .all(|input| input.agent_id == saturating_u32_from_i64(agent_id)
+                    && input.source_id == crc32fast::hash(b"local"))
+        );
+        let empty = packet_embedding_inputs_from_storage_since(&storage, 1007)?;
+        assert!(empty.inputs.is_empty());
+        assert_eq!(empty.conversations_in_batch, 0);
+        assert_eq!(empty.raw_max_message_id, None);
+
+        storage.raw().execute_with_params(
+            "INSERT INTO messages(id, conversation_id, idx, role, content)
+             VALUES (?1, 20, 3, 'user', 'last representable message')",
+            &[SqliteValue::Integer(i64::MAX)],
+        )?;
+        assert_eq!(
+            semantic_catch_up_conversation_ids(&storage, i64::MAX - 1)?,
+            vec![20]
+        );
+        assert!(semantic_catch_up_conversation_ids(&storage, i64::MAX)?.is_empty());
+        let last = packet_embedding_inputs_from_storage_since(&storage, i64::MAX - 1)?;
+        assert_eq!(last.conversations_in_batch, 1);
+        assert_eq!(last.raw_max_message_id, Some(i64::MAX));
+        assert_eq!(last.inputs.len(), 1);
+        assert_eq!(last.inputs[0].message_id, i64::MAX as u64);
+        assert_eq!(last.inputs[0].content, "last representable message");
+        let past_last = packet_embedding_inputs_from_storage_since(&storage, i64::MAX)?;
+        assert!(past_last.inputs.is_empty());
+        assert_eq!(past_last.conversations_in_batch, 0);
+        assert_eq!(past_last.raw_max_message_id, None);
         Ok(())
     }
 

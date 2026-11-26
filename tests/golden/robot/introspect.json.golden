@@ -711,7 +711,7 @@
         },
         {
           "name": "embedder",
-          "description": "Embedder for semantic indexing (hash, minilm, multilingual-minilm); defaults to semantic policy",
+          "description": "Embedder for semantic indexing (hash, minilm, multilingual-minilm, external); defaults to semantic policy",
           "arg_type": "option",
           "value_type": "string",
           "required": false
@@ -779,6 +779,18 @@
           "enum_values": [
             "true",
             "false"
+          ]
+        },
+        {
+          "name": "rebuild-profile",
+          "description": "Lexical-rebuild settings preset (GH #483). `bounded` is the single-core, low-memory recipe for a wedged or memory-starved archive: one rebuild worker and one page-prep thread, a one-page pipeline, 64 conversations per fetch and a durable commit every 64 MiB of text. An explicit CASS_TANTIVY_REBUILD_* value still wins over the preset. Applies to any lexical rebuild this run performs (`--full`, or resuming an interrupted rebuild); it never changes what gets indexed. `--json` reports the values used under `rebuild_profile`",
+          "arg_type": "option",
+          "value_type": "enum",
+          "required": false,
+          "default": "default",
+          "enum_values": [
+            "default",
+            "bounded"
           ]
         },
         {
@@ -1128,7 +1140,7 @@
         },
         {
           "name": "model",
-          "description": "Embedding model to use for semantic search. Available models depend on what's been downloaded. Use `cass models --list` to see available options",
+          "description": "Embedding model to use for semantic search. Available models depend on what's been downloaded. `cass models status --json` lists them",
           "arg_type": "option",
           "value_type": "string",
           "required": false
@@ -1146,7 +1158,7 @@
         },
         {
           "name": "reranker",
-          "description": "Reranker model to use (requires --rerank). Use `cass models --list` to see available options",
+          "description": "Reranker model to use (requires --rerank). Defaults to `ms-marco`, the only registered reranker",
           "arg_type": "option",
           "value_type": "string",
           "required": false
@@ -2880,8 +2892,28 @@
           ]
         },
         {
+          "name": "messages-only",
+          "description": "Export only user prompts and assistant prose, preserving the full archive",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "include-skills",
           "description": "Include skill content in export (default: stripped for privacy)",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-secrets",
+          "description": "Include credentials from the source text (sensitive output). By default exports redact recognized secrets, regardless of index settings",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -2957,6 +2989,16 @@
           ]
         },
         {
+          "name": "messages-only",
+          "description": "Export only user prompts and assistant prose, preserving the full archive",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "show-timestamps",
           "description": "Show message timestamps; `--show-timestamps=false` hides them (default: true)",
           "arg_type": "option",
@@ -2981,6 +3023,16 @@
         {
           "name": "include-skills",
           "description": "Include skill content in export (default: stripped for privacy). Skills injected by Claude Code/Codex contain proprietary SKILL.md content that should not appear in shared/published exports",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-secrets",
+          "description": "Include credentials from the source text (sensitive output, even when encrypted). By default exports redact recognized secrets, regardless of index settings",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -3516,14 +3568,78 @@
     },
     {
       "name": "forget",
-      "description": "Prune an already-indexed subset of conversations by source-path glob (dry-run by default; `--apply` to commit). Removes matching rows from the canonical DB and rebuilds derived search/analytics assets. Source files are kept: a source that changes afterwards is indexed again",
+      "description": "Prune archived conversations by source path, workspace, or age (dry-run by default; `--apply` to commit). At least one selector is required; source selectors form a union, intersected with workspace and age. Rebuilds derived search and analytics assets while keeping source files. Forgotten sessions in shared stores stay forgotten until explicitly released with --reinclude. Use --list to inspect recorded exclusions without changing the archive",
       "arguments": [
         {
           "name": "source-glob",
-          "description": "Glob over conversation `source_path` (e.g. `**/subagents/*.jsonl`)",
+          "description": "Glob over conversation `source_path`; repeat to select a union",
           "arg_type": "option",
           "value_type": "string",
-          "required": true
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "workspace-glob",
+          "description": "Glob over the recorded workspace path (e.g. `/work/scratch/**`)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "older-than",
+          "description": "Forget sessions whose last message is older than this duration (e.g. `90d`, `24h`). Sessions with unknown message times are kept",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "list",
+          "description": "List durable session and legacy source exclusions without changing them",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "reinclude",
+          "description": "Preview releasing matching exclusions; add --apply, then index",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "source-path",
+          "description": "Exact stored source path (no glob expansion); repeat to batch forget",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "source-id",
+          "description": "Exact source/provenance ID for --list/--reinclude (e.g. local)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "agent",
+          "description": "Exact provider slug for --list/--reinclude (e.g. opencode)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "external-id",
+          "description": "Exact provider session ID for --list/--reinclude",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
         },
         {
           "name": "db",
@@ -3534,7 +3650,7 @@
         },
         {
           "name": "apply",
-          "description": "Actually delete the matching conversations. Without this, runs as a dry-run (inspect only)",
+          "description": "Apply the selected forget or re-inclusion. Otherwise preview only",
           "arg_type": "flag",
           "required": false,
           "default": "false",
@@ -3872,6 +3988,386 @@
             "compact",
             "sessions",
             "toon"
+          ]
+        }
+      ],
+      "has_json_output": true
+    },
+    {
+      "name": "serve",
+      "description": "Reuse read-only search readers, or run one supervised request and exit. Semantic retrieval and refinement require explicit opt-in. See docs/SEARCH_SERVICE.md",
+      "arguments": [
+        {
+          "name": "index",
+          "description": "Published lexical index directory, instead of --data-dir",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "data-dir",
+          "description": "Select the compiled lexical index beneath this explicit data directory. Resolves the path only; never opens or repairs the canonical database",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "stdio",
+          "description": "Use newline-delimited JSON requests and responses on standard I/O",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "query",
+          "description": "Run one query and exit; emit a bounded JSON reply without reading stdin. Uses the service's read-only readers, fallback consent and resource supervision",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "transcript",
+          "description": "Read one bounded canonical transcript page and exit without reading stdin. JSON selects source_path, source_id, conversation_id, optional cursor and limit. Requires --db; never opens source files, lexical readers or models",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "description": "Retrieval mode for --query (default lexical). Semantic and hybrid require --semantic-embedder, --data-dir and --db. No models are downloaded",
+          "arg_type": "option",
+          "value_type": "enum",
+          "required": false,
+          "enum_values": [
+            "lexical",
+            "semantic",
+            "hybrid"
+          ]
+        },
+        {
+          "name": "approximate",
+          "description": "Request approximate retrieval with an explicit semantic/hybrid --mode. The service currently uses exact search and reports ANN as unavailable",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "limit",
+          "description": "Maximum hits for --query (default 10, maximum 100)",
+          "arg_type": "option",
+          "value_type": "integer",
+          "required": false
+        },
+        {
+          "name": "offset",
+          "description": "Result offset for --query (default 0; offset + limit + 1 must be at most 1024)",
+          "arg_type": "option",
+          "value_type": "integer",
+          "required": false
+        },
+        {
+          "name": "agent",
+          "description": "Agent name or supported alias for --query; repeat for multiple agents. Unknown names fail before opening the index or archive",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "workspace",
+          "description": "Exact workspace for --query; repeat for multiple workspaces",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "source-id",
+          "description": "Exact source ID for --query, not the synthetic remote group",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "created-from",
+          "description": "Inclusive lower creation timestamp in epoch milliseconds for --query",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "created-to",
+          "description": "Inclusive upper creation timestamp in epoch milliseconds for --query",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "refine",
+          "description": "Refine one bounded lexical shortlist and exit without reading stdin. JSON selects query, lexical_query, filters, candidate_limit and limit. Requires an installed --reranker-model; never downloads model files",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "mcp",
+          "description": "Speak MCP instead of the CASS JSON-lines protocol on the same stdio transport",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "db",
+          "description": "Opt in to canonical view requests against this fixed read-only archive. Search stays index-only unless --lexical-fallback is also supplied",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "lexical-fallback",
+          "description": "Recover Quill fuel refusals using this explicit archive's SQLite lane. Admits at most 64 MiB of database plus WAL; shares the request deadline. Results identify the changed backend and are not Quill-score equivalent",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "reranker-model",
+          "description": "Opt in to candidate-only refinement with this installed local reranker. Never downloads files; ordinary search, startup and status stay model-free",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "semantic-embedder",
+          "description": "Opt in to retained semantic/hybrid retrieval using installed assets. Requires explicit --data-dir and --db; ordinary search stays lexical",
+          "arg_type": "option",
+          "value_type": "enum",
+          "required": false,
+          "enum_values": [
+            "minilm",
+            "multilingual-minilm",
+            "hash",
+            "external"
+          ]
+        },
+        {
+          "name": "request-timeout-ms",
+          "description": "Whole-request deadline, including setup, search, teardown and one-shot output. For --stdio, starts at the first frame byte; idle sessions are not timed out. Expiry exits the worker with code 124",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "default": "30000"
+        },
+        {
+          "name": "admission-dir",
+          "description": "Shared local control directory for nonblocking cross-process reader admission. Writes only pool metadata; never place this directory inside a search index",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "admission-slots",
+          "description": "Maximum reader-owning processes sharing the same admission directory",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "max-resident-mib",
+          "description": "Terminate this worker with exit 126 when sampled resident memory exceeds this many MiB. Sampling includes idle readers; it is not a kernel-enforced allocation limit",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "default": "4096"
+        }
+      ],
+      "has_json_output": false
+    },
+    {
+      "name": "archive",
+      "description": "Export, verify or restore a bounded, versioned logical canonical archive",
+      "arguments": [
+        {
+          "name": "db",
+          "description": "Existing canonical archive. Export never creates or repairs this file",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "data-dir",
+          "description": "Explicit canonical archive directory (also accepts CASS_DATA_DIR)",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "json",
+          "description": "Receipts are JSON regardless of this compatibility flag",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        }
+      ],
+      "has_json_output": true
+    },
+    {
+      "name": "codex-layout-migrate",
+      "description": "Prove a same-source flat/dated Codex transition before indexing its second layout. Dry-run by default. --apply registers a receipt without rewriting archive rows",
+      "arguments": [
+        {
+          "name": "data-dir",
+          "description": "Explicit CASS directory containing the existing agent_search.db; no custom DB",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "source",
+          "description": "Exact named local source configured in sources.toml and the archive",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": true
+        },
+        {
+          "name": "from",
+          "description": "Existing flat or native dated rollout. Both inputs must remain accessible",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "to",
+          "description": "Matching rollout in the other layout, belonging to the same local source",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "apply",
+          "description": "Register the proven identity before indexing the second layout; default is dry-run",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "json",
+          "description": "Emit the migration report as JSON. Fatal errors use stderr, not stdout",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        }
+      ],
+      "has_json_output": true
+    },
+    {
+      "name": "lexical-quarantine",
+      "description": "Inspect retained failed lexical rebuilds without opening the database. Read-only by default; --apply requires the exact fingerprint from --plan",
+      "arguments": [
+        {
+          "name": "data-dir",
+          "description": "Explicit archive directory; never defaults to another user's archive",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "json",
+          "description": "Emit one complete inventory; complete=false exits with code 8",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "plan",
+          "description": "Preview the complete cleanup policy and its approval fingerprint; no writes",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "apply",
+          "description": "Apply only a matching preview under the indexer lock. Preserves newest/recent evidence",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        }
+      ],
+      "has_json_output": true
+    },
+    {
+      "name": "semantic-reclaim",
+      "description": "Preview or reclaim unreferenced semantic backfill scratch",
+      "arguments": [
+        {
+          "name": "data-dir",
+          "description": "Existing CASS data directory; no default archive is guessed",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "dry-run",
+          "description": "Explicitly preview without deleting artifacts (also the default)",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "apply",
+          "description": "Delete only the candidates in a still-current approved preview",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "plan-fingerprint",
+          "description": "Exact plan_fingerprint from a prior preview of this archive",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "json",
+          "description": "Emit one JSON result on stdout and structured failures on stderr",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
           ]
         }
       ],
@@ -4269,6 +4765,20 @@
         },
         "build_commit_date": {
           "type": "string"
+        },
+        "source_ingest_reuse": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "disabled_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
         },
         "api_version": {
           "type": "integer"
@@ -5831,6 +6341,18 @@
             "hollow": {
               "type": "boolean"
             },
+            "manifest_source": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "current",
+                "previous_after_missing_current",
+                "previous_after_corrupt_current",
+                null
+              ]
+            },
             "segment_files": {
               "type": [
                 "integer",
@@ -6046,6 +6568,68 @@
                     "integer",
                     "null"
                   ]
+                },
+                "coverage": {
+                  "type": "object",
+                  "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "generation": {
+                      "type": "string"
+                    },
+                    "published_at_ms": {
+                      "type": "integer"
+                    },
+                    "published_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "indexed_passages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "excluded_candidates": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "candidate_window_limited": {
+                      "type": "boolean"
+                    },
+                    "stale_reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "generation",
+                    "published_at_ms",
+                    "published_mutation_seq",
+                    "current_mutation_seq",
+                    "published_max_message_id",
+                    "current_max_message_id",
+                    "indexed_passages",
+                    "excluded_candidates",
+                    "candidate_window_limited"
+                  ],
+                  "additionalProperties": false
                 }
               }
             },
@@ -6105,6 +6689,68 @@
                     "integer",
                     "null"
                   ]
+                },
+                "coverage": {
+                  "type": "object",
+                  "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "generation": {
+                      "type": "string"
+                    },
+                    "published_at_ms": {
+                      "type": "integer"
+                    },
+                    "published_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "indexed_passages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "excluded_candidates": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "candidate_window_limited": {
+                      "type": "boolean"
+                    },
+                    "stale_reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "generation",
+                    "published_at_ms",
+                    "published_mutation_seq",
+                    "current_mutation_seq",
+                    "published_max_message_id",
+                    "current_max_message_id",
+                    "indexed_passages",
+                    "excluded_candidates",
+                    "candidate_window_limited"
+                  ],
+                  "additionalProperties": false
                 }
               }
             },
@@ -8141,6 +8787,9 @@
               "type": "integer"
             },
             "mirror_without_db_link_count": {
+              "type": "integer"
+            },
+            "mirror_alias_of_linked_count": {
               "type": "integer"
             },
             "missing_current_source_count": {
@@ -12709,6 +13358,9 @@
               "type": "integer"
             },
             "mirror_without_db_link_count": {
+              "type": "integer"
+            },
+            "mirror_alias_of_linked_count": {
               "type": "integer"
             },
             "missing_current_source_count": {
@@ -26621,6 +27273,68 @@
                     "integer",
                     "null"
                   ]
+                },
+                "coverage": {
+                  "type": "object",
+                  "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "generation": {
+                      "type": "string"
+                    },
+                    "published_at_ms": {
+                      "type": "integer"
+                    },
+                    "published_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "indexed_passages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "excluded_candidates": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "candidate_window_limited": {
+                      "type": "boolean"
+                    },
+                    "stale_reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "generation",
+                    "published_at_ms",
+                    "published_mutation_seq",
+                    "current_mutation_seq",
+                    "published_max_message_id",
+                    "current_max_message_id",
+                    "indexed_passages",
+                    "excluded_candidates",
+                    "candidate_window_limited"
+                  ],
+                  "additionalProperties": false
                 }
               }
             },
@@ -26680,6 +27394,68 @@
                     "integer",
                     "null"
                   ]
+                },
+                "coverage": {
+                  "type": "object",
+                  "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "generation": {
+                      "type": "string"
+                    },
+                    "published_at_ms": {
+                      "type": "integer"
+                    },
+                    "published_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "indexed_passages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "excluded_candidates": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "candidate_window_limited": {
+                      "type": "boolean"
+                    },
+                    "stale_reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "generation",
+                    "published_at_ms",
+                    "published_mutation_seq",
+                    "current_mutation_seq",
+                    "published_max_message_id",
+                    "current_max_message_id",
+                    "indexed_passages",
+                    "excluded_candidates",
+                    "candidate_window_limited"
+                  ],
+                  "additionalProperties": false
                 }
               }
             },
@@ -29280,6 +30056,186 @@
             }
           }
         },
+        "raw_mirror_capture": {
+          "type": "object",
+          "description": "Bounded raw-capture receipt. Current configuration is separate from the last observed index run; this does not scan raw coverage or prove that a new capture would be admitted.",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "capture_disabled",
+                "configuration_invalid",
+                "unknown",
+                "last_run_paused",
+                "last_run_no_pause_observed",
+                "last_run_incomplete"
+              ]
+            },
+            "capture_enabled": {
+              "type": "boolean"
+            },
+            "configuration": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "valid",
+                    "invalid"
+                  ]
+                },
+                "max_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "min_free_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "status",
+                "max_bytes",
+                "min_free_bytes"
+              ]
+            },
+            "receipt_status": {
+              "type": "string",
+              "enum": [
+                "recorded",
+                "missing",
+                "invalid",
+                "unreadable"
+              ]
+            },
+            "last_run": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "schema_version": {
+                  "type": "integer",
+                  "const": 1
+                },
+                "run_id": {
+                  "type": "string"
+                },
+                "started_at_ms": {
+                  "type": "integer"
+                },
+                "updated_at_ms": {
+                  "type": "integer"
+                },
+                "finished_at_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "completed": {
+                  "type": "boolean",
+                  "description": "Capture accounting finalized; this is not a verdict on index success. False can describe an active or interrupted run."
+                },
+                "capture_enabled": {
+                  "type": "boolean"
+                },
+                "capture_paused": {
+                  "type": "boolean"
+                },
+                "max_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "min_free_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "pause_attempts": {
+                  "type": "integer"
+                },
+                "skipped_sources": {
+                  "type": "integer",
+                  "description": "Distinct source identities with at least one refused capture attempt in this run; later retries may have succeeded."
+                },
+                "skipped_sources_exact": {
+                  "type": "boolean"
+                },
+                "requested_reservation_bytes": {
+                  "type": "integer",
+                  "description": "Sum of denied storage reservations, including retries and overhead; not a count of unique source-content bytes."
+                },
+                "counters_exact": {
+                  "type": "boolean"
+                },
+                "last_pause": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "Budget and filesystem values observed at the last capture refusal, not a live disk probe.",
+                  "properties": {
+                    "used_bytes": {
+                      "type": "integer"
+                    },
+                    "max_bytes": {
+                      "type": "integer"
+                    },
+                    "available_bytes": {
+                      "type": "integer"
+                    },
+                    "min_free_bytes": {
+                      "type": "integer"
+                    },
+                    "requested_bytes": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "used_bytes",
+                    "max_bytes",
+                    "available_bytes",
+                    "min_free_bytes",
+                    "requested_bytes"
+                  ]
+                }
+              },
+              "required": [
+                "schema_version",
+                "run_id",
+                "started_at_ms",
+                "updated_at_ms",
+                "finished_at_ms",
+                "completed",
+                "capture_enabled",
+                "capture_paused",
+                "max_bytes",
+                "min_free_bytes",
+                "pause_attempts",
+                "skipped_sources",
+                "skipped_sources_exact",
+                "requested_reservation_bytes",
+                "counters_exact",
+                "last_pause"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "capture_enabled",
+            "configuration",
+            "receipt_status",
+            "last_run"
+          ]
+        },
         "policy_registry": {
           "type": "object",
           "description": "Data-only registry of active runtime controller policies, their deterministic inputs, and fallback state.",
@@ -29350,6 +30306,9 @@
               "type": "string"
             },
             "quarantined_conversations": {
+              "type": "integer"
+            },
+            "deferred_conversations": {
               "type": "integer"
             },
             "recent_quarantined_conversations": {
@@ -29605,6 +30564,18 @@
                 "hollow": {
                   "type": "boolean"
                 },
+                "manifest_source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "current",
+                    "previous_after_missing_current",
+                    "previous_after_corrupt_current",
+                    null
+                  ]
+                },
                 "segment_files": {
                   "type": [
                     "integer",
@@ -29680,6 +30651,43 @@
                 }
               }
             },
+            "source_scan": {
+              "type": "object",
+              "description": "Source discovery currency, independent of lexical index freshness and archive health. A null overdue value means no completed scan is known; interval_seconds=0 disables the age check.",
+              "required": [
+                "last_completed_at_ms",
+                "age_seconds",
+                "interval_seconds",
+                "overdue"
+              ],
+              "properties": {
+                "last_completed_at_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1,
+                  "description": "Canonical last_scan_ts watermark in Unix milliseconds: the start time of the last successfully completed source scan, not its finish time."
+                },
+                "age_seconds": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "interval_seconds": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "overdue": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              }
+            },
             "database": {
               "type": "object",
               "properties": {
@@ -29747,6 +30755,12 @@
               "properties": {
                 "sessions": {
                   "type": "integer"
+                },
+                "lexical_replay": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
                 },
                 "watch_active": {
                   "type": "boolean"
@@ -29847,6 +30861,30 @@
                   "type": "object",
                   "description": "Lexical rebuild pipeline settings plus optional runtime telemetry.",
                   "additionalProperties": true
+                },
+                "expected_docs_scan": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "Saved position of a running or interrupted full expected-docs scan; the next index run resumes it when the archive is unchanged or only grew.",
+                  "properties": {
+                    "last_conversation_id": {
+                      "type": "integer"
+                    },
+                    "max_conversation_id": {
+                      "type": "integer"
+                    },
+                    "expected_docs_so_far": {
+                      "type": "integer"
+                    },
+                    "saved_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
                 }
               }
             },
@@ -29990,6 +31028,68 @@
                         "integer",
                         "null"
                       ]
+                    },
+                    "coverage": {
+                      "type": "object",
+                      "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "complete",
+                            "partial"
+                          ]
+                        },
+                        "generation": {
+                          "type": "string"
+                        },
+                        "published_at_ms": {
+                          "type": "integer"
+                        },
+                        "published_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "published_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "indexed_passages": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "excluded_candidates": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "candidate_window_limited": {
+                          "type": "boolean"
+                        },
+                        "stale_reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "generation",
+                        "published_at_ms",
+                        "published_mutation_seq",
+                        "current_mutation_seq",
+                        "published_max_message_id",
+                        "current_max_message_id",
+                        "indexed_passages",
+                        "excluded_candidates",
+                        "candidate_window_limited"
+                      ],
+                      "additionalProperties": false
                     }
                   }
                 },
@@ -30049,6 +31149,68 @@
                         "integer",
                         "null"
                       ]
+                    },
+                    "coverage": {
+                      "type": "object",
+                      "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "complete",
+                            "partial"
+                          ]
+                        },
+                        "generation": {
+                          "type": "string"
+                        },
+                        "published_at_ms": {
+                          "type": "integer"
+                        },
+                        "published_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "published_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "indexed_passages": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "excluded_candidates": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "candidate_window_limited": {
+                          "type": "boolean"
+                        },
+                        "stale_reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "generation",
+                        "published_at_ms",
+                        "published_mutation_seq",
+                        "current_mutation_seq",
+                        "published_max_message_id",
+                        "current_max_message_id",
+                        "indexed_passages",
+                        "excluded_candidates",
+                        "candidate_window_limited"
+                      ],
+                      "additionalProperties": false
                     }
                   }
                 },
@@ -30161,6 +31323,9 @@
                   "type": "string"
                 },
                 "quarantined_conversations": {
+                  "type": "integer"
+                },
+                "deferred_conversations": {
                   "type": "integer"
                 },
                 "recent_quarantined_conversations": {
@@ -30505,6 +31670,66 @@
         "indexing_stats": {
           "type": "object",
           "additionalProperties": true
+        },
+        "rebuild_profile": {
+          "type": "object",
+          "description": "--rebuild-profile echo (GH #483): the selected preset, where each of its knobs came from, and the lexical-rebuild settings this process would use after the responsiveness governor at report time",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "default | bounded"
+            },
+            "settings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "env": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "integer"
+                  },
+                  "source": {
+                    "type": "string",
+                    "description": "profile, or env when an explicit environment value overrides the preset"
+                  }
+                }
+              }
+            },
+            "effective": {
+              "type": "object",
+              "properties": {
+                "workers": {
+                  "type": "integer"
+                },
+                "page_prep_workers": {
+                  "type": "integer"
+                },
+                "staged_shard_builders": {
+                  "type": "integer"
+                },
+                "staged_merge_workers": {
+                  "type": "integer"
+                },
+                "tantivy_writer_threads": {
+                  "type": "integer"
+                },
+                "pipeline_channel_size": {
+                  "type": "integer"
+                },
+                "steady_batch_fetch_conversations": {
+                  "type": "integer"
+                },
+                "steady_commit_every_message_bytes": {
+                  "type": "integer"
+                },
+                "pipeline_max_message_bytes_in_flight": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
         },
         "error": {
           "type": [
@@ -30914,7 +32139,7 @@
         "model_acquisition": {
           "type": "object",
           "additionalProperties": true,
-          "description": "Hardened acquisition contract: state (absent|partial_download|ready|checksum_mismatch|quarantined_corrupt|budget_blocked|offline_blocked|disabled_by_policy|baseline_no_semantic|incompatible_runtime|runtime_load_failed), runtime, source, cost_class, expected_download_bytes, fallback_mode, next_step, next_command, state_detail, rollback_guidance, fingerprint{revision,content_digest,marker_token}, and skipped_network_reason (the typed proof cass never auto-downloads outside `cass models install`)."
+          "description": "Hardened acquisition contract: state (absent|partial_download|ready|checksum_mismatch|incompatible_version|quarantined_corrupt|budget_blocked|offline_blocked|disabled_by_policy|baseline_no_semantic|incompatible_runtime|runtime_load_failed), runtime, source, cost_class, expected_download_bytes, fallback_mode, next_step, next_command, state_detail, rollback_guidance, fingerprint{revision,content_digest,marker_token}, and skipped_network_reason (the typed proof cass never auto-downloads outside `cass models install`)."
         },
         "files": {
           "type": "array",
@@ -31211,7 +32436,7 @@
                 "string",
                 "null"
               ],
-              "description": "Why the pack's search fell back to fallback_mode, as the executor recorded it (the typed codes of search's _meta.semantic_fallback_reason; pack_enrichment_unavailable means pack itself selects evidence lexically). Null when there was no fallback, or when none was supplied, which also adds the warning semantic_fallback_reason_unreported."
+              "description": "Why the pack's search fell back to fallback_mode, as the executor recorded it (the typed codes of search's _meta.semantic_fallback_reason). Null when there was no fallback, or when none was supplied, which also adds the warning semantic_fallback_reason_unreported."
             },
             "semantic_joined": {
               "type": "boolean"
@@ -31717,6 +32942,68 @@
             "refinement_level": {
               "type": "string"
             },
+            "semantic_coverage": {
+              "type": "object",
+              "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "generation": {
+                  "type": "string"
+                },
+                "published_at_ms": {
+                  "type": "integer"
+                },
+                "published_mutation_seq": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "current_mutation_seq": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "published_max_message_id": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "current_max_message_id": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "indexed_passages": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "excluded_candidates": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "candidate_window_limited": {
+                  "type": "boolean"
+                },
+                "stale_reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "generation",
+                "published_at_ms",
+                "published_mutation_seq",
+                "current_mutation_seq",
+                "published_max_message_id",
+                "current_max_message_id",
+                "indexed_passages",
+                "excluded_candidates",
+                "candidate_window_limited"
+              ],
+              "additionalProperties": false
+            },
             "semantic_fallback_reason": {
               "type": [
                 "string",
@@ -31745,6 +33032,8 @@
                 "index_over_automatic_limit",
                 "automatic_retry_disabled",
                 "long_query_term",
+                "query_normalization",
+                "query_fuel_exhausted",
                 null
               ]
             },
@@ -32097,6 +33386,68 @@
                     },
                     "semantic_refinement": {
                       "type": "boolean"
+                    },
+                    "semantic_coverage": {
+                      "type": "object",
+                      "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "complete",
+                            "partial"
+                          ]
+                        },
+                        "generation": {
+                          "type": "string"
+                        },
+                        "published_at_ms": {
+                          "type": "integer"
+                        },
+                        "published_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "published_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "indexed_passages": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "excluded_candidates": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "candidate_window_limited": {
+                          "type": "boolean"
+                        },
+                        "stale_reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "generation",
+                        "published_at_ms",
+                        "published_mutation_seq",
+                        "current_mutation_seq",
+                        "published_max_message_id",
+                        "current_max_message_id",
+                        "indexed_passages",
+                        "excluded_candidates",
+                        "candidate_window_limited"
+                      ],
+                      "additionalProperties": false
                     }
                   }
                 }
@@ -32399,6 +33750,18 @@
                     "hollow": {
                       "type": "boolean"
                     },
+                    "manifest_source": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "current",
+                        "previous_after_missing_current",
+                        "previous_after_corrupt_current",
+                        null
+                      ]
+                    },
                     "segment_files": {
                       "type": [
                         "integer",
@@ -32474,6 +33837,43 @@
                     }
                   }
                 },
+                "source_scan": {
+                  "type": "object",
+                  "description": "Source discovery currency, independent of lexical index freshness and archive health. A null overdue value means no completed scan is known; interval_seconds=0 disables the age check.",
+                  "required": [
+                    "last_completed_at_ms",
+                    "age_seconds",
+                    "interval_seconds",
+                    "overdue"
+                  ],
+                  "properties": {
+                    "last_completed_at_ms": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1,
+                      "description": "Canonical last_scan_ts watermark in Unix milliseconds: the start time of the last successfully completed source scan, not its finish time."
+                    },
+                    "age_seconds": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "overdue": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  }
+                },
                 "database": {
                   "type": "object",
                   "properties": {
@@ -32541,6 +33941,12 @@
                   "properties": {
                     "sessions": {
                       "type": "integer"
+                    },
+                    "lexical_replay": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
                     },
                     "watch_active": {
                       "type": "boolean"
@@ -32641,6 +34047,30 @@
                       "type": "object",
                       "description": "Lexical rebuild pipeline settings plus optional runtime telemetry.",
                       "additionalProperties": true
+                    },
+                    "expected_docs_scan": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "Saved position of a running or interrupted full expected-docs scan; the next index run resumes it when the archive is unchanged or only grew.",
+                      "properties": {
+                        "last_conversation_id": {
+                          "type": "integer"
+                        },
+                        "max_conversation_id": {
+                          "type": "integer"
+                        },
+                        "expected_docs_so_far": {
+                          "type": "integer"
+                        },
+                        "saved_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
                     }
                   }
                 },
@@ -32784,6 +34214,68 @@
                             "integer",
                             "null"
                           ]
+                        },
+                        "coverage": {
+                          "type": "object",
+                          "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                          "properties": {
+                            "status": {
+                              "type": "string",
+                              "enum": [
+                                "complete",
+                                "partial"
+                              ]
+                            },
+                            "generation": {
+                              "type": "string"
+                            },
+                            "published_at_ms": {
+                              "type": "integer"
+                            },
+                            "published_mutation_seq": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "current_mutation_seq": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "published_max_message_id": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "current_max_message_id": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "indexed_passages": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "excluded_candidates": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "candidate_window_limited": {
+                              "type": "boolean"
+                            },
+                            "stale_reason": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "status",
+                            "generation",
+                            "published_at_ms",
+                            "published_mutation_seq",
+                            "current_mutation_seq",
+                            "published_max_message_id",
+                            "current_max_message_id",
+                            "indexed_passages",
+                            "excluded_candidates",
+                            "candidate_window_limited"
+                          ],
+                          "additionalProperties": false
                         }
                       }
                     },
@@ -32843,6 +34335,68 @@
                             "integer",
                             "null"
                           ]
+                        },
+                        "coverage": {
+                          "type": "object",
+                          "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                          "properties": {
+                            "status": {
+                              "type": "string",
+                              "enum": [
+                                "complete",
+                                "partial"
+                              ]
+                            },
+                            "generation": {
+                              "type": "string"
+                            },
+                            "published_at_ms": {
+                              "type": "integer"
+                            },
+                            "published_mutation_seq": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "current_mutation_seq": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "published_max_message_id": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "current_max_message_id": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "indexed_passages": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "excluded_candidates": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "candidate_window_limited": {
+                              "type": "boolean"
+                            },
+                            "stale_reason": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "status",
+                            "generation",
+                            "published_at_ms",
+                            "published_mutation_seq",
+                            "current_mutation_seq",
+                            "published_max_message_id",
+                            "current_max_message_id",
+                            "indexed_passages",
+                            "excluded_candidates",
+                            "candidate_window_limited"
+                          ],
+                          "additionalProperties": false
                         }
                       }
                     },
@@ -32955,6 +34509,9 @@
                       "type": "string"
                     },
                     "quarantined_conversations": {
+                      "type": "integer"
+                    },
+                    "deferred_conversations": {
                       "type": "integer"
                     },
                     "recent_quarantined_conversations": {
@@ -33155,6 +34712,18 @@
                 },
                 "engine_incompatible": {
                   "type": "boolean"
+                },
+                "manifest_source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "current",
+                    "previous_after_missing_current",
+                    "previous_after_corrupt_current",
+                    null
+                  ]
                 },
                 "rebuilding": {
                   "type": "boolean"
@@ -33648,6 +35217,18 @@
             "hollow": {
               "type": "boolean"
             },
+            "manifest_source": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "current",
+                "previous_after_missing_current",
+                "previous_after_corrupt_current",
+                null
+              ]
+            },
             "segment_files": {
               "type": [
                 "integer",
@@ -33788,11 +35369,54 @@
             }
           }
         },
+        "source_scan": {
+          "type": "object",
+          "description": "Source discovery currency, independent of lexical index freshness and archive health. A null overdue value means no completed scan is known; interval_seconds=0 disables the age check.",
+          "required": [
+            "last_completed_at_ms",
+            "age_seconds",
+            "interval_seconds",
+            "overdue"
+          ],
+          "properties": {
+            "last_completed_at_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "Canonical last_scan_ts watermark in Unix milliseconds: the start time of the last successfully completed source scan, not its finish time."
+            },
+            "age_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "interval_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "overdue": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        },
         "pending": {
           "type": "object",
           "properties": {
             "sessions": {
               "type": "integer"
+            },
+            "lexical_replay": {
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "watch_active": {
               "type": "boolean"
@@ -33893,6 +35517,30 @@
               "type": "object",
               "description": "Lexical rebuild pipeline settings plus optional runtime telemetry.",
               "additionalProperties": true
+            },
+            "expected_docs_scan": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "Saved position of a running or interrupted full expected-docs scan; the next index run resumes it when the archive is unchanged or only grew.",
+              "properties": {
+                "last_conversation_id": {
+                  "type": "integer"
+                },
+                "max_conversation_id": {
+                  "type": "integer"
+                },
+                "expected_docs_so_far": {
+                  "type": "integer"
+                },
+                "saved_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
             }
           }
         },
@@ -34170,6 +35818,68 @@
                     "integer",
                     "null"
                   ]
+                },
+                "coverage": {
+                  "type": "object",
+                  "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "generation": {
+                      "type": "string"
+                    },
+                    "published_at_ms": {
+                      "type": "integer"
+                    },
+                    "published_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "indexed_passages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "excluded_candidates": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "candidate_window_limited": {
+                      "type": "boolean"
+                    },
+                    "stale_reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "generation",
+                    "published_at_ms",
+                    "published_mutation_seq",
+                    "current_mutation_seq",
+                    "published_max_message_id",
+                    "current_max_message_id",
+                    "indexed_passages",
+                    "excluded_candidates",
+                    "candidate_window_limited"
+                  ],
+                  "additionalProperties": false
                 }
               }
             },
@@ -34229,6 +35939,68 @@
                     "integer",
                     "null"
                   ]
+                },
+                "coverage": {
+                  "type": "object",
+                  "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "generation": {
+                      "type": "string"
+                    },
+                    "published_at_ms": {
+                      "type": "integer"
+                    },
+                    "published_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "indexed_passages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "excluded_candidates": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "candidate_window_limited": {
+                      "type": "boolean"
+                    },
+                    "stale_reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "generation",
+                    "published_at_ms",
+                    "published_mutation_seq",
+                    "current_mutation_seq",
+                    "published_max_message_id",
+                    "current_max_message_id",
+                    "indexed_passages",
+                    "excluded_candidates",
+                    "candidate_window_limited"
+                  ],
+                  "additionalProperties": false
                 }
               }
             },
@@ -34341,6 +36113,9 @@
               "type": "string"
             },
             "quarantined_conversations": {
+              "type": "integer"
+            },
+            "deferred_conversations": {
               "type": "integer"
             },
             "recent_quarantined_conversations": {
@@ -34475,13 +36250,28 @@
                   "type": [
                     "integer",
                     "null"
-                  ]
+                  ],
+                  "description": "Memory budgets are sized from: the host total clamped to the tightest cgroup limit on this process's chain"
                 },
                 "memory_available_bytes": {
                   "type": [
                     "integer",
                     "null"
                   ]
+                },
+                "host_memory_total_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The host's own total before any cgroup limit"
+                },
+                "memory_limit_source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "What set memory_total_bytes: host, or cgroup_v2:/<path> / cgroup_v1:/<path> for the level whose limit is below the host total"
                 }
               }
             },
@@ -35237,6 +37027,186 @@
               "type": "string"
             }
           }
+        },
+        "raw_mirror_capture": {
+          "type": "object",
+          "description": "Bounded raw-capture receipt. Current configuration is separate from the last observed index run; this does not scan raw coverage or prove that a new capture would be admitted.",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "capture_disabled",
+                "configuration_invalid",
+                "unknown",
+                "last_run_paused",
+                "last_run_no_pause_observed",
+                "last_run_incomplete"
+              ]
+            },
+            "capture_enabled": {
+              "type": "boolean"
+            },
+            "configuration": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "valid",
+                    "invalid"
+                  ]
+                },
+                "max_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "min_free_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "status",
+                "max_bytes",
+                "min_free_bytes"
+              ]
+            },
+            "receipt_status": {
+              "type": "string",
+              "enum": [
+                "recorded",
+                "missing",
+                "invalid",
+                "unreadable"
+              ]
+            },
+            "last_run": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "schema_version": {
+                  "type": "integer",
+                  "const": 1
+                },
+                "run_id": {
+                  "type": "string"
+                },
+                "started_at_ms": {
+                  "type": "integer"
+                },
+                "updated_at_ms": {
+                  "type": "integer"
+                },
+                "finished_at_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "completed": {
+                  "type": "boolean",
+                  "description": "Capture accounting finalized; this is not a verdict on index success. False can describe an active or interrupted run."
+                },
+                "capture_enabled": {
+                  "type": "boolean"
+                },
+                "capture_paused": {
+                  "type": "boolean"
+                },
+                "max_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "min_free_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "pause_attempts": {
+                  "type": "integer"
+                },
+                "skipped_sources": {
+                  "type": "integer",
+                  "description": "Distinct source identities with at least one refused capture attempt in this run; later retries may have succeeded."
+                },
+                "skipped_sources_exact": {
+                  "type": "boolean"
+                },
+                "requested_reservation_bytes": {
+                  "type": "integer",
+                  "description": "Sum of denied storage reservations, including retries and overhead; not a count of unique source-content bytes."
+                },
+                "counters_exact": {
+                  "type": "boolean"
+                },
+                "last_pause": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "Budget and filesystem values observed at the last capture refusal, not a live disk probe.",
+                  "properties": {
+                    "used_bytes": {
+                      "type": "integer"
+                    },
+                    "max_bytes": {
+                      "type": "integer"
+                    },
+                    "available_bytes": {
+                      "type": "integer"
+                    },
+                    "min_free_bytes": {
+                      "type": "integer"
+                    },
+                    "requested_bytes": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "used_bytes",
+                    "max_bytes",
+                    "available_bytes",
+                    "min_free_bytes",
+                    "requested_bytes"
+                  ]
+                }
+              },
+              "required": [
+                "schema_version",
+                "run_id",
+                "started_at_ms",
+                "updated_at_ms",
+                "finished_at_ms",
+                "completed",
+                "capture_enabled",
+                "capture_paused",
+                "max_bytes",
+                "min_free_bytes",
+                "pause_attempts",
+                "skipped_sources",
+                "skipped_sources_exact",
+                "requested_reservation_bytes",
+                "counters_exact",
+                "last_pause"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "capture_enabled",
+            "configuration",
+            "receipt_status",
+            "last_run"
+          ]
         },
         "quarantine": {
           "type": "object",
@@ -35747,6 +37717,18 @@
             "hollow": {
               "type": "boolean"
             },
+            "manifest_source": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "current",
+                "previous_after_missing_current",
+                "previous_after_corrupt_current",
+                null
+              ]
+            },
             "segment_files": {
               "type": [
                 "integer",
@@ -35887,11 +37869,54 @@
             }
           }
         },
+        "source_scan": {
+          "type": "object",
+          "description": "Source discovery currency, independent of lexical index freshness and archive health. A null overdue value means no completed scan is known; interval_seconds=0 disables the age check.",
+          "required": [
+            "last_completed_at_ms",
+            "age_seconds",
+            "interval_seconds",
+            "overdue"
+          ],
+          "properties": {
+            "last_completed_at_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "Canonical last_scan_ts watermark in Unix milliseconds: the start time of the last successfully completed source scan, not its finish time."
+            },
+            "age_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "interval_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "overdue": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        },
         "pending": {
           "type": "object",
           "properties": {
             "sessions": {
               "type": "integer"
+            },
+            "lexical_replay": {
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "watch_active": {
               "type": "boolean"
@@ -35992,6 +38017,30 @@
               "type": "object",
               "description": "Lexical rebuild pipeline settings plus optional runtime telemetry.",
               "additionalProperties": true
+            },
+            "expected_docs_scan": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "Saved position of a running or interrupted full expected-docs scan; the next index run resumes it when the archive is unchanged or only grew.",
+              "properties": {
+                "last_conversation_id": {
+                  "type": "integer"
+                },
+                "max_conversation_id": {
+                  "type": "integer"
+                },
+                "expected_docs_so_far": {
+                  "type": "integer"
+                },
+                "saved_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
             }
           }
         },
@@ -36269,6 +38318,68 @@
                     "integer",
                     "null"
                   ]
+                },
+                "coverage": {
+                  "type": "object",
+                  "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "generation": {
+                      "type": "string"
+                    },
+                    "published_at_ms": {
+                      "type": "integer"
+                    },
+                    "published_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "indexed_passages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "excluded_candidates": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "candidate_window_limited": {
+                      "type": "boolean"
+                    },
+                    "stale_reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "generation",
+                    "published_at_ms",
+                    "published_mutation_seq",
+                    "current_mutation_seq",
+                    "published_max_message_id",
+                    "current_max_message_id",
+                    "indexed_passages",
+                    "excluded_candidates",
+                    "candidate_window_limited"
+                  ],
+                  "additionalProperties": false
                 }
               }
             },
@@ -36328,6 +38439,68 @@
                     "integer",
                     "null"
                   ]
+                },
+                "coverage": {
+                  "type": "object",
+                  "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "generation": {
+                      "type": "string"
+                    },
+                    "published_at_ms": {
+                      "type": "integer"
+                    },
+                    "published_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_mutation_seq": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "current_max_message_id": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "indexed_passages": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "excluded_candidates": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "candidate_window_limited": {
+                      "type": "boolean"
+                    },
+                    "stale_reason": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "generation",
+                    "published_at_ms",
+                    "published_mutation_seq",
+                    "current_mutation_seq",
+                    "published_max_message_id",
+                    "current_max_message_id",
+                    "indexed_passages",
+                    "excluded_candidates",
+                    "candidate_window_limited"
+                  ],
+                  "additionalProperties": false
                 }
               }
             },
@@ -36440,6 +38613,9 @@
               "type": "string"
             },
             "quarantined_conversations": {
+              "type": "integer"
+            },
+            "deferred_conversations": {
               "type": "integer"
             },
             "recent_quarantined_conversations": {
@@ -36574,13 +38750,28 @@
                   "type": [
                     "integer",
                     "null"
-                  ]
+                  ],
+                  "description": "Memory budgets are sized from: the host total clamped to the tightest cgroup limit on this process's chain"
                 },
                 "memory_available_bytes": {
                   "type": [
                     "integer",
                     "null"
                   ]
+                },
+                "host_memory_total_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The host's own total before any cgroup limit"
+                },
+                "memory_limit_source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "What set memory_total_bytes: host, or cgroup_v2:/<path> / cgroup_v1:/<path> for the level whose limit is below the host total"
                 }
               }
             },
@@ -37341,6 +39532,186 @@
             }
           }
         },
+        "raw_mirror_capture": {
+          "type": "object",
+          "description": "Bounded raw-capture receipt. Current configuration is separate from the last observed index run; this does not scan raw coverage or prove that a new capture would be admitted.",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "capture_disabled",
+                "configuration_invalid",
+                "unknown",
+                "last_run_paused",
+                "last_run_no_pause_observed",
+                "last_run_incomplete"
+              ]
+            },
+            "capture_enabled": {
+              "type": "boolean"
+            },
+            "configuration": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "valid",
+                    "invalid"
+                  ]
+                },
+                "max_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "min_free_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "status",
+                "max_bytes",
+                "min_free_bytes"
+              ]
+            },
+            "receipt_status": {
+              "type": "string",
+              "enum": [
+                "recorded",
+                "missing",
+                "invalid",
+                "unreadable"
+              ]
+            },
+            "last_run": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "schema_version": {
+                  "type": "integer",
+                  "const": 1
+                },
+                "run_id": {
+                  "type": "string"
+                },
+                "started_at_ms": {
+                  "type": "integer"
+                },
+                "updated_at_ms": {
+                  "type": "integer"
+                },
+                "finished_at_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "completed": {
+                  "type": "boolean",
+                  "description": "Capture accounting finalized; this is not a verdict on index success. False can describe an active or interrupted run."
+                },
+                "capture_enabled": {
+                  "type": "boolean"
+                },
+                "capture_paused": {
+                  "type": "boolean"
+                },
+                "max_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "min_free_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "pause_attempts": {
+                  "type": "integer"
+                },
+                "skipped_sources": {
+                  "type": "integer",
+                  "description": "Distinct source identities with at least one refused capture attempt in this run; later retries may have succeeded."
+                },
+                "skipped_sources_exact": {
+                  "type": "boolean"
+                },
+                "requested_reservation_bytes": {
+                  "type": "integer",
+                  "description": "Sum of denied storage reservations, including retries and overhead; not a count of unique source-content bytes."
+                },
+                "counters_exact": {
+                  "type": "boolean"
+                },
+                "last_pause": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "Budget and filesystem values observed at the last capture refusal, not a live disk probe.",
+                  "properties": {
+                    "used_bytes": {
+                      "type": "integer"
+                    },
+                    "max_bytes": {
+                      "type": "integer"
+                    },
+                    "available_bytes": {
+                      "type": "integer"
+                    },
+                    "min_free_bytes": {
+                      "type": "integer"
+                    },
+                    "requested_bytes": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "used_bytes",
+                    "max_bytes",
+                    "available_bytes",
+                    "min_free_bytes",
+                    "requested_bytes"
+                  ]
+                }
+              },
+              "required": [
+                "schema_version",
+                "run_id",
+                "started_at_ms",
+                "updated_at_ms",
+                "finished_at_ms",
+                "completed",
+                "capture_enabled",
+                "capture_paused",
+                "max_bytes",
+                "min_free_bytes",
+                "pause_attempts",
+                "skipped_sources",
+                "skipped_sources_exact",
+                "requested_reservation_bytes",
+                "counters_exact",
+                "last_pause"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "capture_enabled",
+            "configuration",
+            "receipt_status",
+            "last_run"
+          ]
+        },
         "quarantine": {
           "type": "object",
           "additionalProperties": true
@@ -37847,6 +40218,18 @@
                 "hollow": {
                   "type": "boolean"
                 },
+                "manifest_source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "current",
+                    "previous_after_missing_current",
+                    "previous_after_corrupt_current",
+                    null
+                  ]
+                },
                 "segment_files": {
                   "type": [
                     "integer",
@@ -37925,6 +40308,43 @@
                 }
               }
             },
+            "source_scan": {
+              "type": "object",
+              "description": "Source discovery currency, independent of lexical index freshness and archive health. A null overdue value means no completed scan is known; interval_seconds=0 disables the age check.",
+              "required": [
+                "last_completed_at_ms",
+                "age_seconds",
+                "interval_seconds",
+                "overdue"
+              ],
+              "properties": {
+                "last_completed_at_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1,
+                  "description": "Canonical last_scan_ts watermark in Unix milliseconds: the start time of the last successfully completed source scan, not its finish time."
+                },
+                "age_seconds": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "interval_seconds": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "overdue": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              }
+            },
             "database": {
               "type": "object",
               "properties": {
@@ -37998,6 +40418,12 @@
               "properties": {
                 "sessions": {
                   "type": "integer"
+                },
+                "lexical_replay": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
                 },
                 "watch_active": {
                   "type": "boolean"
@@ -38101,6 +40527,30 @@
                   "type": "object",
                   "description": "Lexical rebuild pipeline settings plus optional runtime telemetry.",
                   "additionalProperties": true
+                },
+                "expected_docs_scan": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "Saved position of a running or interrupted full expected-docs scan; the next index run resumes it when the archive is unchanged or only grew.",
+                  "properties": {
+                    "last_conversation_id": {
+                      "type": "integer"
+                    },
+                    "max_conversation_id": {
+                      "type": "integer"
+                    },
+                    "expected_docs_so_far": {
+                      "type": "integer"
+                    },
+                    "saved_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
                 },
                 "inspected": {
                   "type": "boolean"
@@ -38384,6 +40834,68 @@
                         "integer",
                         "null"
                       ]
+                    },
+                    "coverage": {
+                      "type": "object",
+                      "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "complete",
+                            "partial"
+                          ]
+                        },
+                        "generation": {
+                          "type": "string"
+                        },
+                        "published_at_ms": {
+                          "type": "integer"
+                        },
+                        "published_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "published_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "indexed_passages": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "excluded_candidates": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "candidate_window_limited": {
+                          "type": "boolean"
+                        },
+                        "stale_reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "generation",
+                        "published_at_ms",
+                        "published_mutation_seq",
+                        "current_mutation_seq",
+                        "published_max_message_id",
+                        "current_max_message_id",
+                        "indexed_passages",
+                        "excluded_candidates",
+                        "candidate_window_limited"
+                      ],
+                      "additionalProperties": false
                     }
                   }
                 },
@@ -38443,6 +40955,68 @@
                         "integer",
                         "null"
                       ]
+                    },
+                    "coverage": {
+                      "type": "object",
+                      "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "complete",
+                            "partial"
+                          ]
+                        },
+                        "generation": {
+                          "type": "string"
+                        },
+                        "published_at_ms": {
+                          "type": "integer"
+                        },
+                        "published_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_mutation_seq": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "published_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "current_max_message_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "indexed_passages": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "excluded_candidates": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "candidate_window_limited": {
+                          "type": "boolean"
+                        },
+                        "stale_reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "generation",
+                        "published_at_ms",
+                        "published_mutation_seq",
+                        "current_mutation_seq",
+                        "published_max_message_id",
+                        "current_max_message_id",
+                        "indexed_passages",
+                        "excluded_candidates",
+                        "candidate_window_limited"
+                      ],
+                      "additionalProperties": false
                     }
                   }
                 },
@@ -38558,6 +41132,9 @@
                   "type": "string"
                 },
                 "quarantined_conversations": {
+                  "type": "integer"
+                },
+                "deferred_conversations": {
                   "type": "integer"
                 },
                 "recent_quarantined_conversations": {

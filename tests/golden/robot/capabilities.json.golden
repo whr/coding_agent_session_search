@@ -3,6 +3,10 @@
   "crate_version": "[VERSION]",
   "build_commit": "[BUILD_COMMIT]",
   "build_commit_date": "[BUILD_COMMIT_DATE]",
+  "source_ingest_reuse": {
+    "enabled": true,
+    "disabled_by": null
+  },
   "api_version": 1,
   "contract_version": "1",
   "features": [
@@ -19,6 +23,11 @@
     "request_id",
     "answer_pack_command",
     "dry_run",
+    "session_retention_selectors",
+    "durable_session_exclusions",
+    "exclusion_listing",
+    "explicit_session_reinclusion",
+    "raw_capture_session_exclusions",
     "query_explain",
     "view_command",
     "status_command",
@@ -53,7 +62,9 @@
     "omp",
     "factory",
     "openclaw",
+    "continue",
     "antigravity",
+    "pi_durable",
     "prime_agent",
     "kimi",
     "kiro",
@@ -69,7 +80,8 @@
     "goose",
     "crush",
     "hermes",
-    "shelley"
+    "shelley",
+    "zcode"
   ],
   "global_flags": [
     {
@@ -338,7 +350,7 @@
         },
         {
           "name": "embedder",
-          "description": "Embedder for semantic indexing (hash, minilm, multilingual-minilm); defaults to semantic policy",
+          "description": "Embedder for semantic indexing (hash, minilm, multilingual-minilm, external); defaults to semantic policy",
           "arg_type": "option",
           "value_type": "string",
           "required": false
@@ -406,6 +418,18 @@
           "enum_values": [
             "true",
             "false"
+          ]
+        },
+        {
+          "name": "rebuild-profile",
+          "description": "Lexical-rebuild settings preset (GH #483). `bounded` is the single-core, low-memory recipe for a wedged or memory-starved archive: one rebuild worker and one page-prep thread, a one-page pipeline, 64 conversations per fetch and a durable commit every 64 MiB of text. An explicit CASS_TANTIVY_REBUILD_* value still wins over the preset. Applies to any lexical rebuild this run performs (`--full`, or resuming an interrupted rebuild); it never changes what gets indexed. `--json` reports the values used under `rebuild_profile`",
+          "arg_type": "option",
+          "value_type": "enum",
+          "required": false,
+          "default": "default",
+          "enum_values": [
+            "default",
+            "bounded"
           ]
         },
         {
@@ -755,7 +779,7 @@
         },
         {
           "name": "model",
-          "description": "Embedding model to use for semantic search. Available models depend on what's been downloaded. Use `cass models --list` to see available options",
+          "description": "Embedding model to use for semantic search. Available models depend on what's been downloaded. `cass models status --json` lists them",
           "arg_type": "option",
           "value_type": "string",
           "required": false
@@ -773,7 +797,7 @@
         },
         {
           "name": "reranker",
-          "description": "Reranker model to use (requires --rerank). Use `cass models --list` to see available options",
+          "description": "Reranker model to use (requires --rerank). Defaults to `ms-marco`, the only registered reranker",
           "arg_type": "option",
           "value_type": "string",
           "required": false
@@ -2507,8 +2531,28 @@
           ]
         },
         {
+          "name": "messages-only",
+          "description": "Export only user prompts and assistant prose, preserving the full archive",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "include-skills",
           "description": "Include skill content in export (default: stripped for privacy)",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-secrets",
+          "description": "Include credentials from the source text (sensitive output). By default exports redact recognized secrets, regardless of index settings",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -2584,6 +2628,16 @@
           ]
         },
         {
+          "name": "messages-only",
+          "description": "Export only user prompts and assistant prose, preserving the full archive",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "show-timestamps",
           "description": "Show message timestamps; `--show-timestamps=false` hides them (default: true)",
           "arg_type": "option",
@@ -2608,6 +2662,16 @@
         {
           "name": "include-skills",
           "description": "Include skill content in export (default: stripped for privacy). Skills injected by Claude Code/Codex contain proprietary SKILL.md content that should not appear in shared/published exports",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-secrets",
+          "description": "Include credentials from the source text (sensitive output, even when encrypted). By default exports redact recognized secrets, regardless of index settings",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -3143,14 +3207,78 @@
     },
     {
       "name": "forget",
-      "description": "Prune an already-indexed subset of conversations by source-path glob (dry-run by default; `--apply` to commit). Removes matching rows from the canonical DB and rebuilds derived search/analytics assets. Source files are kept: a source that changes afterwards is indexed again",
+      "description": "Prune archived conversations by source path, workspace, or age (dry-run by default; `--apply` to commit). At least one selector is required; source selectors form a union, intersected with workspace and age. Rebuilds derived search and analytics assets while keeping source files. Forgotten sessions in shared stores stay forgotten until explicitly released with --reinclude. Use --list to inspect recorded exclusions without changing the archive",
       "arguments": [
         {
           "name": "source-glob",
-          "description": "Glob over conversation `source_path` (e.g. `**/subagents/*.jsonl`)",
+          "description": "Glob over conversation `source_path`; repeat to select a union",
           "arg_type": "option",
           "value_type": "string",
-          "required": true
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "workspace-glob",
+          "description": "Glob over the recorded workspace path (e.g. `/work/scratch/**`)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "older-than",
+          "description": "Forget sessions whose last message is older than this duration (e.g. `90d`, `24h`). Sessions with unknown message times are kept",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "list",
+          "description": "List durable session and legacy source exclusions without changing them",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "reinclude",
+          "description": "Preview releasing matching exclusions; add --apply, then index",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "source-path",
+          "description": "Exact stored source path (no glob expansion); repeat to batch forget",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "source-id",
+          "description": "Exact source/provenance ID for --list/--reinclude (e.g. local)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "agent",
+          "description": "Exact provider slug for --list/--reinclude (e.g. opencode)",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "external-id",
+          "description": "Exact provider session ID for --list/--reinclude",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
         },
         {
           "name": "db",
@@ -3161,7 +3289,7 @@
         },
         {
           "name": "apply",
-          "description": "Actually delete the matching conversations. Without this, runs as a dry-run (inspect only)",
+          "description": "Apply the selected forget or re-inclusion. Otherwise preview only",
           "arg_type": "flag",
           "required": false,
           "default": "false",
@@ -3503,6 +3631,386 @@
         }
       ],
       "has_json_output": true
+    },
+    {
+      "name": "serve",
+      "description": "Reuse read-only search readers, or run one supervised request and exit. Semantic retrieval and refinement require explicit opt-in. See docs/SEARCH_SERVICE.md",
+      "arguments": [
+        {
+          "name": "index",
+          "description": "Published lexical index directory, instead of --data-dir",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "data-dir",
+          "description": "Select the compiled lexical index beneath this explicit data directory. Resolves the path only; never opens or repairs the canonical database",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "stdio",
+          "description": "Use newline-delimited JSON requests and responses on standard I/O",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "query",
+          "description": "Run one query and exit; emit a bounded JSON reply without reading stdin. Uses the service's read-only readers, fallback consent and resource supervision",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "transcript",
+          "description": "Read one bounded canonical transcript page and exit without reading stdin. JSON selects source_path, source_id, conversation_id, optional cursor and limit. Requires --db; never opens source files, lexical readers or models",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "description": "Retrieval mode for --query (default lexical). Semantic and hybrid require --semantic-embedder, --data-dir and --db. No models are downloaded",
+          "arg_type": "option",
+          "value_type": "enum",
+          "required": false,
+          "enum_values": [
+            "lexical",
+            "semantic",
+            "hybrid"
+          ]
+        },
+        {
+          "name": "approximate",
+          "description": "Request approximate retrieval with an explicit semantic/hybrid --mode. The service currently uses exact search and reports ANN as unavailable",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "limit",
+          "description": "Maximum hits for --query (default 10, maximum 100)",
+          "arg_type": "option",
+          "value_type": "integer",
+          "required": false
+        },
+        {
+          "name": "offset",
+          "description": "Result offset for --query (default 0; offset + limit + 1 must be at most 1024)",
+          "arg_type": "option",
+          "value_type": "integer",
+          "required": false
+        },
+        {
+          "name": "agent",
+          "description": "Agent name or supported alias for --query; repeat for multiple agents. Unknown names fail before opening the index or archive",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "workspace",
+          "description": "Exact workspace for --query; repeat for multiple workspaces",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "repeatable": true
+        },
+        {
+          "name": "source-id",
+          "description": "Exact source ID for --query, not the synthetic remote group",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "created-from",
+          "description": "Inclusive lower creation timestamp in epoch milliseconds for --query",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "created-to",
+          "description": "Inclusive upper creation timestamp in epoch milliseconds for --query",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "refine",
+          "description": "Refine one bounded lexical shortlist and exit without reading stdin. JSON selects query, lexical_query, filters, candidate_limit and limit. Requires an installed --reranker-model; never downloads model files",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "mcp",
+          "description": "Speak MCP instead of the CASS JSON-lines protocol on the same stdio transport",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "db",
+          "description": "Opt in to canonical view requests against this fixed read-only archive. Search stays index-only unless --lexical-fallback is also supplied",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "lexical-fallback",
+          "description": "Recover Quill fuel refusals using this explicit archive's SQLite lane. Admits at most 64 MiB of database plus WAL; shares the request deadline. Results identify the changed backend and are not Quill-score equivalent",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "reranker-model",
+          "description": "Opt in to candidate-only refinement with this installed local reranker. Never downloads files; ordinary search, startup and status stay model-free",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "semantic-embedder",
+          "description": "Opt in to retained semantic/hybrid retrieval using installed assets. Requires explicit --data-dir and --db; ordinary search stays lexical",
+          "arg_type": "option",
+          "value_type": "enum",
+          "required": false,
+          "enum_values": [
+            "minilm",
+            "multilingual-minilm",
+            "hash",
+            "external"
+          ]
+        },
+        {
+          "name": "request-timeout-ms",
+          "description": "Whole-request deadline, including setup, search, teardown and one-shot output. For --stdio, starts at the first frame byte; idle sessions are not timed out. Expiry exits the worker with code 124",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "default": "30000"
+        },
+        {
+          "name": "admission-dir",
+          "description": "Shared local control directory for nonblocking cross-process reader admission. Writes only pool metadata; never place this directory inside a search index",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "admission-slots",
+          "description": "Maximum reader-owning processes sharing the same admission directory",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "max-resident-mib",
+          "description": "Terminate this worker with exit 126 when sampled resident memory exceeds this many MiB. Sampling includes idle readers; it is not a kernel-enforced allocation limit",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false,
+          "default": "4096"
+        }
+      ],
+      "has_json_output": false
+    },
+    {
+      "name": "archive",
+      "description": "Export, verify or restore a bounded, versioned logical canonical archive",
+      "arguments": [
+        {
+          "name": "db",
+          "description": "Existing canonical archive. Export never creates or repairs this file",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "data-dir",
+          "description": "Explicit canonical archive directory (also accepts CASS_DATA_DIR)",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": false
+        },
+        {
+          "name": "json",
+          "description": "Receipts are JSON regardless of this compatibility flag",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        }
+      ],
+      "has_json_output": true
+    },
+    {
+      "name": "codex-layout-migrate",
+      "description": "Prove a same-source flat/dated Codex transition before indexing its second layout. Dry-run by default. --apply registers a receipt without rewriting archive rows",
+      "arguments": [
+        {
+          "name": "data-dir",
+          "description": "Explicit CASS directory containing the existing agent_search.db; no custom DB",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "source",
+          "description": "Exact named local source configured in sources.toml and the archive",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": true
+        },
+        {
+          "name": "from",
+          "description": "Existing flat or native dated rollout. Both inputs must remain accessible",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "to",
+          "description": "Matching rollout in the other layout, belonging to the same local source",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "apply",
+          "description": "Register the proven identity before indexing the second layout; default is dry-run",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "json",
+          "description": "Emit the migration report as JSON. Fatal errors use stderr, not stdout",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        }
+      ],
+      "has_json_output": true
+    },
+    {
+      "name": "lexical-quarantine",
+      "description": "Inspect retained failed lexical rebuilds without opening the database. Read-only by default; --apply requires the exact fingerprint from --plan",
+      "arguments": [
+        {
+          "name": "data-dir",
+          "description": "Explicit archive directory; never defaults to another user's archive",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "json",
+          "description": "Emit one complete inventory; complete=false exits with code 8",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "plan",
+          "description": "Preview the complete cleanup policy and its approval fingerprint; no writes",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "apply",
+          "description": "Apply only a matching preview under the indexer lock. Preserves newest/recent evidence",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        }
+      ],
+      "has_json_output": true
+    },
+    {
+      "name": "semantic-reclaim",
+      "description": "Preview or reclaim unreferenced semantic backfill scratch",
+      "arguments": [
+        {
+          "name": "data-dir",
+          "description": "Existing CASS data directory; no default archive is guessed",
+          "arg_type": "option",
+          "value_type": "path",
+          "required": true
+        },
+        {
+          "name": "dry-run",
+          "description": "Explicitly preview without deleting artifacts (also the default)",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "apply",
+          "description": "Delete only the candidates in a still-current approved preview",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "plan-fingerprint",
+          "description": "Exact plan_fingerprint from a prior preview of this archive",
+          "arg_type": "option",
+          "value_type": "string",
+          "required": false
+        },
+        {
+          "name": "json",
+          "description": "Emit one JSON result on stdout and structured failures on stderr",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        }
+      ],
+      "has_json_output": true
     }
   ],
   "exit_codes": [
@@ -3659,6 +4167,14 @@
       "description": "Override the SQLite database path."
     },
     {
+      "name": "CASS_EXCLUDE_PATHS",
+      "description": "Comma/newline-separated source files or directory prefixes to exclude from future ingestion and raw capture. Holds scan/watch watermarks; existing archived history remains searchable. Use cass forget to remove indexed copies."
+    },
+    {
+      "name": "CASS_EXCLUDE_WORKSPACES",
+      "description": "Comma/newline-separated workspace globs to exclude from future ingestion. Scan watermarks advance; changing the policy revisits sources. Existing history and shared raw-store captures remain; use cass forget --workspace-glob and cass mirror prune for explicit cleanup."
+    },
+    {
       "name": "CASS_OUTPUT_FORMAT",
       "description": "Default structured output format: json, jsonl, compact, sessions, or toon."
     },
@@ -3792,7 +4308,12 @@
     {
       "name": "CASS_AUTO_REFRESH",
       "default": "1",
-      "description": "Stale-on-read catch-up: search/pack/TUI may spawn a detached low-priority `cass index --background` when the index is stale, partial, or behind. Set 0 to disable globally; `search --no-maintenance` always disables it for that request."
+      "description": "Read-triggered catch-up: search/pack/TUI may spawn a detached low-priority `cass index --background` when the index is stale, partial, behind, or its source scan is overdue. Set 0 to disable globally; `search --no-maintenance` always disables it for that request."
+    },
+    {
+      "name": "CASS_AUTO_REFRESH_SOURCE_SCAN_SECS",
+      "default": "300",
+      "description": "Source-scan age in seconds before an eligible read requests incremental catch-up, including for a healthy lexical index. Set 0 to disable only this cadence; stale/partial/pending catch-up and the daemon timer remain enabled. The spawn cooldown, archive lock and failed-run breaker still apply. This is an on-demand check, not a timer or an indexing-completion deadline."
     },
     {
       "name": "CASS_AUTO_REFRESH_COOLDOWN_SECS",
@@ -3846,7 +4367,53 @@
     },
     {
       "name": "CASS_SEMANTIC_EMBEDDER",
-      "description": "Select the semantic embedder/model implementation when configured."
+      "description": "Select hash, minilm, multilingual-minilm, or external; external also requires CASS_EXTERNAL_EMBEDDINGS=1."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDINGS",
+      "default": "0",
+      "description": "Explicit consent to send text outside the process when external is selected. Accepts 0/false or 1/true; endpoint configuration alone sends nothing."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_URL",
+      "description": "Required external endpoint ending in /v1/embeddings. HTTPS, or HTTP on loopback only; credentials, query and fragment are refused. Configured values are not emitted by discovery."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_MODEL",
+      "description": "Required provider model, at most 512 bytes without control characters. Every response must identify this model; configured values are not emitted by discovery."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_DIMENSION",
+      "description": "Required provider output dimension, 1..16384. Vectors must be finite, unit-normalized and match this dimension."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_REVISION",
+      "default": "1",
+      "description": "Operator model revision, nonempty and at most 512 bytes without control characters. Endpoint, model, dimension and revision identify a separate vector space."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_API_KEY",
+      "description": "Optional bearer credential. Never emitted by discovery or provider diagnostics; rotating it does not change the embedding-space identity."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_BATCH_SIZE",
+      "default": "64",
+      "description": "Maximum inputs per external request, 1..128; the encoded request byte cap also applies."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES",
+      "default": "262144",
+      "description": "Maximum encoded JSON request bytes, 1024..4194304. Oversized inputs are refused before text from that call is sent."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_TIMEOUT_MS",
+      "default": "30000",
+      "description": "Per-request deadline in milliseconds, 1..120000. In-flight cancellation remains bounded by this deadline."
+    },
+    {
+      "name": "CASS_EXTERNAL_EMBEDDING_MAX_RETRIES",
+      "default": "0",
+      "description": "Explicit retries for transient external request failures, 0..5. Redirects are refused; implicit protocol retries are disabled."
     },
     {
       "name": "CASS_SEMANTIC_BATCH_SIZE",
@@ -3896,6 +4463,19 @@
     {
       "name": "CASS_AIDER_DATA_ROOT",
       "description": "Override Aider session discovery root."
+    },
+    {
+      "name": "ZCODE_SESSION_DB_PATH",
+      "description": "Override the ZCode CLI/Desktop session database; takes precedence over ZCODE_SESSION_DB and storage configuration."
+    },
+    {
+      "name": "ZCODE_SESSION_DB",
+      "description": "Fallback ZCode session database override when ZCODE_SESSION_DB_PATH is unset."
+    },
+    {
+      "name": "ZCODE_STORAGE_DIR",
+      "default": "~/.zcode",
+      "description": "ZCode storage base. cli/config.json storage.sessionDbPath takes precedence over the default cli/db/db.sqlite beneath this base."
     },
     {
       "name": "CASS_OMP_DATA_ROOT",

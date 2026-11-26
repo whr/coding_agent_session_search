@@ -17,16 +17,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::indexer::{
-    LEXICAL_REBUILD_PAGE_SIZE_PUBLIC, LexicalRebuildCheckpoint,
-    lexical_rebuild_page_size_is_compatible, lexical_storage_fingerprint_for_db,
-    load_lexical_rebuild_checkpoint,
+    LEXICAL_REBUILD_PAGE_SIZE_PUBLIC, LexicalCheckpointFreshness, LexicalRebuildCheckpoint,
+    completed_lexical_checkpoint_freshness, lexical_rebuild_page_size_is_compatible,
+    lexical_storage_fingerprint_for_db_cached, load_lexical_rebuild_checkpoint,
 };
 use crate::search::ann_index::hnsw_index_path;
 use crate::search::embedder::Embedder;
 use crate::search::fastembed_embedder::FastEmbedder;
 use crate::search::hash_embedder::HashEmbedder;
 use crate::search::model_manager::{
-    SemanticAvailability, probe_hash_semantic_availability, probe_semantic_availability,
+    SemanticAvailability, observe_covered_semantic_artifact_for_readiness,
+    probe_hash_semantic_availability_with_coverage_probe,
+    probe_semantic_availability_with_coverage_probe,
 };
 use crate::search::policy::{
     CHUNKING_STRATEGY_VERSION, CliSemanticOverrides, SEMANTIC_SCHEMA_VERSION, SemanticPolicy,
@@ -516,6 +518,10 @@ pub(crate) struct LexicalAssetState {
     /// metadata alone (`None` when no manifest decodes or the generation
     /// predates the Quill engine).
     pub live_docs: Option<u64>,
+    /// The MANIFEST slot `live_docs` was read from (mknmt): anything but
+    /// `Current` means readers serve an older generation than the newest
+    /// publish. Same `None` cases as `live_docs`.
+    pub manifest_source: Option<crate::search::quill_bridge::QuillManifestSource>,
     pub status_reason: Option<String>,
     pub fingerprint: LexicalFingerprintState,
     pub checkpoint: LexicalCheckpointState,
@@ -626,6 +632,7 @@ pub(crate) struct SemanticTierAssetState {
     pub size_bytes: Option<u64>,
     pub index_path: Option<PathBuf>,
     pub shard_count: Option<u32>,
+    pub coverage: Option<crate::search::vector_index::SemanticCoverageSnapshot>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -823,10 +830,103 @@ pub(crate) fn inspect_semantic_assets(
         );
     }
 
-    let availability = match preference {
-        SemanticPreference::DefaultModel => probe_semantic_availability(data_dir),
-        SemanticPreference::HashFallback => probe_hash_semantic_availability(data_dir),
+    // The old sequence authenticated every certified vector and parent twice:
+    // once in the availability probe and again for canonical coverage. Let the
+    // local/hash probe perform the canonical admission once, after model-cache
+    // gating, and retain its exact record and ANN declaration for projection.
+    let mut covered = None;
+    let mut coverage_probe = |data_dir: &Path, embedder_id: &str, dimension: usize| {
+        covered = observe_covered_semantic_artifact_for_readiness(
+            data_dir,
+            db_path,
+            embedder_id,
+            dimension,
+        )?;
+        Ok(covered.is_some())
     };
+    let availability = match preference {
+        SemanticPreference::DefaultModel => {
+            probe_semantic_availability_with_coverage_probe(data_dir, &mut coverage_probe)
+        }
+        SemanticPreference::HashFallback => {
+            probe_hash_semantic_availability_with_coverage_probe(data_dir, &mut coverage_probe)
+        }
+    };
+    if availability.can_search()
+        && let Some(embedder_id) = semantic_embedder_id(&availability, preference)
+    {
+        let observation = if let Some(observation) = covered {
+            Ok(Some(observation))
+        } else {
+            // Preserve late observation for external and legacy availability.
+            // A certificate can appear after the initial probe found none.
+            FrankenStorage::open_readonly(db_path)
+                .map_err(|error| format!("checking semantic identity invalidation marker: {error}"))
+                .and_then(|storage| {
+                    crate::search::model_manager::observe_covered_semantic_artifact(
+                        data_dir,
+                        &storage,
+                        &embedder_id,
+                    )
+                })
+        };
+        match observation {
+            Ok(Some(observation)) => {
+                let record = observation.record;
+                let coverage = observation.coverage;
+                let mut state = semantic_state_from_availability(
+                    data_dir,
+                    &availability,
+                    preference,
+                    current_db_fingerprint,
+                );
+                state.status = if coverage.status == "partial" {
+                    "partial"
+                } else {
+                    "ready"
+                };
+                state.availability = if coverage.status == "partial" {
+                    "partial_coverage"
+                } else {
+                    "ready"
+                };
+                state.summary = if coverage.status == "partial" {
+                    "verified semantic generation remains searchable while current messages are reconciled".to_owned()
+                } else {
+                    "verified semantic generation covers the current canonical snapshot".to_owned()
+                };
+                state.available = true;
+                state.can_search = true;
+                state.semantic_only_search_available = true;
+                state.fallback_mode = None;
+                state.hint = (coverage.status == "partial").then(||
+                    "Results exclude changed or removed identities; newer messages become searchable after semantic catch-up.".to_owned());
+                state.vector_index_path = Some(data_dir.join(&record.index_path));
+                // Keep the declaration paired with this coverage observation.
+                // Presence is bounded metadata only, never native admission.
+                state.hnsw_path = observation.ann_path;
+                (state.hnsw_present, state.hnsw_state) =
+                    bounded_ann_presence(state.hnsw_path.as_deref());
+                let tier = match record.tier {
+                    TierKind::Fast => &mut state.fast_tier,
+                    TierKind::Quality => &mut state.quality_tier,
+                };
+                tier.coverage = Some(coverage);
+                tier.index_path = Some(data_dir.join(&record.index_path));
+                state.quality_tier_published |= state.quality_tier.coverage.is_some();
+                return state;
+            }
+            Ok(None) => {}
+            Err(context) => {
+                return semantic_state_from_availability(
+                    data_dir,
+                    &SemanticAvailability::LoadFailed { context },
+                    preference,
+                    current_db_fingerprint,
+                );
+            }
+        }
+    }
     let availability = apply_semantic_identity_invalidation(db_path, availability, preference);
     semantic_state_from_availability(data_dir, &availability, preference, current_db_fingerprint)
 }
@@ -878,12 +978,47 @@ pub(crate) fn semantic_state_from_availability(
     preference: SemanticPreference,
     current_db_fingerprint: Option<&str>,
 ) -> SemanticAssetState {
+    semantic_state_from_availability_inner(
+        data_dir,
+        availability,
+        preference,
+        current_db_fingerprint,
+        true,
+    )
+}
+
+/// Evaluate the monolithic artifact selected by a serving loader. A complete
+/// shard cohort observed later may improve status, but cannot vouch for that
+/// different artifact. Shard serving checks its retained admission fingerprint.
+pub(crate) fn semantic_state_for_monolithic_serving(
+    data_dir: &Path,
+    availability: &SemanticAvailability,
+    preference: SemanticPreference,
+    current_db_fingerprint: Option<&str>,
+) -> SemanticAssetState {
+    semantic_state_from_availability_inner(
+        data_dir,
+        availability,
+        preference,
+        current_db_fingerprint,
+        false,
+    )
+}
+
+fn semantic_state_from_availability_inner(
+    data_dir: &Path,
+    availability: &SemanticAvailability,
+    preference: SemanticPreference,
+    current_db_fingerprint: Option<&str>,
+    include_complete_shards: bool,
+) -> SemanticAssetState {
     let (mut fast_tier, mut quality_tier, backlog, checkpoint) =
         semantic_manifest_progress(data_dir, current_db_fingerprint);
     let preference_surface = semantic_preference_surface(data_dir, preference);
     let base_embedder_id = semantic_embedder_id(availability, preference);
-    if let (Some(db_fingerprint), Some(embedder_id)) =
-        (current_db_fingerprint, base_embedder_id.as_deref())
+    if include_complete_shards
+        && let (Some(db_fingerprint), Some(embedder_id)) =
+            (current_db_fingerprint, base_embedder_id.as_deref())
     {
         promote_complete_shard_generation_state(
             data_dir,
@@ -1204,7 +1339,7 @@ fn semantic_tier_queryable(
     availability: &SemanticAvailability,
     tier: &SemanticTierAssetState,
 ) -> bool {
-    if !tier.ready || tier.current_db_matches == Some(false) {
+    if !tier.ready || (tier.current_db_matches == Some(false) && tier.coverage.is_none()) {
         return false;
     }
     let Some(embedder_id) = tier.embedder_id.as_deref() else {
@@ -1271,6 +1406,7 @@ fn semantic_tier_asset_state(
         size_bytes: Some(artifact.size_bytes),
         index_path: None,
         shard_count: Some(1),
+        coverage: None,
     }
 }
 
@@ -1364,6 +1500,7 @@ fn promote_complete_shard_generation_state(
         size_bytes: Some(size_bytes),
         index_path: Some(first_index_path),
         shard_count: u32::try_from(records.len()).ok(),
+        coverage: None,
     };
 }
 
@@ -1440,15 +1577,35 @@ fn inspect_lexical_assets(input: InspectLexicalAssetsInput<'_>) -> Result<Lexica
     let index_path = crate::search::tantivy::expected_index_dir(data_dir);
     let checkpoint = load_lexical_rebuild_checkpoint(&index_path)
         .with_context(|| format!("loading lexical checkpoint from {}", index_path.display()))?;
-    let current_db_fingerprint = if db_available && compute_lexical_fingerprint {
-        Some(
-            lexical_storage_fingerprint_for_db(db_path).with_context(|| {
-                format!(
-                    "computing lexical storage fingerprint for {}",
-                    db_path.display()
-                )
-            })?,
-        )
+    let completion_freshness = checkpoint.as_ref().filter(|state| state.completed).map(|state| {
+        completed_lexical_checkpoint_freshness(&index_path, db_path, state).unwrap_or_else(|error| {
+            tracing::debug!(%error, "lexical completion freshness could not be passively verified");
+            LexicalCheckpointFreshness::Unverified(
+                "lexical completion evidence is unavailable; content verification is required",
+            )
+        })
+    });
+    let current_db_fingerprint = if db_available
+        && completion_freshness == Some(LexicalCheckpointFreshness::Current)
+    {
+        // The source epoch and native publication were just checked together.
+        // No SQLite open is needed to repeat that completed observation.
+        checkpoint
+            .as_ref()
+            .map(|state| state.storage_fingerprint.clone())
+    } else if db_available && compute_lexical_fingerprint {
+        match lexical_storage_fingerprint_for_db_cached(db_path, &index_path) {
+            Ok(fingerprint) => Some(fingerprint),
+            Err(error) if crate::indexer::lexical_fingerprint_observation_changed(&error) => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "computing lexical storage fingerprint for {}",
+                        db_path.display()
+                    )
+                });
+            }
+        }
     } else if db_available {
         // GH #353: the skip-open surfaces (health watermark lane, count-less
         // status) deliberately never open the archive, but they must still
@@ -1462,7 +1619,7 @@ fn inspect_lexical_assets(input: InspectLexicalAssetsInput<'_>) -> Result<Lexica
         None
     };
 
-    Ok(lexical_state_from_observations(LexicalObservationInput {
+    let mut state = lexical_state_from_observations(LexicalObservationInput {
         index_path: &index_path,
         db_path,
         stale_threshold,
@@ -1471,8 +1628,40 @@ fn inspect_lexical_assets(input: InspectLexicalAssetsInput<'_>) -> Result<Lexica
         maintenance,
         checkpoint: checkpoint.as_ref(),
         current_db_fingerprint: current_db_fingerprint.as_deref(),
-        live_docs: crate::search::tantivy::searchable_index_live_doc_count(&index_path),
-    }))
+        live: crate::search::tantivy::searchable_index_live_docs(&index_path),
+    });
+    if state.exists && !state.rebuilding {
+        match completion_freshness {
+            Some(LexicalCheckpointFreshness::Unverified(reason)) if !state.stale => {
+                // A metadata write or a WAL checkpoint changes the physical
+                // epoch without proving missing lexical content. Say that the
+                // evidence is unverified; do not turn every read into another
+                // expensive rebuild. Existing age/count/replay-debt signals
+                // still take precedence and schedule ordinary maintenance.
+                state.fresh = false;
+                state.status = "unverified";
+                state.status_reason = Some(reason.to_string());
+            }
+            Some(LexicalCheckpointFreshness::Incompatible(reason)) => {
+                state.fresh = false;
+                state.stale = true;
+                if !state.engine_incompatible && !state.hollow {
+                    state.status = "incompatible";
+                    state.status_reason = Some(reason.to_string());
+                }
+            }
+            Some(LexicalCheckpointFreshness::Stale(reason)) => {
+                state.fresh = false;
+                state.stale = true;
+                if !state.engine_incompatible && !state.hollow && state.status == "ready" {
+                    state.status = "stale";
+                    state.status_reason = Some(reason.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(state)
 }
 
 struct LexicalObservationInput<'a> {
@@ -1485,9 +1674,10 @@ struct LexicalObservationInput<'a> {
     maintenance: SearchMaintenanceSnapshot,
     checkpoint: Option<&'a LexicalRebuildCheckpoint>,
     current_db_fingerprint: Option<&'a str>,
-    /// Live documents the published generation serves, from manifest metadata
-    /// alone (GH #457); `None` when no manifest decodes.
-    live_docs: Option<u64>,
+    /// Live documents the published generation serves and the MANIFEST slot
+    /// they were read from, from manifest metadata alone (GH #457, mknmt);
+    /// `None` when no manifest decodes.
+    live: Option<crate::search::tantivy::SearchableLiveDocs>,
 }
 
 /// GH #457: floor, as a percentage of the completed checkpoint's
@@ -1584,6 +1774,10 @@ pub(crate) fn completed_lexical_checkpoint_indexed_docs(
 /// established archive guessing after the engine flip.
 pub(crate) const LEGACY_ENGINE_STATUS_REASON: &str = "lexical index was built by the legacy Tantivy engine and the current Quill engine cannot read it; search is unavailable until `cass index --full` completes a one-time full lexical rebuild (cost scales with message count: minutes on small archives, an hour-scale run on multi-million-message archives; `--force-rebuild` skips the filesystem rescan)";
 
+/// mknmt: a corrupt current MANIFEST is read through `MANIFEST.prev`, so
+/// search keeps answering from the generation before the newest publish.
+pub(crate) const CORRUPT_MANIFEST_STATUS_REASON: &str = "the lexical index's current MANIFEST is corrupt, so search serves the previous generation (MANIFEST.prev), which lacks the newest publish; `cass index` rebuilds the generation from the canonical database";
+
 fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> LexicalAssetState {
     let LexicalObservationInput {
         index_path,
@@ -1594,8 +1788,12 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
         maintenance,
         checkpoint,
         current_db_fingerprint,
-        live_docs,
+        live,
     } = input;
+    let live_docs = live.map(|live| live.live_docs);
+    let manifest_source = live.map(|live| live.manifest_source);
+    let manifest_corrupt = manifest_source
+        == Some(crate::search::quill_bridge::QuillManifestSource::PreviousAfterCorruptCurrent);
     let exists = crate::search::tantivy::searchable_index_exists(index_path);
     // b4uax: a Tantivy-era `meta.json` without a Quill `MANIFEST` (or a
     // federated manifest) is an index generation the current engine cannot
@@ -1710,7 +1908,8 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
                 || checkpoint_incomplete
                 || contract_mismatch
                 || fingerprint_mismatch
-                || hollow)
+                || hollow
+                || manifest_corrupt)
     };
     let fresh = exists && !stale && !rebuilding;
     let status = if stalled {
@@ -1731,7 +1930,7 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
     let status_reason = if stalled {
         let secs = stall_age_ms.unwrap_or(0) / 1000;
         Some(format!(
-            "indexing thread has not posted forward progress for {secs}s while the lock heartbeat keeps refreshing — see issue #258 for diagnostics (run `cass doctor check --json` and capture a stack trace)"
+            "indexing thread has not posted forward progress for {secs}s while the lock heartbeat keeps refreshing — run `cass doctor check --json`, capture a stack trace, and attach both to a new GitHub issue"
         ))
     } else if rebuilding {
         Some("lexical rebuild is in progress".to_string())
@@ -1741,6 +1940,8 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
         Some(LEGACY_ENGINE_STATUS_REASON.to_string())
     } else if let Some(verdict) = hollow_verdict {
         Some(verdict.reason())
+    } else if manifest_corrupt {
+        Some(CORRUPT_MANIFEST_STATUS_REASON.to_string())
     } else if checkpoint_db_mismatch {
         Some("lexical rebuild checkpoint points at a different database".to_string())
     } else if contract_mismatch {
@@ -1811,6 +2012,7 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
             .map(|state| state.indexed_docs as u64),
         hollow,
         live_docs,
+        manifest_source,
         status_reason,
         fingerprint: LexicalFingerprintState {
             current_db_fingerprint: current_db_fingerprint.map(ToOwned::to_owned),
@@ -2059,7 +2261,7 @@ pub(crate) fn evaluate_maintenance_coordination_from_snapshot(
         return MaintenanceCoordinationOutcome::Stale {
             job_id,
             reason: format!(
-                "indexing thread has not posted forward progress for {stall_age_ms}ms while the heartbeat keeps refreshing (stall threshold {threshold_ms}ms) — see issue #258"
+                "indexing thread has not posted forward progress for {stall_age_ms}ms while the heartbeat keeps refreshing (stall threshold {threshold_ms}ms)"
             ),
         };
     }
@@ -2751,7 +2953,10 @@ mod tests {
             maintenance: SearchMaintenanceSnapshot::default(),
             checkpoint,
             current_db_fingerprint: Some("content-v1:10:10:100"),
-            live_docs,
+            live: live_docs.map(|live_docs| crate::search::tantivy::SearchableLiveDocs {
+                live_docs,
+                manifest_source: crate::search::quill_bridge::QuillManifestSource::Current,
+            }),
         })
     }
 
@@ -2801,6 +3006,72 @@ mod tests {
         let grown = hollow_probe_state(&index_path, &db_path, Some(&checkpoint), Some(5_000));
         assert!(!grown.hollow);
         assert_eq!(grown.status, "ready");
+    }
+
+    /// mknmt: a corrupt current MANIFEST is read through `MANIFEST.prev`, so
+    /// the generation is stale (searchable, one publish behind) and the reason
+    /// names the slot and the repair. A missing current slot is reported as
+    /// missing, never as corruption.
+    #[test]
+    fn lexical_state_reports_a_corrupt_current_manifest_as_stale() {
+        use crate::search::quill_bridge::QuillManifestSource;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index_path = temp.path().join("index").join("v9-quill");
+        std::fs::create_dir_all(&index_path).expect("create index dir");
+        let marker = index_path.join(crate::search::quill_bridge::QUILL_INDEX_MARKER);
+        std::fs::write(&marker, b"{}").expect("write quill manifest");
+        let db_path = temp.path().join("agent_search.db");
+        std::fs::write(&db_path, b"db").expect("write db file");
+        let checkpoint = hollow_probe_checkpoint(&db_path, 1_000);
+        let probe = |manifest_source| {
+            lexical_state_from_observations(LexicalObservationInput {
+                index_path: &index_path,
+                db_path: &db_path,
+                stale_threshold: 3600,
+                last_indexed_at_ms: Some(1_733_000_000_000),
+                now_ms: 1_733_000_001_000,
+                maintenance: SearchMaintenanceSnapshot::default(),
+                checkpoint: Some(&checkpoint),
+                current_db_fingerprint: Some("content-v1:10:10:100"),
+                live: Some(crate::search::tantivy::SearchableLiveDocs {
+                    live_docs: 1_000,
+                    manifest_source,
+                }),
+            })
+        };
+
+        let current = probe(QuillManifestSource::Current);
+        assert_eq!(current.status, "ready");
+        assert!(current.fresh);
+        assert_eq!(current.manifest_source, Some(QuillManifestSource::Current));
+
+        let corrupt = probe(QuillManifestSource::PreviousAfterCorruptCurrent);
+        assert_eq!(corrupt.status, "stale");
+        assert!(corrupt.stale);
+        assert!(!corrupt.fresh);
+        assert!(
+            !corrupt.hollow,
+            "the served count still matches the checkpoint"
+        );
+        assert_eq!(
+            corrupt.manifest_source,
+            Some(QuillManifestSource::PreviousAfterCorruptCurrent)
+        );
+        assert_eq!(
+            corrupt.status_reason.as_deref(),
+            Some(CORRUPT_MANIFEST_STATUS_REASON)
+        );
+
+        let parked = index_path.join("MANIFEST.parked");
+        std::fs::rename(&marker, &parked).expect("park MANIFEST");
+        let missing = probe(QuillManifestSource::PreviousAfterMissingCurrent);
+        assert_eq!(missing.status, "missing");
+        assert_eq!(
+            missing.manifest_source,
+            Some(QuillManifestSource::PreviousAfterMissingCurrent)
+        );
+        let reason = missing.status_reason.as_deref().unwrap_or_default();
+        assert!(!reason.contains("corrupt"), "{reason}");
     }
 
     /// GH #457: without a certifying checkpoint, or without a decodable
@@ -2899,7 +3170,7 @@ mod tests {
             maintenance: SearchMaintenanceSnapshot::default(),
             checkpoint: None,
             current_db_fingerprint: None,
-            live_docs: None,
+            live: None,
         });
         assert!(state.exists, "a legacy generation still counts as existing");
         assert!(state.engine_incompatible);
@@ -2950,7 +3221,7 @@ mod tests {
             maintenance: SearchMaintenanceSnapshot::default(),
             checkpoint: Some(&checkpoint),
             current_db_fingerprint: Some("after"),
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "stale");
@@ -3011,7 +3282,7 @@ mod tests {
             maintenance: SearchMaintenanceSnapshot::default(),
             checkpoint: Some(&checkpoint),
             current_db_fingerprint,
-            live_docs: None,
+            live: None,
         };
 
         let covered = lexical_state_from_observations(input(Some("content-v1:10:10:100")));
@@ -3074,7 +3345,7 @@ mod tests {
             maintenance: SearchMaintenanceSnapshot::default(),
             checkpoint: Some(&checkpoint),
             current_db_fingerprint: Some("content-v1:10:10:100"),
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "stale");
@@ -3118,7 +3389,7 @@ mod tests {
             maintenance: SearchMaintenanceSnapshot::default(),
             checkpoint: Some(&checkpoint),
             current_db_fingerprint: None,
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "stale");
@@ -3155,7 +3426,7 @@ mod tests {
             maintenance: SearchMaintenanceSnapshot::default(),
             checkpoint: None,
             current_db_fingerprint: None,
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "missing");
@@ -3216,7 +3487,7 @@ mod tests {
             },
             checkpoint: Some(&checkpoint),
             current_db_fingerprint: Some("after"),
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "building");
@@ -3270,7 +3541,7 @@ mod tests {
             maintenance: SearchMaintenanceSnapshot::default(),
             checkpoint: Some(&checkpoint),
             current_db_fingerprint: Some("before"),
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "stale");
@@ -3332,7 +3603,7 @@ mod tests {
             },
             checkpoint: Some(&checkpoint),
             current_db_fingerprint: Some("after"),
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "building");
@@ -3389,7 +3660,7 @@ mod tests {
             },
             checkpoint: Some(&checkpoint),
             current_db_fingerprint: Some("after"),
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "stale");
@@ -3446,7 +3717,7 @@ mod tests {
             },
             checkpoint: None,
             current_db_fingerprint: None,
-            live_docs: None,
+            live: None,
         });
 
         assert_eq!(state.status, "ready");
@@ -3506,7 +3777,7 @@ mod tests {
             },
             checkpoint: None,
             current_db_fingerprint: None,
-            live_docs: None,
+            live: None,
         });
 
         assert!(state.rebuilding, "active rebuild lock must still register");
@@ -3531,10 +3802,12 @@ mod tests {
             .status_reason
             .as_deref()
             .expect("stalled state should populate status_reason");
+        // #382: operators are sent to a new issue, not to a closed one.
         assert!(
             reason.contains("forward progress")
-                && (reason.contains("#258") || reason.contains("issue #258")),
-            "status_reason should mention forward progress and reference #258 ({reason})",
+                && reason.contains("attach both to a new GitHub issue")
+                && !reason.contains("issue #"),
+            "status_reason should mention forward progress and ask for a new issue ({reason})",
         );
     }
 
@@ -3580,7 +3853,7 @@ mod tests {
             },
             checkpoint: None,
             current_db_fingerprint: None,
-            live_docs: None,
+            live: None,
         });
 
         assert!(state.rebuilding);
@@ -3631,7 +3904,7 @@ mod tests {
             },
             checkpoint: None,
             current_db_fingerprint: None,
-            live_docs: None,
+            live: None,
         });
 
         assert!(state.rebuilding);
@@ -3690,7 +3963,7 @@ mod tests {
             },
             checkpoint: None,
             current_db_fingerprint: None,
-            live_docs: None,
+            live: None,
         });
 
         let age = state
@@ -3736,10 +4009,10 @@ mod tests {
         let outcome = evaluate_maintenance_coordination_from_snapshot(&snapshot, now_ms);
         match outcome {
             MaintenanceCoordinationOutcome::Stale { ref reason, .. } => {
+                // #382: no pointer to a closed issue.
                 assert!(
-                    reason.contains("forward progress")
-                        && (reason.contains("#258") || reason.contains("issue #258")),
-                    "stalled coordination reason should mention forward progress and #258: {reason}",
+                    reason.contains("forward progress") && !reason.contains("issue #"),
+                    "stalled coordination reason should mention forward progress and name no closed issue: {reason}",
                 );
             }
             other => assert!(
@@ -3826,6 +4099,278 @@ mod tests {
         assert_eq!(snapshot.semantic.status, "not_inspected");
         assert_eq!(snapshot.semantic.availability, "not_inspected");
         assert_eq!(snapshot.semantic.fallback_mode, Some("lexical"));
+    }
+
+    #[test]
+    fn absent_coverage_does_not_open_the_canonical_database() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db_path = root.path().join("not-a-database");
+        std::fs::create_dir(&db_path)?;
+        let embedder = HashEmbedder::default();
+        assert!(
+            observe_covered_semantic_artifact_for_readiness(
+                root.path(),
+                &db_path,
+                embedder.id(),
+                embedder.dimension(),
+            )
+            .map_err(anyhow::Error::msg)?
+            .is_none()
+        );
+        assert!(db_path.is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn insert_readiness_conversation(
+        data_dir: &Path,
+        storage: &FrankenStorage,
+        agent: i64,
+        name: &str,
+        content: &str,
+    ) -> Result<()> {
+        use crate::model::types::{Conversation, Message, MessageRole};
+
+        storage.insert_conversation_tree(
+            agent,
+            None,
+            &Conversation {
+                id: None,
+                agent_slug: "codex".into(),
+                workspace: None,
+                external_id: Some(name.to_owned()),
+                title: Some(name.to_owned()),
+                source_path: data_dir.join(format!("{name}.jsonl")),
+                started_at: None,
+                ended_at: None,
+                approx_tokens: None,
+                metadata_json: serde_json::json!({}),
+                messages: vec![Message {
+                    id: None,
+                    idx: 0,
+                    role: MessageRole::Agent,
+                    author: None,
+                    created_at: None,
+                    content: content.to_owned(),
+                    extra_json: serde_json::json!({}),
+                    snippets: Vec::new(),
+                }],
+                source_id: "local".into(),
+                origin_host: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn certified_readiness_fixture() -> Result<(tempfile::TempDir, FrankenStorage, i64)> {
+        use crate::indexer::semantic::{SemanticBackfillStoragePlan, SemanticIndexer};
+        use crate::indexer::semantic_progress::SemanticProgressSink;
+        use crate::model::types::{Agent, AgentKind};
+
+        let root = tempfile::tempdir()?;
+        let storage = FrankenStorage::open(&root.path().join("agent_search.db"))?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        insert_readiness_conversation(
+            root.path(),
+            &storage,
+            agent,
+            "published",
+            "retained certified semantic readiness passage",
+        )?;
+        let indexer = SemanticIndexer::new("hash", None)?;
+        let mut manifest = SemanticManifest::load_or_default(root.path())?;
+        let outcome = indexer.run_backfill_from_storage_with_sink(
+            &storage,
+            root.path(),
+            &mut manifest,
+            SemanticBackfillStoragePlan {
+                tier: TierKind::Fast,
+                db_fingerprint: crate::indexer::lexical_storage_fingerprint_for_storage(&storage)?,
+                model_revision: "hash".into(),
+                max_conversations: usize::MAX,
+            },
+            &SemanticProgressSink::disabled(),
+        )?;
+        assert!(outcome.published);
+        assert!(manifest.coverage.contains_key(indexer.embedder_id()));
+        Ok((root, storage, agent))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn certified_readiness_admits_once_and_keeps_append_coverage() -> Result<()> {
+        use crate::search::model_manager::{
+            observe_covered_semantic_artifact, probe_hash_semantic_availability,
+            semantic_artifact_admission_count,
+        };
+
+        let (root, storage, agent) = certified_readiness_fixture()?;
+        let embedder = HashEmbedder::default();
+        let declared_ann = "vector_index/readiness-selected.chsw";
+        std::fs::write(root.path().join(declared_ann), b"unadmitted ANN fixture")?;
+        let mut manifest = SemanticManifest::load_or_default(root.path())?;
+        manifest.hnsw = Some(crate::search::semantic_manifest::HnswRecord {
+            base_tier: TierKind::Fast,
+            embedder_id: embedder.id().to_owned(),
+            ef_search: 32,
+            index_path: declared_ann.to_owned(),
+            size_bytes: 22,
+            built_at_ms: 0,
+            ready: false,
+        });
+        manifest.save(root.path())?;
+        // Live negative control: the former readiness sequence performs two
+        // full authentications on the very same populated publication.
+        let before = semantic_artifact_admission_count();
+        assert!(probe_hash_semantic_availability(root.path()).can_search());
+        let incumbent = observe_covered_semantic_artifact(root.path(), &storage, embedder.id())
+            .map_err(anyhow::Error::msg)?
+            .context("incumbent coverage")?;
+        assert_eq!(semantic_artifact_admission_count() - before, 2);
+
+        let inspect = || {
+            inspect_semantic_assets(
+                root.path(),
+                &root.path().join("agent_search.db"),
+                SemanticPreference::HashFallback,
+                None,
+                true,
+            )
+        };
+        let before = semantic_artifact_admission_count();
+        let current = inspect();
+        assert_eq!(semantic_artifact_admission_count() - before, 1);
+        assert_eq!(current.status, "ready");
+        assert!(current.can_search);
+        assert_eq!(current.fast_tier.coverage, Some(incumbent.coverage.clone()));
+        assert_eq!(
+            current.vector_index_path,
+            Some(root.path().join(&incumbent.record.index_path))
+        );
+        assert_eq!(current.hnsw_path, incumbent.ann_path);
+        assert_eq!(current.hnsw_path, Some(root.path().join(declared_ann)));
+        assert!(current.hnsw_present);
+        assert!(!current.hnsw_ready);
+
+        insert_readiness_conversation(
+            root.path(),
+            &storage,
+            agent,
+            "appended",
+            "new canonical passage awaiting semantic catch-up",
+        )?;
+        let before = semantic_artifact_admission_count();
+        let partial = inspect();
+        assert_eq!(semantic_artifact_admission_count() - before, 1);
+        assert_eq!(partial.status, "partial");
+        assert_eq!(partial.availability, "partial_coverage");
+        assert!(partial.can_search);
+        assert_eq!(partial.fallback_mode, None);
+        let coverage = partial.fast_tier.coverage.context("partial coverage")?;
+        assert_eq!(coverage.generation, incumbent.coverage.generation);
+        assert!(coverage.current_mutation_seq > coverage.published_mutation_seq);
+        assert!(coverage.current_max_message_id > coverage.published_max_message_id);
+        assert_eq!(partial.vector_index_path, current.vector_index_path);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn certified_readiness_rejects_alias_and_corrupt_replacement() -> Result<()> {
+        use crate::search::model_manager::covered_semantic_record;
+
+        let (root, _storage, _) = certified_readiness_fixture()?;
+        let (record, _) = covered_semantic_record(root.path(), HashEmbedder::default().id())
+            .map_err(anyhow::Error::msg)?
+            .context("certified publication")?;
+        let selected = root.path().join(&record.index_path);
+        let original = std::fs::read(&selected)?;
+        let original_modified = std::fs::metadata(&selected)?.modified()?;
+        let retained = selected.with_extension("retained");
+        std::fs::rename(&selected, &retained)?;
+        std::os::unix::fs::symlink(&retained, &selected)?;
+        let inspect = || {
+            inspect_semantic_assets(
+                root.path(),
+                &root.path().join("agent_search.db"),
+                SemanticPreference::HashFallback,
+                None,
+                true,
+            )
+        };
+        let alias = inspect();
+        assert_eq!(alias.availability, "load_failed");
+        assert!(!alias.can_search);
+        assert!(alias.summary.contains("symlink"));
+
+        // Preserve both the rejected alias and the authentic bytes. Install a
+        // same-length, same-mtime replacement to exercise digest admission.
+        std::fs::rename(&selected, selected.with_extension("rejected-link"))?;
+        let mut changed = original.clone();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 1;
+        std::fs::write(&selected, &changed)?;
+        std::fs::File::open(&selected)?.set_modified(original_modified)?;
+        let corrupt = inspect();
+        assert_eq!(corrupt.availability, "load_failed");
+        assert!(!corrupt.can_search);
+        assert!(corrupt.summary.contains("digest mismatch"));
+        assert_eq!(std::fs::read(&retained)?, original);
+        assert_eq!(std::fs::read(&selected)?, changed);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn certified_readiness_rejects_incompatible_selected_manifest_without_fallback() -> Result<()> {
+        use crate::search::model_manager::semantic_artifact_admission_count;
+
+        let (root, _storage, _) = certified_readiness_fixture()?;
+        let mut manifest = SemanticManifest::load_or_default(root.path())?;
+        let mut record = manifest.fast_tier.clone().context("fast tier")?;
+        record.dimension += 1;
+        manifest.fast_tier = Some(record.clone());
+        manifest.save(root.path())?;
+        let inspect = || {
+            inspect_semantic_assets(
+                root.path(),
+                &root.path().join("agent_search.db"),
+                SemanticPreference::HashFallback,
+                None,
+                true,
+            )
+        };
+        let before = semantic_artifact_admission_count();
+        let incompatible = inspect();
+        assert_eq!(semantic_artifact_admission_count() - before, 1);
+        assert_eq!(incompatible.availability, "load_failed");
+        assert!(!incompatible.can_search);
+        assert!(incompatible.summary.contains("dimension mismatch"));
+
+        // A selected publication that no longer matches its certificate must
+        // not fall back to the still-present conventional mutable hash index.
+        record.dimension -= 1;
+        record.doc_count += 1;
+        manifest.fast_tier = Some(record);
+        manifest.save(root.path())?;
+        let before = semantic_artifact_admission_count();
+        let mismatched = inspect();
+        assert_eq!(semantic_artifact_admission_count() - before, 0);
+        assert_eq!(mismatched.availability, "load_failed");
+        assert!(!mismatched.can_search);
+        assert!(
+            mismatched
+                .summary
+                .contains("does not match a ready artifact")
+        );
+        Ok(())
     }
 
     #[test]
@@ -5009,5 +5554,115 @@ mod tests {
             events[8].kind,
             MaintenanceEventKind::Cancelled { .. }
         ));
+    }
+
+    #[test]
+    fn inspect_lexical_assets_primes_fingerprint_cache_for_skip_open_health() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index_path = crate::search::tantivy::expected_index_dir(temp.path());
+        std::fs::create_dir_all(&index_path).expect("create index dir");
+        std::fs::write(
+            index_path.join(crate::search::quill_bridge::QUILL_INDEX_MARKER),
+            b"{}",
+        )
+        .expect("write quill manifest");
+
+        let db_path = temp.path().join("agent_search.db");
+        let storage = FrankenStorage::open(&db_path).expect("open canonical archive");
+        let fingerprint = crate::indexer::lexical_storage_fingerprint_for_storage(&storage)
+            .expect("compute storage fingerprint");
+        storage.close().expect("close storage");
+
+        let checkpoint_json = serde_json::json!({
+            "version": 3,
+            "schema_hash": SCHEMA_HASH,
+            "page_size": LEXICAL_REBUILD_PAGE_SIZE_PUBLIC,
+            "db": {
+                "db_path": db_path.display().to_string(),
+                "total_conversations": 0,
+                "total_messages": 0,
+                "storage_fingerprint": fingerprint,
+            },
+            "committed_offset": 0,
+            "committed_conversation_id": null,
+            "processed_conversations": 0,
+            "indexed_docs": 0,
+            "committed_meta_fingerprint": "test-meta",
+            "pending": null,
+            "completed": true,
+            "updated_at_ms": 1_733_000_000_000_i64,
+        });
+        std::fs::write(
+            index_path.join(".lexical-rebuild-state.json"),
+            serde_json::to_vec(&checkpoint_json).expect("serialize checkpoint"),
+        )
+        .expect("write checkpoint");
+
+        // Before priming the sidecar cache, skip-open health inspection cannot
+        // observe the fingerprint and therefore marks an age-exceeded archive stale.
+        let unprimed_health = inspect_lexical_assets(InspectLexicalAssetsInput {
+            data_dir: temp.path(),
+            db_path: &db_path,
+            stale_threshold: 60,
+            last_indexed_at_ms: Some(1_733_000_000_000),
+            now_ms: 1_733_000_600_000,
+            maintenance: SearchMaintenanceSnapshot::default(),
+            db_available: true,
+            compute_lexical_fingerprint: false,
+        })
+        .expect("unprimed skip-open inspection");
+        assert_eq!(
+            unprimed_health.fingerprint.current_db_fingerprint, None,
+            "without sidecar cache, skip-open health has no fingerprint"
+        );
+        assert!(unprimed_health.stale);
+
+        // Status-mode inspection computes the fingerprint and primes the sidecar cache.
+        let status_view = inspect_lexical_assets(InspectLexicalAssetsInput {
+            data_dir: temp.path(),
+            db_path: &db_path,
+            stale_threshold: 60,
+            last_indexed_at_ms: Some(1_733_000_000_000),
+            now_ms: 1_733_000_600_000,
+            maintenance: SearchMaintenanceSnapshot::default(),
+            db_available: true,
+            compute_lexical_fingerprint: true,
+        })
+        .expect("status inspection");
+        assert_eq!(status_view.status, "unverified");
+        assert!(
+            !status_view.fresh,
+            "counts cannot certify a legacy checkpoint"
+        );
+        assert!(!status_view.stale);
+        assert_eq!(
+            status_view.fingerprint.matches_current_db_fingerprint,
+            Some(true)
+        );
+
+        // Subsequent skip-open health inspection now reads the primed sidecar cache
+        // and agrees with status on fingerprint and freshness.
+        let primed_health = inspect_lexical_assets(InspectLexicalAssetsInput {
+            data_dir: temp.path(),
+            db_path: &db_path,
+            stale_threshold: 60,
+            last_indexed_at_ms: Some(1_733_000_000_000),
+            now_ms: 1_733_000_600_000,
+            maintenance: SearchMaintenanceSnapshot::default(),
+            db_available: true,
+            compute_lexical_fingerprint: false,
+        })
+        .expect("primed skip-open inspection");
+        assert_eq!(primed_health.status, "unverified");
+        assert!(!primed_health.stale);
+        assert!(!primed_health.fresh);
+        assert_eq!(
+            primed_health.fingerprint.current_db_fingerprint,
+            status_view.fingerprint.current_db_fingerprint
+        );
+        assert_eq!(
+            primed_health.fingerprint.matches_current_db_fingerprint,
+            Some(true)
+        );
     }
 }

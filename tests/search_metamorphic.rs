@@ -487,6 +487,108 @@ fn agent_filters_keep_exactly_their_sessions() -> TestResult {
     Ok(())
 }
 
+/// GH#532: aliases must preserve both the actual result set and the echoed
+/// effective scope. Repeated aliases cannot turn an agent union into all data.
+#[test]
+fn agent_filter_aliases_preserve_hits_and_effective_scope() -> TestResult {
+    let corpus = corpus();
+    let term = TERMS[0];
+    let all = corpus.with_term(term);
+    let expected: BTreeSet<usize> = all
+        .intersection(&corpus.by_agent("claude_code"))
+        .copied()
+        .collect();
+    assert!(!expected.is_empty() && expected != all);
+    for alias in ["claude", "claude-code", "Claude_Code", " CLAUDE-CODE "] {
+        let (hits, meta) = corpus.search_with_meta(term, &["--agent", alias])?;
+        assert_same(&format!("{term} --agent {alias}"), &hits, &expected)?;
+        assert_eq!(
+            meta["effective"]["filters"]["agents"],
+            json!(["claude_code"])
+        );
+    }
+
+    let (hits, meta) = corpus.search_with_meta(
+        term,
+        &[
+            "--agent",
+            "claude",
+            "--agent",
+            "claude-code",
+            "--agent",
+            "CODEX",
+        ],
+    )?;
+    assert_same("canonicalized agent union", &hits, &all)?;
+    assert_eq!(
+        meta["effective"]["filters"]["agents"],
+        json!(["claude_code", "codex"])
+    );
+    Ok(())
+}
+
+/// An invalid scope must fail before opening or refreshing an archive, even
+/// when the request also includes a valid agent or only asks for a dry run.
+#[test]
+fn agent_filter_typos_fail_before_archive_access_on_all_retrieval_commands() -> TestResult {
+    let root = tempfile::TempDir::new()?;
+    let data_dir = root.path().join("missing-archive");
+    for args in [
+        vec!["search", "kiwiword", "--robot"],
+        vec!["search", "kiwiword", "--robot", "--dry-run"],
+        vec!["pack", "kiwiword", "--robot"],
+        vec!["timeline", "--robot"],
+    ] {
+        for agents in [
+            vec!["claud_code"],
+            vec!["claude_code", "claud_code"],
+            vec!["claud_code", "codex"],
+        ] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_cass"));
+            cmd.current_dir(root.path())
+                .env("HOME", root.path())
+                .env("CASS_DATA_DIR", &data_dir)
+                .env("CASS_AUTO_REFRESH", "0")
+                .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+                .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+                .env("RUST_LOG", "error")
+                .env_remove("CASS_DB_PATH")
+                .args(&args)
+                .arg("--data-dir")
+                .arg(&data_dir);
+            for agent in &agents {
+                cmd.args(["--agent", agent]);
+            }
+            let output = cmd.output()?;
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{args:?} {agents:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stdout.is_empty(),
+                "{args:?} {agents:?} emitted a success payload"
+            );
+            let payload: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(payload["error"]["kind"], "unknown-agent");
+            assert_eq!(payload["error"]["code"], 2);
+            assert_eq!(payload["error"]["retryable"], false);
+            assert!(
+                payload["error"]["hint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("claude_code")
+            );
+            assert!(
+                !data_dir.exists(),
+                "{args:?} {agents:?} created the archive directory"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// README documents NOT > AND > OR precedence and parentheses (2l1b0.52).
 /// The legacy grammar bound OR tighter than AND and read parentheses as word
 /// characters, so the mixed cases here fail on 71759163; they include the
@@ -792,6 +894,116 @@ fn forgetting_a_session_removes_exactly_its_messages() -> TestResult {
         &corpus.search(&format!("msgid{kept}"), &[])?,
         &BTreeSet::from([kept]),
     )
+}
+
+/// Repeated exact paths and overlapping globs select a union of sessions.
+/// Both the published lexical generation and canonical FTS fallback must
+/// equal the original message oracle minus that union, with no other loss.
+#[test]
+fn forgetting_a_batch_removes_exactly_the_selected_message_union() -> TestResult {
+    use coding_agent_search::search::query::{
+        FieldMask, SearchClient, SearchClientOptions, SearchFilters,
+    };
+
+    const SELECTED: [usize; 2] = [7, 9];
+    let corpus = build_corpus()?;
+    let forgotten: BTreeSet<_> = SELECTED
+        .into_iter()
+        .flat_map(|session| (0..MESSAGES_PER_SESSION).map(move |index| session * 100 + index))
+        .collect();
+    let source = |session: usize| {
+        corpus
+            .home
+            .join(".codex/sessions/2026/08")
+            .join(format!("{:02}", session + 1))
+            .join(format!(
+                "rollout-2026-08-{:02}T00-00-00-meta{session:02}.jsonl",
+                session + 1
+            ))
+    };
+    let sources = SELECTED.map(source);
+    for session in SELECTED {
+        let own = session * 100 + 3;
+        assert_same(
+            "selected session before the batch",
+            &corpus.search(&format!("msgid{own}"), &[])?,
+            &BTreeSet::from([own]),
+        )?;
+    }
+    let output = corpus
+        .cmd()
+        .args(["forget", "--source-path"])
+        .arg(&sources[0])
+        .arg("--source-path")
+        .arg(&sources[1])
+        .arg("--source-glob")
+        .arg(&sources[0])
+        .arg("--source-glob")
+        .arg(&sources[1])
+        .arg("--source-path")
+        .arg(&sources[0])
+        .args(["--apply", "--json"])
+        .output()?;
+    eprintln!(
+        "{}",
+        json!({"event": "forget_batch", "sessions": SELECTED, "exit": output.status.code()})
+    );
+    if !output.status.success() {
+        return Err(format!(
+            "batch forget failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["conversations_deleted"], SELECTED.len());
+    assert_eq!(report["messages_matched"], forgotten.len());
+
+    let fts = SearchClient::open_with_options(
+        &corpus.data_dir.join("no-lexical-index"),
+        Some(&corpus.data_dir.join("agent_search.db")),
+        SearchClientOptions {
+            enable_reload: false,
+            enable_warm: false,
+            strict_read_only: true,
+        },
+    )?
+    .ok_or("no SQLite search client after batch forget")?;
+    assert!(
+        !fts.has_tantivy(),
+        "the canonical FTS fallback must be exercised"
+    );
+    for term in TERMS {
+        let expected = corpus
+            .with_term(term)
+            .difference(&forgotten)
+            .copied()
+            .collect();
+        assert_same(
+            &format!("lexical {term} after batch forget"),
+            &corpus.search(term, &[])?,
+            &expected,
+        )?;
+        let mut canonical = BTreeSet::new();
+        for hit in fts.search(term, SearchFilters::default(), 1000, 0, FieldMask::FULL)? {
+            canonical.insert(
+                message_id(&hit.content)
+                    .ok_or_else(|| format!("FTS hit without msgid: {:?}", hit.content))?,
+            );
+        }
+        assert_same(
+            &format!("canonical FTS {term} after batch forget"),
+            &canonical,
+            &expected,
+        )?;
+    }
+    for id in &forgotten {
+        assert!(
+            corpus.search(&format!("msgid{id}"), &[])?.is_empty(),
+            "forgotten message {id} survived the batch"
+        );
+    }
+    Ok(())
 }
 
 /// The same relations through the SQLite FTS5 lane (2l1b0.68), which answers

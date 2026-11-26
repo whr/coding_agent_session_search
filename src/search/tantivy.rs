@@ -9,7 +9,8 @@ use crate::evidence_bundle::{
     EvidenceBundleKind, EvidenceBundleManifest,
 };
 use crate::model::conversation_packet::{
-    ConversationPacket, ConversationPacketMessage, ConversationPacketProvenance,
+    ConversationPacket, ConversationPacketBuilder, ConversationPacketMessage,
+    ConversationPacketProvenance,
 };
 use crate::search::canonicalize::is_hard_message_noise;
 use crate::sources::provenance::LOCAL_SOURCE_ID;
@@ -31,8 +32,12 @@ use frankensearch::lexical_tantivy::{
     Index, Schema, cass_build_schema as fs_build_schema,
     cass_ensure_tokenizer as fs_ensure_tokenizer, tantivy_crate,
 };
-use frankensearch::quill::cass::{CASS_SCHEMA_HASH, CASS_SCHEMA_VERSION};
-use frankensearch::quill::cass::{cass_index_dir as fs_index_dir, cass_schema_hash_matches};
+// Query-engine upgrades must retain the released v9 directory and identity
+// contract. Upstream's default v10 namespace is an independent migration.
+use frankensearch::quill::cass::legacy_v9::{
+    CASS_SCHEMA_HASH, CASS_SCHEMA_VERSION, cass_document_identity, cass_index_dir as fs_index_dir,
+    cass_schema_hash_matches,
+};
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 
@@ -305,29 +310,27 @@ fn push_cass_document_into_pending(
 
 /// Build the per-document context the lexical sink needs from a
 /// [`ConversationPacket`]. Packet builders (raw scan + canonical replay)
-/// already normalized identity, provenance, metadata, and timestamps, so
-/// the lexical builder no longer has to re-walk the raw connector
-/// payload (`coding_agent_session_search-ibuuh.32`). We still re-derive
-/// `source_id`/`origin_kind`/`origin_host` from `metadata.cass.origin`
-/// (rather than trusting `packet.payload.provenance` blindly) so the
-/// packet pipeline produces byte-identical CassDocuments to the legacy
-/// `cass_doc_context` path — that's the equivalence gate covered by
-/// `packet_driven_lexical_pipeline_matches_legacy_for_normalized_conv`.
+/// already normalized identity and timestamps. Canonical replay also carries
+/// authoritative provenance from the archive and source registry: its optional
+/// metadata can be absent or stale, so it cannot override that identity. Raw
+/// connector packets retain the legacy metadata-based normalization contract.
 fn cass_doc_context_from_packet(packet: &ConversationPacket) -> CassDocContext {
     let payload = &packet.payload;
     let metadata = &payload.metadata_json;
     let cass_origin = metadata.get("cass").and_then(|c| c.get("origin"));
-    let raw_source_id = cass_origin
-        .and_then(|o| o.get("source_id"))
-        .and_then(|v| v.as_str());
-    let raw_origin_kind = cass_origin
-        .and_then(|o| o.get("kind"))
-        .and_then(|v| v.as_str());
-    let origin_host = normalized_index_origin_host(
-        cass_origin
-            .and_then(|o| o.get("host"))
-            .and_then(|v| v.as_str()),
-    );
+    let (raw_source_id, raw_origin_kind, raw_origin_host) = match packet.diagnostics.builder {
+        ConversationPacketBuilder::CanonicalReplay => (
+            Some(payload.provenance.source_id.as_str()),
+            Some(payload.provenance.origin_kind.as_str()),
+            payload.provenance.origin_host.as_deref(),
+        ),
+        ConversationPacketBuilder::RawConnectorScan => (
+            cass_origin.and_then(|origin| origin.get("source_id")?.as_str()),
+            cass_origin.and_then(|origin| origin.get("kind")?.as_str()),
+            cass_origin.and_then(|origin| origin.get("host")?.as_str()),
+        ),
+    };
+    let origin_host = normalized_index_origin_host(raw_origin_host);
     let source_id =
         normalized_index_source_id(raw_source_id, raw_origin_kind, origin_host.as_deref());
     let origin_kind = normalized_index_origin_kind(&source_id, raw_origin_kind);
@@ -921,6 +924,10 @@ pub(crate) struct OpenedLexicalIndex {
     pub(crate) path: PathBuf,
     pub(crate) reader: Option<(frankensearch::quill::QuillSearchIndex, Fields)>,
     pub(crate) federated_readers: Option<Vec<(frankensearch::quill::QuillSearchIndex, Fields)>>,
+    /// Capture before opening retained readers. Structural validation is also
+    /// used by forget repair while the fence is pending, so retain admission
+    /// failures for the search consumer instead of preventing that repair.
+    pub(crate) privacy: Result<Option<super::privacy::PrivacySnapshot>>,
 }
 
 impl std::fmt::Debug for OpenedLexicalIndex {
@@ -940,15 +947,82 @@ pub fn validate_searchable_index_contract(index_path: &Path) -> Result<()> {
     open_validated_lexical_index(index_path).map(|_| ())
 }
 
+/// [`validate_searchable_index_contract`] plus the [`SearchableIndexSummary`]
+/// of the same open. Asking for the summary first and validating afterwards
+/// opened the index twice, and every Quill open hashes every live segment.
+pub fn validated_searchable_index_summary(index_path: &Path) -> Result<SearchableIndexSummary> {
+    let opened = open_validated_lexical_index(index_path)?;
+    opened_lexical_index_summary(&opened)
+}
+
+/// The [`SearchableIndexSummary`] of a generation that
+/// [`open_validated_lexical_index`] already opened, read from its own reader
+/// rather than from another open.
+pub(crate) fn opened_lexical_index_summary(
+    opened: &OpenedLexicalIndex,
+) -> Result<SearchableIndexSummary> {
+    if let Some((reader, _)) = opened.reader.as_ref() {
+        return Ok(SearchableIndexSummary {
+            docs: usize::try_from(reader.doc_count()?).unwrap_or(usize::MAX),
+            segments: reader.segment_count()?,
+        });
+    }
+    // A federated bundle validated each shard above; its summary comes from
+    // the bundle manifest without another open.
+    searchable_index_summary(&opened.path)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "validated lexical index has no summary: {}",
+            opened.path.display()
+        )
+    })
+}
+
 pub(crate) fn open_validated_lexical_index(index_path: &Path) -> Result<OpenedLexicalIndex> {
+    let privacy = super::privacy::PrivacySnapshot::for_index(index_path);
     if let Some(readers) = open_federated_search_readers(index_path)? {
         return Ok(OpenedLexicalIndex {
             path: index_path.to_path_buf(),
             reader: None,
             federated_readers: Some(readers),
+            privacy: privacy.and_then(|snapshot| {
+                snapshot.validate()?;
+                Ok(Some(snapshot))
+            }),
         });
     }
 
+    validate_standard_lexical_metadata(index_path)?;
+    let reader = crate::search::quill_bridge::open_cass_reader(index_path).with_context(|| {
+        format!(
+            "opening standard lexical index reader {}",
+            index_path.display()
+        )
+    })?;
+    Ok(OpenedLexicalIndex {
+        path: index_path.to_path_buf(),
+        reader: Some((reader, cass_field_handles())),
+        federated_readers: None,
+        privacy: privacy.and_then(|snapshot| {
+            snapshot.validate()?;
+            Ok(Some(snapshot))
+        }),
+    })
+}
+
+/// Validate a standard lexical generation and retain its authenticated native
+/// owner for a content audit. Metadata checks alone never admit a generation:
+/// the snapshot open below performs the same segment validation as a reader.
+pub(crate) fn open_validated_lexical_snapshot(
+    index_path: &Path,
+) -> Result<std::sync::Arc<frankensearch::quill::KeeperSnapshot>> {
+    if federated_search_manifest_path(index_path).exists() {
+        anyhow::bail!("a federated lexical bundle cannot be audited as a single native snapshot");
+    }
+    validate_standard_lexical_metadata(index_path)?;
+    crate::search::quill_bridge::open_cass_snapshot(index_path)
+}
+
+fn validate_standard_lexical_metadata(index_path: &Path) -> Result<()> {
     // No `meta.json` fallback here, unlike `searchable_index_exists` — the
     // asymmetry is deliberate. `exists` answers "is there an index generation
     // here?", so a pre-migration Tantivy directory counts (it is an index, and
@@ -966,18 +1040,7 @@ pub(crate) fn open_validated_lexical_index(index_path: &Path) -> Result<OpenedLe
             index_path.display()
         ));
     }
-    current_schema_hash_file_matches(index_path)?;
-    let reader = crate::search::quill_bridge::open_cass_reader(index_path).with_context(|| {
-        format!(
-            "opening standard lexical index reader {}",
-            index_path.display()
-        )
-    })?;
-    Ok(OpenedLexicalIndex {
-        path: index_path.to_path_buf(),
-        reader: Some((reader, cass_field_handles())),
-        federated_readers: None,
-    })
+    current_schema_hash_file_matches(index_path)
 }
 
 pub fn searchable_index_modified_time(index_path: &Path) -> Option<SystemTime> {
@@ -1094,17 +1157,42 @@ pub fn searchable_index_summary(index_path: &Path) -> Result<Option<SearchableIn
 /// and when no manifest decodes.
 #[must_use]
 pub fn searchable_index_live_doc_count(index_path: &Path) -> Option<u64> {
+    searchable_index_live_docs(index_path).map(|live| live.live_docs)
+}
+
+/// What a searchable lexical generation serves, from manifest metadata alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchableLiveDocs {
+    pub live_docs: u64,
+    /// The worst MANIFEST slot any shard was read from (mknmt): a federated
+    /// bundle serves an older generation as soon as one shard does.
+    pub manifest_source: crate::search::quill_bridge::QuillManifestSource,
+}
+
+/// [`searchable_index_live_doc_count`] together with the MANIFEST slot it was
+/// read from. Same `None` cases.
+#[must_use]
+pub fn searchable_index_live_docs(index_path: &Path) -> Option<SearchableLiveDocs> {
     if let Ok(Some(manifest)) = load_federated_search_manifest_internal(index_path) {
-        let mut total = 0_u64;
+        let mut total = SearchableLiveDocs {
+            live_docs: 0,
+            manifest_source: crate::search::quill_bridge::QuillManifestSource::Current,
+        };
         for shard in &manifest.shards {
             let shard_live = crate::search::quill_bridge::manifest_live_doc_count(
                 &index_path.join(&shard.relative_path),
             )?;
-            total = total.saturating_add(shard_live.live_docs);
+            total.live_docs = total.live_docs.saturating_add(shard_live.live_docs);
+            total.manifest_source = total.manifest_source.max(shard_live.source);
         }
         return Some(total);
     }
-    crate::search::quill_bridge::manifest_live_doc_count(index_path).map(|live| live.live_docs)
+    crate::search::quill_bridge::manifest_live_doc_count(index_path).map(|live| {
+        SearchableLiveDocs {
+            live_docs: live.live_docs,
+            manifest_source: live.source,
+        }
+    })
 }
 
 fn searchable_index_summary_from_tantivy_meta(
@@ -1588,13 +1676,33 @@ impl TantivyIndex {
         self.inner.reader()
     }
 
-    pub fn segment_count(&self) -> usize {
+    /// The durable generation protected by this writer's native admission.
+    /// Cloning its immutable view avoids a second segment admission and keeps
+    /// rebuild recovery's content audit bound to the generation it will extend.
+    pub fn committed_snapshot(
+        &self,
+    ) -> Result<std::sync::Arc<frankensearch::quill::KeeperSnapshot>> {
+        self.inner.committed_snapshot()
+    }
+
+    /// Live segments in the validated published snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when publication authority cannot prove the snapshot
+    /// readable, including after a fresh reader admission.
+    pub fn segment_count(&self) -> Result<usize> {
         self.inner.segment_count()
     }
 
-    pub fn merge_status(&self) -> MergeStatus {
-        self.inner
-            .merge_status(self.inner.segment_count(), now_unix_millis())
+    /// Current merge policy status for the validated published snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the published segment count cannot be read.
+    pub fn merge_status(&self) -> Result<MergeStatus> {
+        let segments = self.segment_count()?;
+        Ok(self.inner.merge_status(segments, now_unix_millis()))
     }
 
     /// Attempt to merge segments if idle conditions are met.
@@ -1615,6 +1723,12 @@ impl TantivyIndex {
         self.inner.force_merge()?;
         self.inner.note_merged(now_unix_millis());
         Ok(())
+    }
+
+    /// Test-only: stop [`Self::force_merge`] after its first `runs` merges.
+    #[cfg(test)]
+    pub(crate) fn force_merge_first_runs_for_test(&mut self, runs: usize) -> Result<()> {
+        self.inner.force_merge_first_runs_for_test(runs)
     }
 
     pub fn merge_compatible_index_directories<P: AsRef<Path>>(
@@ -2011,7 +2125,7 @@ impl TantivyIndex {
                 pending_bytes = pending_bytes.saturating_add(doc.content.len());
                 docs.push(doc);
             } else {
-                let identity = frankensearch::quill::cass::cass_document_identity(
+                let identity = cass_document_identity(
                     &context.source_id,
                     frankensearch::quill::cass::CassConversationKey {
                         source_path: &context.source_path,
@@ -2041,6 +2155,14 @@ impl TantivyIndex {
         docs.clear();
         removals.clear();
         Ok(())
+    }
+
+    /// Remove a bounded batch of exact identities whose native representatives
+    /// the caller has verified against this writer's committed snapshot.
+    /// Quill re-resolves each identity and tombstones that one physical row;
+    /// native ambiguity errors propagate instead of authorizing broad deletion.
+    pub(crate) fn delete_witnessed_document_ids(&mut self, identities: &[String]) -> Result<usize> {
+        self.inner.delete_committed_cass_document_ids(identities)
     }
 
     /// Total live documents in the published snapshot.
@@ -2585,7 +2707,7 @@ mod tests {
     fn merge_status_api_is_exposed() {
         let dir = TempDir::new().expect("temp dir");
         let index = TantivyIndex::open_or_create(dir.path()).expect("create");
-        let status = index.merge_status();
+        let status = index.merge_status().expect("merge status");
         assert_eq!(status.merge_threshold, 4);
     }
 
@@ -2676,6 +2798,76 @@ mod tests {
         )
     }
 
+    /// The indexer preflight asked for the summary, then validated the
+    /// contract: two opens, and each Quill open hashes every live segment.
+    #[test]
+    fn validated_summary_takes_its_counts_from_one_index_open() {
+        let dir = TempDir::new().expect("temp dir");
+        {
+            let mut index = TantivyIndex::open_or_create(dir.path()).expect("create");
+            index
+                .add_messages_from_packet(&gh423_lexical_packet(3), None, Some(7), |_| Ok(()))
+                .expect("add messages");
+            index.commit().expect("commit");
+        }
+        let opens = crate::search::quill_bridge::reader_open_count();
+        let summary = searchable_index_summary(dir.path())
+            .expect("summary")
+            .expect("summary present");
+        validate_searchable_index_contract(dir.path()).expect("contract");
+        assert_eq!(crate::search::quill_bridge::reader_open_count() - opens, 2);
+
+        let opens = crate::search::quill_bridge::reader_open_count();
+        let validated = validated_searchable_index_summary(dir.path()).expect("validated");
+        assert_eq!(crate::search::quill_bridge::reader_open_count() - opens, 1);
+        assert_eq!(
+            (validated.docs, validated.segments),
+            (summary.docs, summary.segments)
+        );
+        assert_eq!(validated.docs, 3);
+
+        let empty = TempDir::new().expect("temp dir");
+        assert!(
+            validated_searchable_index_summary(empty.path()).is_err(),
+            "a directory without an index fails validation"
+        );
+    }
+
+    #[test]
+    fn gh558_validated_snapshot_checks_schema_and_segment_bytes() {
+        let dir = TempDir::new().expect("temp dir");
+        {
+            let mut index = TantivyIndex::open_or_create(dir.path()).expect("create");
+            index
+                .add_messages_from_packet(&gh423_lexical_packet(3), None, Some(7), |_| Ok(()))
+                .expect("add messages");
+            index.commit().expect("commit");
+        }
+        let opens = crate::search::quill_bridge::reader_open_count();
+        let snapshot = open_validated_lexical_snapshot(dir.path()).expect("admit snapshot");
+        assert_eq!(crate::search::quill_bridge::reader_open_count() - opens, 1);
+        assert_eq!(snapshot.doc_count(), 3);
+        let segment_path = snapshot.segments()[0].path().to_path_buf();
+        drop(snapshot);
+
+        let schema_path = dir.path().join("schema_hash.json");
+        let schema = fs::read(&schema_path).expect("read schema");
+        fs::write(&schema_path, br#"{"schema_hash":"wrong-schema"}"#).expect("change schema");
+        let opens = crate::search::quill_bridge::reader_open_count();
+        assert!(open_validated_lexical_snapshot(dir.path()).is_err());
+        assert_eq!(crate::search::quill_bridge::reader_open_count(), opens);
+        fs::write(&schema_path, schema).expect("restore schema");
+
+        // Matching sidecar and MANIFEST bytes are not a substitute for native
+        // admission: a subsequent call must still authenticate segment bytes.
+        let mut bytes = fs::read(&segment_path).expect("read segment");
+        bytes[0] ^= 0xff;
+        fs::write(&segment_path, bytes).expect("corrupt segment without changing its size");
+        let opens = crate::search::quill_bridge::reader_open_count();
+        assert!(open_validated_lexical_snapshot(dir.path()).is_err());
+        assert_eq!(crate::search::quill_bridge::reader_open_count() - opens, 1);
+    }
+
     fn gh423_lexical_hits(index: &TantivyIndex, term: &str) -> BTreeSet<String> {
         let reader = index.reader().unwrap();
         let parser = frankensearch::quill::query::CassQueryParser::new(
@@ -2709,7 +2901,7 @@ mod tests {
         conversation_id: i64,
     ) -> String {
         let context = cass_doc_context_from_packet(packet);
-        frankensearch::quill::cass::cass_document_identity(
+        cass_document_identity(
             &context.source_id,
             frankensearch::quill::cass::CassConversationKey {
                 source_path: &context.source_path,
@@ -3192,7 +3384,7 @@ mod tests {
             TantivyIndex::merge_compatible_index_directories(&merged, &[&shard_a, &shard_b])
                 .expect("merge shard indices");
         assert_eq!(
-            merged_index.segment_count(),
+            merged_index.segment_count().expect("merged segment count"),
             1,
             "merged shard indices should collapse into a single searchable segment"
         );
@@ -3327,7 +3519,9 @@ mod tests {
         crate::search::quill_bridge::refresh_reader(&reader).expect("reload");
         assert_eq!(reader.doc_count().expect("doc count"), 4);
         assert_eq!(
-            assembled_index.segment_count(),
+            assembled_index
+                .segment_count()
+                .expect("assembled segment count"),
             2,
             "assembled shard indices should preserve one searchable segment per input artifact"
         );

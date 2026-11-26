@@ -16,8 +16,9 @@ Repository: <https://github.com/Dicklesworthstone/coding_agent_session_search>
 ---
 
 Scope window: this update covers the changes after the 2026-08-31 v0.7.1
-binary release, through the 2026-09-10 v0.8.0 binary release and the
-2026-09-25 v0.9.0 binary release. Earlier version entries retain their existing scope.
+binary release, through the 2026-09-10 v0.8.0, 2026-09-25 v0.9.0,
+2026-10-01 v0.10.0 and 2026-11-05 v0.11.0 binary releases. Earlier version
+entries retain their existing scope.
 Git commits, release metadata, and Beads supply
 the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
@@ -25,11 +26,977 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 | Version | Date | Publication state |
 |---------|------|-------------------|
+| [v0.11.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.11.0) | 2026-11-05 | Linux x86_64/arm64, macOS arm64, Windows x86_64. Search keeps serving while a lexical rebuild runs, `cass timeline` memory fix (#521), credential-redacting exports, `cass index --watch` ingestion repairs (#538), background semantic catch-up (#458), FrankenSQLite 0.4.12 integrity fixes (#516), exclusions and re-inclusion (#537) |
+| [v0.10.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.10.0) | 2026-10-01 | Leaked-page doctor repair, robot search/pack interpretation echoes, `CASS_RAW_MIRROR=0`, OpenCode 2.x and mid-turn Claude Code prompts indexed, giant-conversation slicing, WAL-only watch-once and forget-tombstone fixes |
 | [v0.9.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.9.0) | 2026-09-25 | Published GitHub Release: Linux x86_64/arm64, macOS arm64, Windows x86_64. Sharded native ANN semantic search, bounded-admission daemon, responsive transcript pages, large-archive index and FTS repair fixes |
 | [v0.8.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.8.0) | 2026-09-10 | Published GitHub Release: Linux x86_64/arm64, macOS arm64, Windows x86_64 |
 | [v0.7.1](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.7.1) | 2026-08-31 | Published GitHub Release and binary baseline for the changes below |
 
 ## [Unreleased]
+
+Main commits after e5a2e9e1, the base of v0.11.0, are not yet described
+here. One fix not in v0.11.0: the active-writer census counts fusectl (the
+kernel's FUSE control filesystem) as local rather than remote.
+
+## [v0.11.0] -- 2026-11-05
+
+Changes after v0.10.0, through main at e5a2e9e1 (2026-11-04), plus three
+commits on top of it: the lexical-rebuild fix ac29a9d3, a test-harness fix,
+and a fix to the active-writer census. A build-configuration commit drops an
+unused `[env]` entry that dsr's strict release mode refuses. Main commits
+after e5a2e9e1 are not in this release.
+
+### Upgrade notes
+
+- The archive schema moves from 22 to 23 (a `forgotten_conversations`
+  table). v0.10.0 still opens and searches an archive this release has
+  migrated.
+- The first `cass index` on this release re-reads every source once: the
+  ingest contract no longer hashes the package version, and
+  franken-agent-detection 0.3.10 changes what several connectors produce.
+- After upgrading, the first `cass index --semantic` is a full pass, or the
+  next `cass models backfill` batch records the new per-embedder watermark.
+- On macOS, run `cass schedule install` again so the scheduled jobs pick up
+  `ProcessType=Interactive` (see Fixed).
+- Robot-mode argument errors now use the standard error envelope (see
+  Changed).
+
+### Added
+
+- **Discoverable exclusions and explicit session re-inclusion (#537).**
+  `cass forget --list` reports durable shared-session exclusions and legacy
+  file stamps. `--reinclude` previews an explicit release and requires
+  `--apply` to commit it, followed by a plain `cass index` to restore
+  preserved transcripts; the `--apply` JSON reports
+  `conversations_restored: 0`, `reindex_required` and a `next_command_argv`
+  bound to the same `--db` and `--data-dir`. Literal source paths, source
+  provenance, provider and external session IDs can select one identity
+  without releasing its siblings. An
+  identity release that overlaps a path-wide legacy stamp refuses to apply;
+  a separately reviewed source-only release can remove both mechanisms.
+  Workspace/age filters remain deletion selectors because v23 exclusion
+  records do not retain that metadata. Indexing also suppresses new raw
+  snapshots of containers with durable session exclusions, including aliases
+  and SQLite sidecars, while retained canonical siblings continue updating.
+  Original sources and existing raw evidence are preserved. Automatic
+  age-based conversation deletion remains disabled.
+  GOLDEN-CHANGE: `robot/capabilities.json.golden` adds retention/exclusion
+  feature flags. Its command schema and `robot/introspect.json.golden` add
+  the explicit list/re-inclusion options; `robot_docs/commands.txt.golden`
+  documents those modes and the explicit shared-session release policy.
+  The re-inclusion help and robot-docs guidance say `cass index`, not
+  `cass index --full`.
+
+- **Retryable selective-forget recovery and bounded exclusion lookups (#537).**
+  Canonical deletion records a durable pending-rebuild marker in the same
+  transaction. Retrying `forget --apply` finishes failed derived-index work
+  even when the selector now matches zero conversations. Indexing checks
+  only the current batch's session and source exclusions through indexed
+  lookups, avoiding repeated loading of all historical tombstones. The
+  published v23 schema and source-stamp re-inclusion behavior are preserved.
+  A four-provider diagnostic exercises unchanged and changed-session passes
+  with an opt-in 31,361-conversation, 1,710,000-message synthetic corpus;
+  its delivered-message counters do not claim to count internal parsing.
+
+- **Session previews for `cass forget` (#537).** Source, workspace and age
+  selectors combine with AND and remain dry-run by default. Previews now show
+  up to 20 session identities, workspaces and last-message times in both human
+  output and the additive JSON `sample_sessions` field. Help and the README
+  make the permanent shared-session policy explicit: edits, appends, full
+  rescans and changes to workspace exclusions do not restore a forgotten
+  shared identity; ordinary single-session files retain size/mtime-based
+  re-inclusion. There is no automatic age-based conversation pruning.
+  GOLDEN-CHANGE: `robot_docs/commands.txt.golden` adds the selective forget
+  command and its shared-session retention policy; existing capabilities and
+  introspection descriptions are preserved.
+
+- **Continue sessions are indexed.** Continue's IDE extension and CLI keep one
+  JSON snapshot per session under `~/.continue/sessions` (or
+  `$CONTINUE_GLOBAL_DIR/sessions`). A full index picks them up. `cass index
+  --watch` and `--watch-once <file>` route changes to the Continue connector.
+  HTML exports label the agent "Continue".
+- **`cass index --rebuild-profile bounded` (#483).** One flag now runs the
+  documented single-core, low-memory lexical rebuild for a wedged or
+  memory-starved archive: one rebuild worker, one page-prep thread, a
+  one-page pipeline, 64 conversations per fetch and a durable commit every
+  64 MiB of text. An explicit `CASS_TANTIVY_REBUILD_*` value still wins over
+  the preset. `cass index --json` reports `rebuild_profile`: each preset
+  knob with its source (`profile` or `env`), and the effective rebuild
+  settings.
+
+- **Pi durable-harness conversations are indexed (franken_agent_detection
+  #28).** Stores written by Pi's experimental durable harness
+  (`@earendil-works/pi-durable`) were invisible to cass. With
+  franken_agent_detection 0.3.7 the new `pi_durable` connector reads them:
+  - SQLite stores at
+    `<agent dir>/experimental/durable-sessions/<cwd-hash>/<ms>-<uuid>/session.sqlite`,
+    with the agent dir from `PI_CODING_AGENT_DIR` or `~/.pi/agent`;
+  - JSONL commit-log stores under explicit roots.
+
+  Each conversation in a store, whether the lead, a fork or a task-owned
+  child, is its own conversation. Only committed state is read.
+  System prompts, task checkpoints and application documents are never
+  indexed, and like Shelley and Grok Bot stores, these stores are not
+  raw-mirrored, because doing so would copy the parts cass deliberately
+  leaves out.
+
+  A store cass cannot read is reported instead of looking empty: `cass index
+  --json` lists it under `indexing_stats.connector_diagnostics` with kind
+  `unsupported-store-format` (a durable schema or format version newer than
+  the connector reads, or a Pi Session Store V2 sidecar) or
+  `unreadable-source`, and a `detail` naming the version found.
+
+  The same release also:
+  - indexes `pi_agent_rust` SQLite sessions;
+  - keeps Pi and Oh My Pi compaction summaries, custom messages, shell runs
+    and branch provenance (franken_agent_detection #27).
+
+- **`cass status` says whether a memory limit reached cass (#496).**
+  `topology_budget.topology` now reports `host_memory_total_bytes` and
+  `memory_limit_source`, next to the cgroup-clamped `memory_total_bytes`.
+  The source is `host`, or the cgroup level whose limit applies (for
+  example `cgroup_v2:/user.slice/run-r1.scope`). Before this, a run under
+  `systemd-run -p MemoryMax=16G` that landed outside the scope looked the
+  same as one inside it.
+
+- **`cass mirror prune --keep-latest N` (#522).** Retires every capture of
+  a source file except its newest N, and keeps those N out of reach of
+  `--older-than` and `--max-size`. A size or age rule alone retires the
+  oldest captures first, which can include the only copy of a session whose
+  provider has since deleted it. `--keep-latest 1 --safety-hold-down 6h
+  --apply` is a safe prune to run on a timer. When `cass index` refuses to
+  start because the data dir's filesystem is short of space, the refusal
+  now gives the raw mirror's size and this prune command. Doctor's
+  `raw_mirror_size` finding recommends `--keep-latest 1` instead of
+  `--older-than 90d`.
+
+- **Bookmark the selected result from the TUI.** `Alt+E`, or "Bookmark
+  selected result" in the command palette, saves the selected hit to the
+  store `cass bookmarks list` reads. Pressing it again on the same line
+  reports "Already bookmarked" instead of adding a duplicate.
+- **`cass capabilities` reports whether the binary reuses completed sources
+  (#426).** `source_ingest_reuse` gives `enabled` and, when it is off,
+  `disabled_by`: the first dependency without a registry or git source,
+  which is what turns completed-source reuse off at build time.
+
+- **`cass guide` can repair the lexical index and index configured sources
+  with `--apply`.** In v0.10.0 these steps were reported but never run.
+  `cass guide repair-assets --apply` now rebuilds the lexical index from
+  the selected canonical database once the plan's confirmations are given.
+  It refuses a missing or empty archive before any source discovery,
+  reports `already-ready` when the index is current, and succeeds only when
+  a fresh, complete lexical generation has the same canonical identity and
+  conversation and message counts. `cass guide onboard-source --apply`
+  checks the configured sources first: `type = "local"` sources must have
+  readable paths (resolved as the indexer resolves them, including `~/`),
+  and remote sources get a local dry-sync preview and must already have
+  mirrors staged by `cass sources sync`. After explicit confirmation it
+  runs an incremental index that honors `--db` and `--data-dir`, under the
+  index lock, with a 120-second deadline. The guide registers no source,
+  opens no SSH connection and downloads no model. Missing paths or mirrors,
+  scan errors, deferred work or a busy indexer fail the step, and an
+  incremental index that started may already have changed the archive.
+
+- **Opt-in external embeddings are listed by `cass capabilities --json`
+  and `cass robot-docs env`.** An OpenAI-compatible `/v1/embeddings`
+  service can act as the semantic embedder. Select `external` (for example
+  `cass models backfill --embedder external`, or
+  `CASS_SEMANTIC_EMBEDDER=external`) and set `CASS_EXTERNAL_EMBEDDINGS=1`
+  to consent to sending archive text during backfill and query text during
+  search; a configured URL alone sends nothing. The URL must be HTTPS or
+  loopback HTTP and may not carry credentials, a query or a fragment.
+  `CASS_EXTERNAL_EMBEDDING_MODEL`, `_DIMENSION` and `_REVISION` identify a
+  separate vector space, and `cass serve --semantic-embedder external`
+  needs the same consent. Discovery now lists all ten settings with their
+  defaults and bounds; it never prints configured values (the API key
+  included) and never contacts the endpoint.
+  GOLDEN-CHANGE: `robot/capabilities.json.golden` and
+  `robot_docs/env.txt.golden` add the ten settings and the `external` value
+  of `CASS_SEMANTIC_EMBEDDER`.
+
+- **A read starts a catch-up index when the last source scan is five
+  minutes old, even on a healthy index (#514).** `search`, `pack` and TUI
+  launch request a detached incremental `cass index --background` once the
+  last completed source scan is `CASS_AUTO_REFRESH_SOURCE_SCAN_SECS`
+  seconds old (default 300). This is separate from health's 30-minute
+  stale threshold, and the current read still returns its existing
+  results. `0` disables only this trigger; `CASS_AUTO_REFRESH=0` still
+  disables all read-triggered catch-up, and the spawn cooldown, archive
+  lock and failed-run breaker still apply. `--robot-meta` reports the
+  trigger as `source-scan-overdue`. The variable is now listed by
+  `cass capabilities --json` and `cass robot-docs env`.
+  GOLDEN-CHANGE: `robot/capabilities.json.golden` and
+  `robot_docs/env.txt.golden` add the variable and the updated
+  `CASS_AUTO_REFRESH` description.
+
+### Fixed
+
+- **Starting a lexical rebuild no longer makes every search fail with
+  `maintenance-required`.** An index run that committed to the live
+  lexical index and was killed before its final checkpoint (for example by
+  a stall abort, exit 70) left the checkpoint behind the index. Search kept
+  serving that index, but the next rebuild replaced the checkpoint with its
+  own progress. On an archive over the automatic-repair budget
+  (`CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES`, 1 GiB by
+  default) every `cass search` then failed with `maintenance-required`
+  until the rebuild published. A rebuild now first certifies the index
+  search was already serving, so search keeps answering from it while the
+  rebuild runs. The
+  output of an interrupted rebuild, a staging candidate and an index with
+  fewer documents than the last certified one are still not served.
+
+- **`cass index --watch` makes new and appended messages searchable while
+  it runs (#538).** On a macOS archive of about 8,640 conversations, a
+  watcher started from a shell did not make new conversations or appended
+  messages searchable during the reporter's observation windows. While one
+  active source kept recovery pending, every retry re-read and republished
+  the whole root's history ahead of the new work. Live watch now gives each
+  source a durable receipt only after its messages are stored and
+  searchable, and skips unchanged sources that already have one. It also:
+  - rescans configured roots after its notifications are registered, so a
+    write made during startup is not missed, and finds files that have old
+    modification times or changed while the watcher was stopped;
+  - re-registers roots that disappear, are replaced or are reached through
+    a symlink, rebuilds recursive watches lost after a notification error
+    or rescan event, and rescans after an FSEvents stream restart;
+  - keeps retrying work whose publication failed, including after the
+    transcript or its whole root has gone, instead of dropping it with the
+    notification that triggered it;
+  - recovers when a periodic reopen of its database handle fails, instead
+    of failing every later event;
+  - scans an event under nested or symlinked roots with the deepest root by
+    resolved path, not by the length of the configured spelling;
+  - on macOS, retries a Devin or Shelley database directory the poller
+    failed to register, and re-checks those databases after each poller
+    rebuild.
+
+  #538 stays open until this is confirmed on the reporter's machine.
+
+- **`cass index --watch` does less work per event on a large archive and
+  raw mirror, and a stall report names what it was waiting on (#538).** On
+  the reporter's archive (8,560 conversations, an 11 GB raw mirror of
+  20,816 files) the watcher exited 70 after about 300 seconds, again and
+  again, while a standalone `cass index` finished in about 3 minutes. A
+  watch event held a whole root's parsed conversations in memory and
+  copied every one into the raw mirror before its first batch was stored,
+  without reporting progress to the stall watchdog. Watch now spills a
+  large backlog to a temporary file, stores bounded batches in order,
+  captures only the batch it is about to store, and reports progress as
+  filesystem work completes. Near its size cap the raw mirror no longer
+  walks every file when its running totals already decide a capture, and
+  an unchanged capture writes nothing. Live watch no longer reads every old
+  message body to refresh its lexical checkpoint, a failed full rescan no
+  longer clears the saved watermarks, and an event that arrives while the
+  previous batch is being stored no longer becomes an archive-wide rescan.
+  A callback that left work unpublished puts its roots back on the retry
+  queue. When a stall does happen, the stall record's
+  `diagnostics.raw_mirror_io` names the filesystem operation in flight,
+  its path and `elapsed_ms`, and those diagnostics run off the watchdog
+  thread, so a blocked path can no longer keep the watchdog from exiting
+  70. The reporter's original stall has not been reproduced.
+
+- **`cass status` and `cass health` no longer call the index ready while
+  watch recovery is pending (#538).** A live watcher and a recent
+  `last_indexed_at` made the lexical index look fresh even when the
+  watcher still owed durable ingestion or publication for a source root.
+  Both now report `pending.lexical_replay`: `true` while such work is
+  recorded, `false` when a check found none, and `null` when it was not
+  checked or the check failed. While work is pending, or the check failed,
+  the lexical index is reported `stale` with a reason, and status warns
+  that new content may not be searchable yet.
+  GOLDEN-CHANGE: health, status, introspect and `robot_docs/schemas.txt`
+  goldens add `pending.lexical_replay`.
+
+- **On macOS, scheduled index jobs are no longer I/O-throttled by launchd
+  (#538).** The LaunchAgents written by `cass schedule install` set
+  `Nice=15` and no `ProcessType`, which launchd treats as `Standard`, and
+  `Standard` still throttles I/O. The #538 reporter's scheduled indexing
+  stalled on filesystem work under it; with `ProcessType=Interactive` the
+  same binary finished in about 30 to 191 seconds. The plists now set
+  `ProcessType=Interactive` and keep `Nice=15` and the load and idle
+  gates. Jobs installed by an earlier version keep their old plist until
+  `cass schedule install` runs again.
+
+- **Background index runs keep an existing semantic index current
+  (#458).** Every ingest moves the archive past the published semantic
+  index, and search refuses a semantic index that is behind. Stale-on-read
+  catch-up, the scheduler's incremental job and the daemon timer all run
+  `cass index --background` without `--semantic`, so on an active archive
+  `--mode semantic` was refused (exit 15) nearly all the time until someone
+  ran `cass index --semantic`. A background run now also embeds the
+  messages added since the index's watermark and republishes it. It does
+  so only when the index exists for the configured embedder and carries
+  that embedder's own watermark (next item). It never starts a full
+  semantic build, never uses the external embedder, and a semantic failure
+  is logged without failing the lexical run. Foreground runs without
+  `--semantic` are unchanged.
+
+- **A semantic index is no longer marked current by another embedder's
+  run.** cass kept one embed watermark for every vector space. After a run
+  with one embedder (the hash tier, say), an incremental
+  `cass index --semantic` with another appended only the messages above
+  that watermark to its own older index and published it as current, so
+  the messages in between were missing from semantic search. Each embedder
+  now keeps its own watermark, an embedder without one gets a full pass
+  instead of an append, and `forget`, purge, dedup and conversation
+  identity repairs clear every watermark. A `cass models backfill` batch
+  that publishes its tier, or finds it unchanged, records that embedder's
+  watermark, so background runs can extend a backfill-built tier.
+  Watermarks from earlier versions are not trusted: after upgrading, the
+  first `cass index --semantic` is a full pass, or the next backfill batch
+  records the watermark.
+
+- **`cass export`, `cass export-html` and TUI exports redact credentials by
+  default.** Ingest redaction protects the archive, but an export of a
+  readable source file, or of an archive indexed with
+  `CASS_INDEX_REDACTION=off`, wrote recognized credentials into its output;
+  v0.10.0's direct HTML and Markdown exports of a session kept a recognized
+  password. Exports now redact messages, tool data, titles, workspace and
+  agent name before rendering, encryption and receipts, report the policy
+  on stderr, and TUI export filenames come from the redacted title and
+  workspace. `--include-secrets` keeps source credentials and marks the
+  output sensitive; it cannot restore a credential already removed from an
+  archived record. HTML export JSON, dry runs and explain plans included,
+  gains `privacy.policy`, `privacy.redaction_applied` and
+  `privacy.sensitive_output`.
+  GOLDEN-CHANGE: capabilities and introspect add `include-secrets` to
+  `export` and `export-html`; `robot/export_html_shape.json.golden` adds
+  the `privacy` object.
+
+- **Text and generic HTML exports include tool results.** With
+  `--include-tools`, `cass export --format text` and `--format html` showed
+  each tool call but dropped Claude's tool-result blocks. They now print
+  each result (under `[Tool Result]` in text, HTML-escaped in HTML) after
+  redaction.
+
+- **The raw mirror's size cap counts captures and prunes made by other
+  cass processes.** Each process cached its measurement of the mirror for
+  at least a minute and updated it only for its own captures and prunes, so
+  while a watcher, an index run or `cass mirror prune` worked on the same
+  mirror, one of them could admit a capture against a total that was no
+  longer true. Every capture, automatic retention pass, prune and
+  manifest-link update now advances a counter in the mirror's
+  `.usage-generation` file, and a process re-measures when it changes. A
+  capture refused by the size cap or the free-space floor no longer
+  creates a staging directory or changes any file in the mirror.
+
+- **The raw mirror no longer copies VS Code workspace state that holds no
+  Copilot chat.** Indexing captured each workspace's `state.vscdb`, and the
+  `workspace.json` beside it, before parsing, so the mirror kept copies of
+  VS Code state for workspaces that never had a Copilot chat. Capture is
+  now skipped when the database has no `interactive.sessions` entry, or
+  only an empty `[]` or `{}`, and the workspace has no `chatSessions`
+  transcript. The check opens the database read-only and does not change
+  it. A store it cannot prove chat-free (a symlink, an unreadable or
+  malformed store, a chat key present only in the WAL) is still captured,
+  and the first chat in a skipped workspace is captured on the next index
+  run.
+
+- **Copilot chats that VS Code has committed only to `state.vscdb-wal`
+  are indexed.** VS Code can commit chat rows to the write-ahead log
+  without changing `state.vscdb`'s modification time, and an incremental
+  `cass index` skipped a database whose primary file looked older than the
+  last scan. It now also reads a database whose `-wal` file changed since
+  then; full scans are unchanged. `cass index --watch-once` given the
+  `state.vscdb-wal` path indexes the `state.vscdb` beside it, instead of
+  treating the WAL as a database, and scans only that workspace.
+
+- **`--verbose` no longer turns on FrankenSQLite statement logging.**
+  Verbose mode, including with `--robot` or `--quiet`, set every log target
+  to `debug`, which also enabled the storage engine's per-statement
+  telemetry. That telemetry turns off the engine's fast write path and
+  could stall `cass index --watch` startup. `--verbose` now logs cass and
+  other dependencies at `debug` while FrankenSQLite targets stay at
+  `warn`.
+
+- **A stall report says when the rebuild was held below its memory
+  reserve (#496).** A full rebuild under `MemoryMax=12G` exited 70 after
+  2 h 37 min. Its stall record's `controller_reason` showed 1,931,636,736
+  bytes available against a 4 GiB reserve, so the rebuild had stayed on its
+  reduced startup budget, but the hint only asked for a stack trace. When
+  the controller is at or below its memory reserve or emergency reserve,
+  the hint now gives both figures and names
+  `CASS_TANTIVY_REBUILD_STAGED_SHARD_BUILD_MEMORY_RESERVE_BYTES` and
+  `CASS_TANTIVY_REBUILD_STAGED_SHARD_BUILD_EMERGENCY_MEMORY_RESERVE_BYTES`,
+  which the README now documents. Under a cgroup limit it names the cgroup
+  level and says the figure can be low while the host has memory free. The
+  stall record also reports `rebuild_pipeline.memory_limit_source`, as
+  `cass status --json` does (see Added), and the exit-70 envelope carries the
+  same hint.
+
+- **The persist-phase stall hint no longer sends reports to closed #373
+  (#382).** While a giant-conversation batched persist was running, the
+  stall hint asked for a stack trace on #373, which is closed. It now asks
+  for a new issue, as the generic stall hint does.
+
+- **A path through a symlink and then `..` resolves as the filesystem
+  resolves it.** cass removed `..` from a path before resolving symlinks,
+  so `alias/../archive.db` named the directory holding the symlink, not
+  the parent of its target. A `--db` spelled that way did not match the
+  index run holding that archive's lock, so `cass doctor` did not see the
+  active run, and watch recovery work recorded under one spelling was not
+  found under the other. Symlinks are now resolved first, and a path whose
+  last components do not exist yet keeps the same identity once they are
+  created.
+
+- **`cass swarm status` reads Beads with br 0.7.x (#529).** The live Beads
+  reader accepted only br 0.6.x, so with the current br it reported the
+  provider unavailable and left the ready, in-progress and blocked counts
+  unknown. br 0.7.x keeps the JSON shape the reader parses, and it is now
+  accepted. Other versions are still refused.
+- **Keyword search keeps a named local source local (#524).** A configured
+  local source with its own name (anything but `local`) was labelled remote
+  when an incremental index run or `cass index --watch-once` replayed its
+  sessions into the lexical index, so local-only keyword searches missed
+  them. A lexical rebuild labelled them correctly. Both paths now use the
+  source's registered kind. Sessions indexed before the fix keep the remote
+  label until `cass index --full --force-rebuild` rebuilds the lexical index;
+  plain `--full` leaves an up-to-date index as it is.
+- **`cass sources add` accepts a read-only rrsync key (#531).** Its
+  connectivity check ran `echo ok` on the remote. A key whose forced command
+  is `rrsync -ro DIR` refuses everything except rsync and `true`, so `add`
+  failed with exit 12 unless `--no-test` was given. The check now runs `true`,
+  as `cass sources doctor` already did.
+- **A first full index no longer leaves an empty publish backup.** On a fresh
+  install, `cass index --full` kept the placeholder index directory, which
+  held only the rebuild's own progress checkpoint, as a retained lexical
+  publish backup. `cass doctor` and `cass diag --quarantine` counted it, and
+  `cass doctor cleanup` offered to prune it. A placeholder holding only that
+  checkpoint and the archive fingerprint cache is now replaced on first
+  publish. A directory holding anything else is still retained.
+- **`cass mirror prune` reclaims capture staging left by killed captures
+  (#523).** A `cass index` run killed mid-capture (for example by `timeout`)
+  left its `raw-mirror/v1/tmp/capture.*` staging behind, and nothing removed
+  it. One report had 14 GB in 35 such directories. The staging also counted
+  against the capture budget. `cass doctor --cleanup-interrupted-artifacts`
+  only moves these directories into its quarantine, so no space came back. An unscoped prune now lists
+  each one untouched for an hour as a `staging` entry, and `--apply` removes
+  it. The prune holds the mirror lock that every capture holds while staging,
+  so a directory it finds has no live owner.
+- **An appended transcript no longer adds its whole length to the raw
+  mirror on every index run (#522).** Transcripts under 8 MiB were captured
+  as one new blob whenever they changed, so a session appended to between
+  runs was copied in full each time; one report saw the mirror grow 32 GB in
+  75 minutes. Transcript captures are now 256 KiB content-addressed chunks,
+  and an appended file stores only its changed tail chunk and a manifest
+  ([`4c10a2a1`](https://github.com/Dicklesworthstone/coding_agent_session_search/commit/4c10a2a1)).
+  The test workload was a 2.9 MB Codex transcript with ten 14.6 KB appends,
+  each followed by `cass index`. The mirror grew 30.1 MB on v0.10.0 and
+  1.3 MB with the fix.
+
+- **`cass index --watch-once <file>` no longer fails on a session under a
+  shared configured source.** When the path alone did not tie the file to an
+  agent (a Codex rollout outside `~/.codex`, for example), every connector
+  whose root contained it scanned it. Shelley and Devin open any explicit
+  file as their database, so their scan failed and the run exited 9. They
+  now get such a file only when it is a SQLite database.
+
+- **A lexical rebuild killed between commits resumes instead of starting
+  over (#523).** A rebuild checkpoints its progress every few seconds. When a
+  run was killed (for example by `timeout`), the next `cass index` read the
+  latest progress as committed, found the staged candidate short of it,
+  moved the candidate aside as a 1 GB `.lexical-rebuild-quarantine-*`
+  directory and rebuilt from zero. On a loaded host that is killed every
+  run, the rebuild never finished and a new quarantine directory appeared
+  each time. A killed rebuild now resumes from its last commit. Checkpoints
+  written by earlier versions are read the same way.
+- **SQLite engine data-integrity fixes: FrankenSQLite 0.4.12 (#516).** The
+  pinned 0.4.9, and the 0.4.6 that v0.10.0 ships, are on the 0.4.10
+  advisory's affected list: inserts inside an explicit transaction could
+  append through a stale retained right-edge leaf and corrupt a table b-tree
+  (stock `integrity_check` then reports `Rowid N out of order`). Every
+  `cass index` batch writes variable-width rows inside explicit
+  transactions. 0.4.12 also gives back the AUTOINCREMENT rowids a
+  rolled-back transaction reserved, reads a WAL that a stock SQLite writer
+  truncated to zero bytes as empty instead of corrupt (the OpenCode export
+  path in #519), seeks indexes for `IN (...)` lists and
+  `k = ? ORDER BY id`, and keeps explicit-rowid writes working in a table
+  that holds the largest rowid.
+
+- **`cass timeline` and `cass sessions` read `--since`/`--until` the way
+  `cass search` does.** Timeline understood only dates, `today`,
+  `yesterday` and day or hour offsets, and replaced anything else with its
+  7-day default: `cass timeline --since 5m` showed a week, with exit 0.
+  Both commands now accept search's forms (minutes and weeks, `5 minutes
+  ago`, `now`, US dates, unix timestamps), an `--until` date includes that
+  whole day, and a value they cannot read is a usage error (exit 2) before
+  the archive is opened.
+
+- **Factory, Vibe, Prime, Gemini and Cursor sessions synced from a remote
+  source are indexed (#520).** `cass sources sync` keeps only a configured
+  path's last component inside its `<path>_<hash>` mirror container, so
+  `~/.factory/sessions` arrives as `<container>/sessions` without its
+  `.factory` parent. Those connectors recognise a store by that parent
+  chain and indexed nothing from a correctly synced mirror. cass now passes
+  each configured remote path to the connectors with the mirror root, and
+  they find the store inside the container. Mirrors are unchanged on disk,
+  and conversations that already indexed keep their identities.
+
+- **`cass dedup` removes the duplicate Claude and Pi rows that remote
+  mirrors created before the fix below.** It now also lists every
+  remote-mirror conversation archived under an agent that does not own the
+  mirrored store (`misattributed_mirror` in `--json`). With `--apply` it
+  deletes such a row only when the same file is also archived under the
+  right agent, so nothing but a duplicate is removed. A misattributed row
+  that is the only copy is reported and kept; run `cass index` to index the
+  file under the right agent, then `cass dedup` again.
+
+- **Sessions synced from a remote source are no longer also indexed as Claude
+  or Pi conversations.** Every connector scanned every remote mirror
+  container, and the Claude connector claimed the transcripts it found in
+  other providers' mirrors: each synced Pi, Prime, Factory or Gemini session
+  also appeared as a Claude conversation, and each Prime session as a Pi one.
+  When a source's configured path names a known provider store
+  (`~/.pi/agent/sessions`, `~/.factory/sessions`, ...), only that provider's
+  connectors scan its mirror now. A path that names no known store is still
+  scanned by every connector. Duplicates indexed before this fix stay in the
+  archive until `cass dedup --apply` removes them (above).
+
+- **`cass timeline` no longer runs out of memory on a large archive (#521).**
+  To count each conversation's messages it joined every message row into a
+  `GROUP BY`, and FrankenSQLite evaluated that over the whole messages table
+  before the time window narrowed anything, so on a large archive every
+  timeline was OOM-killed whatever its window or filters. Timeline now
+  selects the window's conversations first and counts each one's messages
+  through the messages index, so its cost follows the window.
+
+- **`cass stats --by-source` returns on a large archive.** The per-source
+  breakdown joined every message row into a `GROUP BY` by source. On a
+  9.7-million-message archive, v0.10.0 was still running it after 15
+  minutes, while plain `cass stats` returned in about a minute. It now takes
+  each selected conversation's source from the conversations table and
+  counts messages in one streaming pass over the messages index: 13.5
+  seconds on the same archive.
+
+- **A first `cass index` on a new install is no longer many times slower
+  than `cass index --full`.** With an empty archive, a plain `cass index`
+  rebuilt the lexical index inline from the scan. It committed the index at
+  every batch, and every commit re-verified every segment, so the work grew
+  with the square of the index size: 10,252 Codex sessions took 62 minutes,
+  against 7 with `--full`. An empty archive now ingests first and builds
+  the index once from the database, as `--full` does; on the same host and
+  binary the two now take the same time. As with an interrupted `--full`, an
+  interrupted first index leaves no partial lexical index; the next run
+  builds it from the database before scanning the remaining sources.
+- **`cass search` and `cass pack` open the lexical index once.** Before
+  each search, cass checks that the lexical index is usable by opening it,
+  and every open verifies the hash of every live segment. The search then
+  opened and verified the index a second time. On this project's 41 GB
+  index (23 live segments, cass 0.10.0), a one-hit `cass search` took a
+  median of 20.1 s. The same search with `--no-maintenance`, which already
+  opened the index once, took 10.6 s. The default path now reuses the
+  reader the check opened, whenever the check found the index usable as it
+  is.
+- **A refused automatic wildcard retry no longer discards the exact hits
+  (#518 follow-up).** On an index of at most 10,000 documents, a sparse
+  exact search retries with `*term*` wildcards. When that retry ran out of
+  Quill query fuel, the whole search failed and the exact query's hits were
+  lost. Search now returns them, and robot mode reports
+  `_meta.wildcard_fallback_skipped: "query_fuel_exhausted"`.
+- **`cass doctor baseline save|diff|update` works on Windows.** Its path
+  check refused any path with a drive prefix, and every absolute Windows
+  path has one, so every baseline failed with "doctor baseline path is not
+  portable-safe". It now refuses `..` components and relative requests that
+  are not plain names (`D:name`, `\name`), which `join` would let escape the
+  baselines directory.
+- **OpenCode SQLite exports shut down the connector runtime before Windows
+  process teardown (#519).** The connector keeps a separate thread-local
+  Asupersync runtime. Dropping it after Windows terminated its worker
+  threads could panic with `threads should not terminate unexpectedly`
+  and exit `0xC0000409`, despite a complete export. FAD `=0.3.10` exposes
+  early shutdown; CASS now calls it alongside both of its own bridges on
+  success and error paths. Cleanup continues through all three bridges even
+  if one times out. Export matching also requires the requested database,
+  so an unreadable store cannot be replaced by a same-ID session from another default
+  OpenCode store. The preceding WAL salt warning remains a separate
+  diagnostic; FAD now logs the full chain for actual database-read errors.
+  The maintainer reports native Windows reproduction and verification of
+  the shutdown API in issue #519. The additional lifecycle and concurrency
+  regressions remain unexecuted here because dependency compilation exceeded
+  the available memory; this exact integration still needs runtime and native
+  Windows qualification.
+- **A two-word search no longer runs out of query fuel on a fragmented
+  index (#518).** In cass 0.10.0, Quill 0.3.4 charged the dictionary
+  lookups behind each term statistic again for every segment it searched,
+  so a query's cost grew with the square of the segment count. On an index
+  with thousands of segments, `cass search "git fixture"` spent its whole
+  10,000,000-unit budget on dictionary blocks and failed. Quill 0.4.0 (see
+  Changed) computes each statistic once per search. A test now runs a
+  two-word query over 120 one-document segments under a 40,000-unit budget;
+  it fails on v0.10.0.
+- **Errors print their remedy in human mode too.** The hint (for example
+  "Run 'cass index --full' once…" for a missing index, or the fuel-budget
+  remedies) reached only `--robot`/`--json` error envelopes. A human-mode
+  error now prints it on a `Hint:` line after the message. That includes
+  a mistyped command: `cass export --format json` printed only "Could not
+  parse arguments", and now also says which argument is missing and shows
+  examples.
+- **On Windows, `cass index` no longer fails with "Access is denied" while
+  replacing a semantic index.** A semantic rebuild or reconciliation over an
+  existing vector index kept its own handles to that file open while it
+  renamed the new generation over it, and Windows refuses such a rename:
+  `cass index --full` exited 9 with "install complete semantic rebuild |
+  Access is denied". The handles now close first.
+- **On Windows, a search or the TUI that has the semantic index open no
+  longer blocks `cass index` from replacing it.** frankensearch-index 0.4.1
+  (a lockfile update) moves a new vector or HNSW file into place with
+  `std::fs::rename`. On Windows that uses POSIX rename semantics, so a reader
+  keeps the generation it mapped, as on Unix, and the install no longer
+  fails with "Access is denied".
+- **On Windows, `cass index --semantic --build-hnsw` builds the HNSW graph
+  instead of failing every time.** After dumping the graph, frankensearch-index
+  flushed the graph and data files through read-only handles, and Windows
+  flushes a file only through a handle with write access, so the build
+  exited 9 with "failed to sync dumped HNSW sidecar ... Access is denied".
+  frankensearch-index 0.4.2 (a lockfile update) flushes them through write
+  handles.
+- **`cass index` hashes the lexical index fewer times.** Opening the Quill
+  writer verified (hashed) every segment four times: after recovery, again
+  for the orphan witness and for the garbage sweep, and once more for the
+  writer itself. frankensearch-quill 0.4.1 (a lockfile update) keeps the
+  post-recovery view and judges the other passes against it, so a no-op
+  `cass index` verifies the whole index three times instead of six.
+- **On Windows, `cass doctor archive-normalize` keeps the drive in its
+  plan.** The data directory in the plan's fingerprint and in the printed
+  apply command lost its drive: `C:\Users\x\data` became `/Users/x/data`.
+  So `C:\x` and `D:\x` produced the same plan identity, and the printed
+  `--data-dir` named a path on whatever drive was current. Windows plans
+  made by an older binary must be made again.
+- **On Windows, `cass index --watch-once` records plain `C:\...` source
+  paths.** It canonicalized each requested path with
+  `std::fs::canonicalize`, which on Windows returns the verbatim spelling
+  `\\?\C:\...`. A session first indexed through `--watch-once` kept that
+  spelling as its source path, so search results showed `\\?\C:\...`.
+  The watch-once paths, the scan roots matched against
+  them and the source-ledger key now drop the `\\?\` prefix whenever the
+  plain spelling names the same file, using `dunce`. Long paths and other
+  names that need the prefix keep it. A watch-once run and a scan of the
+  same session never created a second conversation, because both merge on
+  the session's id. Three more places compared the two spellings on
+  Windows:
+  - `cass sessions --workspace` and `--current` dropped sessions whose
+    stored workspace no longer exists.
+  - The swarm status asked Agent Mail for a `\\?\C:\...` project key that
+    no agent registers.
+  - The guard that keeps stale-on-read refresh and the TUI's first-run index
+    out of scratch data dirs missed a temp data dir that did not exist yet.
+    That last guard missed the same case on macOS, where the temp dir
+    resolves to `/private/var/folders/...`.
+  Linux is unchanged.
+- **On Windows, a stalled `cass index` exits 70 again instead of crashing.**
+  After printing the `index-stalled` envelope, the stall abort called
+  `std::process::exit(70)`. On Windows that ends the other threads and then
+  runs the exiting thread's thread-local destructors. One of them joined a
+  worker thread the exit had already killed, panicked, and the process
+  aborted with 0xC0000409 ("thread local panicked on drop") instead of the
+  documented exit 70. The exit now happens on a fresh thread that holds no
+  such state. Linux and macOS are unchanged.
+- **`cass index` verifies the lexical index one time fewer per run.** Each
+  Quill open hashes every live segment, and the startup check opened the
+  index twice: once for its document count and once for the contract check.
+  One open now supplies both. A writer's document count also comes from the
+  snapshot the writer already verified instead of a fresh reader. On a
+  471,594-message test archive with a 678 MB index, a run with nothing to
+  index now reads 4.1 GB through the page cache instead of 4.8 GB (disk reads
+  unchanged at 703 MB). Most of the remaining work is the Quill writer open,
+  which verifies the index four times; frankensearch's main branch reduces
+  that to once, and cass needs a frankensearch release to pick it up.
+- **`cass index` repairs duplicate `fts_messages` schema rows again instead
+  of refusing the archive.** Two pre-index checks counted the duplicate row
+  as archive damage, so `cass index` exited with "refusing to index: the
+  canonical archive ... is malformed" (exit 9) or "index refused to modify
+  an unhealthy canonical archive" (exit 5). The duplicate rows come from the
+  search FTS table, which cass rebuilds from the archive, and the regular
+  open already removes them. Both checks now let that open repair them; any
+  other malformed archive is still refused.
+- **`cass index --json` counts reused Claude Code and Codex sessions as
+  indexed again.** `connector_summary.<provider>.indexed` counts unchanged
+  sessions reused from the source ledger. For Claude Code and Codex, which
+  no longer list unchanged sessions before reusing them, the count covered
+  only the sessions parsed in that run.
+- **`CASS_EXCLUDE_PATHS` now keeps excluded sessions out of the index for
+  every connector.** Only the Claude Code, Codex, Codebuff and Pi readers
+  consulted the variable. For Gemini, Cursor, OpenCode, Aider and the other
+  connectors, an excluded session was withheld from the raw mirror but still
+  stored in the database and searchable, and `cass index` exited 0. Even for
+  Claude Code and Pi, an entry given through a symlink, a `..` path or a
+  relative path was not applied (and on Windows, neither was a
+  differently-cased spelling of a directory). cass now drops every
+  conversation whose source an exclusion covers before anything is stored,
+  using the same rules as the raw mirror: whole path components, a relative
+  entry taken from the working directory, and aliases of an existing
+  directory resolved on both sides. franken_agent_detection 0.3.8 applies
+  those rules in the Claude Code, Codex and Pi readers, which therefore no
+  longer read such files at all.
+
+- **A Codebuff chat's workspace follows its `run-state.json`.** Re-indexing a
+  chat whose project root changed (a full or incremental run, or
+  `cass index --watch-once` on the sidecar or the chat directory) re-read
+  the new root but kept the workspace from the chat's first import, in the
+  archive and in search. The archive now takes the new workspace, moves the
+  chat's analytics with it and rebuilds the lexical index, as it already
+  did for Cursor agent sessions. A chat whose `run-state.json` is missing or
+  unreadable keeps the workspace it had, and so does a chat seen again
+  through another store's path.
+
+- **On macOS, `cass index --watch` picks up new Devin and Shelley messages
+  while the app is running.** FSEvents reports a write to a file that stays
+  open only when the file is closed, and SQLite keeps its write-ahead log
+  open for as long as the app runs, so a commit that touched only the
+  `-wal` file was never noticed. The live watch now also checks each
+  database and its `-wal`/`-shm` files once per watch interval.
+
+- **Codex sessions compressed to `.jsonl.zst` are indexed (#513).** Codex's
+  `local_thread_store_compression` replaces a finished session's
+  `rollout-*.jsonl` with `rollout-*.jsonl.zst`. cass found only `.jsonl` and
+  `.json` rollouts, so a session compressed before cass first saw it was
+  never indexed, while `cass index` still reported success (the reporter had
+  20 of 1,609 sessions). franken-agent-detection 0.3.6 (`codex-zstd`) reads
+  them, and cass's enrichment pass reads the same decoded text. A compressed
+  session keeps the id of its plain form, so a session indexed before Codex
+  compressed it is not added again. Compressed files keep the plain file's old
+  modification time, which an incremental scan skips, so the first index run
+  on this version scans Codex with no cutoff; unchanged files already in the
+  index are still skipped. Decoded text is held to `CASS_CODEX_MAX_SOURCE_BYTES`
+  (100 MiB by default), and a larger session is reported as over the read
+  budget instead of being indexed short.
+- **A resumed full rebuild that cannot certify its document count rebuilds
+  in the same run (#494).** When a resumed candidate held documents its
+  checkpoint never counted, `cass index --full` replayed the rest of the
+  archive and then exited 9 at `validate_candidate`, and later runs resumed
+  the refused end-of-archive checkpoint into the same refusal. A resume at
+  the end of the archive now checks the count before replaying, and a
+  resume that is refused after replaying keeps the candidate under
+  `.lexical-rebuild-quarantine-*` with the count that failed and rebuilds
+  from zero in the same invocation. A from-zero rebuild whose count is
+  wrong is still refused. The refusal no longer says "only sees" when the
+  reader sees more documents than were counted.
+- **Native Codebuff history indexes, and a connector that cannot parse a
+  source says so (#511).** Codebuff writes each message's
+  `timestamp` as a locale time of day such as "01:15 PM".
+  franken-agent-detection 0.3.3 required a full timestamp, so no native
+  Codebuff transcript was indexed. 0.3.4 takes each message's instant from
+  the `Date.now()` milliseconds in its ID and never guesses a date or zone
+  from the time of day. 0.3.5 keeps indexing a store's other chats when one
+  transcript does not parse, and the failure names that transcript.
+  Separately, every connector scan that failed on
+  content was reported as `unreadable-source` with "check permissions",
+  naming cass's own data directory. It is now `unparseable-source`, not
+  retryable on unchanged bytes, at the connector's scan root. I/O failures
+  stay `unreadable-source` and locks stay `source-locked`.
+- **`cass schedule` no longer reports a failing index run as lock contention
+  (#509).** Every exit 7 from the index step was reported as "another index
+  run already holds the index lock; skipped this cycle". That included a
+  canonical database that kept failing with `BusyRecovery` while no other
+  process held the lock, so a permanently failing schedule looked like a
+  benign skip. The step now claims lock contention only when the child
+  reports another index run holding the lock. A busy database is reported
+  as such, with the child's error message, and an exit 7 without a message
+  claims no cause.
+- **`cass index` keeps committing after another tool reads the archive
+  read-only (#509).** With fsqlite 0.4.6, a stock SQLite read-only query on
+  an archive whose WAL was empty left a WAL-index header the old writer
+  could not accept. Every later `cass index` then failed with
+  `BusyRecovery` until the `-shm` file was moved aside. cass now builds on
+  frankensqlite 0.4.9 (tag v0.4.9, `1eacdbe0`), which accepts that header.
+  `frankensqlite_compat_gates` reproduces the sequence: cass write,
+  checkpoint, stock read-only query, three cass commits. It fails on 0.4.6
+  and passes on 0.4.9. 0.4.7 was skipped because of its read-only
+  regression; 0.4.9 contains that fix.
+- **`cass doctor` repairs a 0.6.24-era archive with the #434 autoindex
+  signature in place (#503).** The engine repair for the missing FTS5
+  shadow autoindex ships in frankensqlite 0.4.9, so doctor now offers it.
+- **Doctor run-history verbs parse as documented.** `cass doctor ls`,
+  `undo`, `diff`, `explain`, `watch`, `capabilities` and
+  `gc --before <ts>` are what `cass robot-docs` documents. They failed with
+  "unexpected argument"; they now map to the doctor flags and the mapping
+  is reported on stderr. `cass search --help` no longer points at the
+  nonexistent `cass models --list`.
+- **Health points quarantined conversations at a command that lists them.**
+  `search_completeness.next_command` in health, status and
+  `search --robot-meta` sent agents to `cass diag --json --quarantine`.
+  That command inventories derived assets and never names a conversation.
+  It now points at `cass quarantine list --json`. That list gains a `status`
+  grouping by cause, version and retry eligibility, with `retryable_now`
+  and a next command. The next command is `cass quarantine retry --json`
+  only when a retry can help: a row whose source file is gone does not
+  count.
+- **`cass quarantine retry` recommends the command that applies its plan.**
+  After a dry run it recommended `cass index`, a whole-archive rescan that
+  retries only index-ingest OOM records. It now recommends
+  `cass quarantine retry --apply --json` with the same `--max-attempts` and
+  `--force-irreducible` options.
+- **A conversation the watcher keeps deferring after a bounded-guard NoMem
+  backs off (#510).** Every watch tick re-ran the batch split, the solo
+  retry and the deferral for it, holding a core for hours and writing
+  hundreds of MB of identical warnings. A deferral is now counted and
+  retried after 1 minute, doubling to at most 1 hour. The warning repeats
+  on the 1st, 2nd, 4th, 8th... deferral and names `FSQLITE_PAGE_BUFFER_MAX`.
+  `cass quarantine list` shows deferred conversations, which are still
+  never quarantined. `cass status` and `cass health` report their count as
+  `ingest_quarantine.deferred_conversations` and name them in `warnings`;
+  human `cass status` prints the same warning. A clean later batch also no
+  longer advances the watch watermark past an earlier deferred one.
+- **The quarantine warning no longer calls every quarantine irreducible.**
+  `status` and `health` said quarantined conversations followed an
+  "irreducible ingest OOM", but each entry carries retry eligibility and a
+  retry can help. The warning now points at `cass quarantine list --json`,
+  which says whether it can.
+- **An interrupted expected-docs scan resumes (#381).** On a large archive
+  the first noise-adjusted document count could outlive a caller's
+  timeout, and the next run started over. The scan now saves its position
+  every few seconds and continues from it if the archive has only grown
+  since. It also reports activity to the stall watchdog. `cass status
+  --json` and `cass health --json` show the saved position under
+  `rebuild.expected_docs_scan`, and human `cass status` prints it as a
+  "Coverage scan" line, so a timeout-wrapped caller can see it advance.
+
+### Changed
+
+- **Robot-mode argument errors use the standard error envelope.** A flag
+  or argument error with `--json` or `--robot` printed a top-level
+  `status: "error"`, a string `error` and `kind: "argument_parsing"`,
+  unlike every other failure. It now prints
+  `{"error": {"code": 2, "kind": "usage", "message", "hint",
+  "retryable": false, ...}}`, the envelope an invalid `--since` already
+  used, with `detail`, `examples`, `hints`, `common_mistakes` and
+  `flag_syntax` inside `error`. Scripts that read the old top-level fields
+  need updating. Examples now follow the subcommand that failed
+  (`cass models install --json` and `cass stats` used to be offered
+  `cass view` examples), and when that subcommand is known the hint names
+  its `--help`. Errors from `cass archive` commands now include `hint` as
+  well, `null` when there is none.
+  GOLDEN-CHANGE: new `robot/parse_error_envelope.json.golden`.
+
+- **`swarm lint`, `evidence`, `proof-debt` and `failure-patterns` read the
+  live repository.** Outside fixtures they reported every provider as
+  `live-provider-unimplemented` and found nothing. They now share the live
+  Git, Beads, RCH, Agent Mail and health collection that `swarm status`
+  uses.
+- **The TUI's Swarm tab reads that live collection.** It used to show a
+  placeholder with every provider "not wired yet" and every count 0.
+  Entering the tab now starts one background read, `r` reads again, and a
+  count whose provider could not be read shows `?` instead of 0.
+- **franken-agent-detection 0.3.10 (from 0.3.8) changes what is indexed.**
+  0.3.10 is 0.3.9 plus the shutdown hook of the #519 fix, and 0.3.9
+  carries these connector changes. cass now indexes Qwen Code's native
+  JSONL sessions and Cline's native task directories. Gemini histories are
+  replayed the way Gemini CLI writes them: earlier versions of a reply are
+  no longer kept as separate messages, and turns that hold only thoughts or
+  tool calls are kept. Copilot CLI sessions are indexed only under
+  `copilot_cli`, no longer also under `copilot`. A transcript that fails
+  partway through a read is dropped instead of being indexed as complete.
+  An invalid `CASS_EXCLUDE_PATHS` entry (one that cannot be resolved, or a
+  relative entry with no usable working directory) is now an error from the
+  Claude Code, Codex and Pi-family readers; it used to mean "no
+  exclusions". The first index run with the new build re-reads sources that
+  are already indexed, so existing Gemini, Cline and Copilot CLI sessions
+  change then.
+- **frankensearch 0.7.1 / frankensearch-quill 0.4.0.** This is the first
+  main-branch quill release after the 0.3.4 hotfix, and it keeps that
+  hotfix's grammar, union and date-filter fixes. Snapshot segments are
+  verified concurrently on open, which shortens the per-search
+  verification #501 measured; every segment is still hashed. Snippets are
+  built only for returned hits. The CASS index schema is unchanged, so the
+  upgrade does not rebuild the lexical index.
+- **`cass sources doctor` checks sources.toml itself.** It now reports a
+  missing `rsync`/`scp`, an interrupted setup and leftover
+  `.sources.toml.tmp*` files as `config_validation`. Validation errors make
+  it exit 1.
+
+### Performance
+
+- **Small incremental runs do less work that grows with the archive
+  (#539).** Two `cass index --semantic --embedder minilm` runs that added
+  4,908 and 1,631 passages spent an estimated 45 s and 35 s on work
+  proportional to the existing archive. Three of those costs are removed:
+  - counting the appended messages the lexical index must take no longer
+    runs a separate `DISTINCT` query, which FrankenSQLite 0.4.12 evaluates
+    by rewinding the messages table; the rowid-bounded stream the run
+    already reads now counts them;
+  - lexical segment counts come from the writer's verified snapshot
+    instead of a freshly opened reader, and each open verifies every
+    segment;
+  - publishing a semantic delta no longer loads the embedding model again
+    to learn its identity and dimension, and counts live vectors without
+    building sets of every document ID.
+
+  End-to-end timings after these changes have not been measured.
+
+- **A full semantic build embeds in bounded batches.** A full build in
+  `cass index --semantic` collected every passage, and then every
+  embedding, in memory before writing the vector index. It now streams
+  passages from one read snapshot in batches of at most 512 passages or
+  1 MiB of text (a single larger passage is allowed) and writes each
+  embedded batch to an unpublished index that is published only after the
+  whole build validates. The model, vector writer and database still
+  allocate outside that bound. A build that finds nothing to embed now
+  replaces stale vectors with an empty index, and
+  `cass index --full --semantic` no longer skips the build because an old
+  watermark says the archive is covered.
+
+- **A build that differs only in its version number keeps completed-source
+  reuse.** Unchanged sources are skipped only while the binary's ingest
+  contract matches the one that recorded them, and the contract hashed
+  `Cargo.toml` and `Cargo.lock` whole, so bumping the release version made
+  the next `cass index` reparse every source (and invalidated the semantic
+  replay cache, which uses the same contract). The package's own version is
+  now left out; dependency versions, sources, features and code changes
+  still count. The new contract itself invalidates once, so the first index
+  run on this release reparses every source.
+
+### Known open at release
+
+- `indexer::tests::gh515_targeted_watch_once_finishes_admitted_batch_after_stop`
+  is red at this release: a targeted `--watch-once` run that is asked to stop
+  right after admitting its batch stores 2 of the 4 expected messages. The
+  test is new since v0.10.0 (544b7a76) and is tracked on 362yj (#515).
+- Two `daemon_client_integration` tests of SIGTERM during cross-process
+  writer contention are red, as they are at e5a2e9e1
+  (`gh515_sigterm_cancels_contended_migration_before_native_busy_timeout`,
+  `gh515_sigterm_bounds_contended_engine_open_and_recovers_with_resident_daemon`).
+  While another process holds the database writer, FrankenSQLite's
+  busy-retry loop does not observe cancellation, so the signal can wait for
+  the 5-second busy timeout or forced exit (frankensqlite#524, tracked on
+  0m49m). The rest of the lib suite and the gated integration targets pass
+  at the release commit.
+- #538 stays open until the `cass index --watch` repairs above are
+  confirmed on the reporter's machine; the original stall has not been
+  reproduced. #458 stays open: background runs extend an existing semantic
+  index but never build one, so an archive without one still needs a single
+  `cass index --semantic` (or `cass models backfill`).
+- The strict whole-file UBS scan is still red, as at v0.10.0 (5v57k).
+  Compared with v0.10.0 over the 469 source files changed since (pinned
+  runner 5.4.4, static rules), it reports 174 critical findings those files
+  did not have: 171 are in test code (test files, `#[cfg(test)]` modules,
+  `#[test]` functions) or in development scripts and experiments that are
+  not built into `cass`, and 3 flag `==` on values that are not secrets (a
+  socket peer's uid, a content digest, an exclusion-policy signature). The
+  three commits on top of e5a2e9e1 add no critical finding to the files
+  they touch, and no warning outside the tests they add.
+- `cass index` defers a source that another process still has open for
+  writing, and finds those processes by inspecting their open files. It
+  stats each session-log-named file (`.jsonl`, `.json`, `.claude`) that a
+  process holds open for writing. If that file is on a network or FUSE mount
+  that has stopped answering, the run waits on the mount until it answers or
+  the stall watchdog ends the run. v0.10.0 did not look at other processes'
+  files. Other files on such a mount are not examined: the census fix on top
+  of e5a2e9e1 stopped following them (tracked on 594o2).
+- The Windows binary is cross-built (`cargo xwin`). After tagging, it was
+  run on Windows 11 x64: a targeted index of one session, then status,
+  health and search, all as expected. A full index of a real archive was
+  not run on Windows.
+
+### Dependencies
+
+- FrankenSQLite (`fsqlite` family) `=0.4.6` -> `=0.4.12` (#516, #509),
+  frankensearch 0.6.1 -> 0.7.1 (quill 0.3.4 -> 0.4.1, index 0.3.1 -> 0.4.2),
+  franken-agent-detection 0.3.3 -> 0.3.10, `dirs` 7 only (6 dropped from the
+  lockfile); `dunce` and `zstd` become direct dependencies.
+- franken-agent-detection is pinned to a git revision (6b337ba4), not a
+  crates.io release, so this version is not published to crates.io.
+
+## [v0.10.0] -- 2026-10-01
 
 ### Added
 
@@ -81,6 +1048,27 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Fixed
 
+- **An index run that rebuilds the lexical index no longer drops the
+  conversations batched around a giant one.** When a run rebuilt the index
+  inline (a missing or replaced index, without `--full`) and one batch held a
+  conversation large enough to persist in slices (37675c69), only the
+  conversations in the batch's last part were indexed. Ordinary conversations
+  before the giant one, or the giant one itself when ordinary conversations
+  followed it, were stored but never searchable, and `cass status` stayed
+  stale until a `--full` rebuild. Only the giant conversation's earlier slices
+  now skip the lexical replay; its final slice replays the whole conversation.
+- **`cass pack` redacts its `_meta.effective` echo.** The new echo of what the
+  pack's search ran (raw query, query grouping, database path, workspace
+  filters) bypassed the strict redaction the rest of the pack applies, so a
+  secret or a home-directory path in the query came back verbatim there.
+  Every string in it is now redacted and counted like the rest of the
+  envelope.
+- **`zero_result_diagnosis` no longer explains a page past the last hit.** A
+  `--workspace` search with `--offset` beyond its matches returned an empty
+  page that was diagnosed as "the workspace has no match" next to a nonzero
+  `total_matches`. The diagnosis now requires the search itself to be empty.
+- **`cargo fmt --check` is clean again** on the lexical reconcile code
+  (baeaf43c).
 - **OpenCode 2.x sessions are indexed (#504).** franken-agent-detection
   0.3.3 reads OpenCode's `session_v2` and `session_message` tables, so
   sessions stored only there are no longer skipped. A session migrated from
@@ -226,6 +1214,38 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   `--full` repaired it. The incremental preflight now sees that the canonical
   archive holds fewer conversations than the lexical generation was
   certified against and rebuilds it from the canonical rows.
+
+### Known open at release
+
+- `ann_shards::wal_tests` (3 tests) are still red at this release, as at
+  v0.9.0: the fixtures carry a non-native graph sidecar
+  (`SidecarNotNative`), tracked on 962e8. The module is unchanged since
+  v0.9.0. The rest of the lib suite (7,930 tests) and the gated integration
+  targets (`cli_robot`, `bookmarks_cli`, `search_metamorphic`,
+  `pages_bundle`) and goldens pass at the release commit.
+- `cass index --semantic` reads each conversation whole: 938bf986 lifted the
+  8 MiB per-conversation text cap so lexical indexing covers every message
+  of a long session, and the semantic batch fetch now inherits that. On an
+  archive with a very large conversation (hundreds of MiB of text), a
+  semantic pass holds that whole conversation in memory at once. No data is
+  lost; a bounded semantic fetch is follow-up work.
+- The strict whole-file UBS scan of the files changed since v0.9.0 is still
+  red, as the README's dependency source contract records ("strict UBS gate
+  ... pending"); none of its sampled critical findings is in this release's
+  own changes.
+
+### Dependencies
+
+- `dirs` 6 -> 7 (its only breaking change is Windows `preference_dir`, which
+  cass does not call), plus semver-compatible lockfile updates: bloomfilter
+  3.0.2, clap 4.6.7, clap_complete 4.6.11, flate2 1.1.10, lru 0.18.5, rand
+  0.10.3, rustls 0.23.45, smallvec 1.16.2, thiserror 2.0.21, which 8.0.6,
+  xxhash-rust 0.8.19.
+- Held back on purpose: the SQLite family stays at `=0.4.6` (0.4.7 regresses
+  strict read-only opens; see 0450b116), and FrankenTUI stays at `=0.5.0`
+  (0.7.0 removes `ColorProfile` and the `TerminalCapabilities` color fields
+  the TUI uses, and turns BOCPD resize coalescing on by default; that port is
+  its own change).
 
 ## [v0.9.0] -- 2026-09-25
 

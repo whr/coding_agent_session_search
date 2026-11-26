@@ -430,9 +430,13 @@ impl ModelDaemon {
             .clone()
             .unwrap_or_else(crate::default_data_dir);
         let db_path = data_dir.join("agent_search.db");
-        // The daemon tick has no freshness block in hand, so it does not feed
-        // the breaker a watermark; the stale-on-read path (search/pack/TUI)
-        // does, and its verdict is what stops a doomed child from respawning.
+        // A foreground/scheduled/no-op scan may have completed since the
+        // daemon's last tick without publishing a new lexical generation. The
+        // canonical last_scan_ts is the authority for source-discovery age.
+        if !background_refresh::source_scan_due_for_daemon(&db_path, self.config.index_interval) {
+            info!("daemon periodic index skipped: source scan is still fresh");
+            return;
+        }
         let outcome = background_refresh::maybe_spawn_background_index_refresh(
             &data_dir,
             &db_path,
@@ -517,7 +521,10 @@ impl ModelDaemon {
         if current.is_some() || self.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        let (worker, handle) = EmbeddingWorker::new();
+        let (mut worker, handle) = EmbeddingWorker::new();
+        if let Some(data_dir) = &self.config.data_dir {
+            worker.set_data_dir(data_dir.clone());
+        }
         match std::thread::Builder::new()
             .name("embedding-worker".into())
             .spawn(move || worker.run())

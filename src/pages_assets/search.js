@@ -7,10 +7,9 @@
 
 import {
   detectSearchMode,
-  getConversationsByAgent,
-  getConversationsByTimeRange,
-  getRecentConversations,
+  getConversations,
   getStatistics,
+  normalizeSearchTimeRange,
   searchConversations,
 } from "./database.js";
 import { parseRouteIdSegment } from "./router.js";
@@ -31,6 +30,7 @@ const SEARCH_CONFIG = {
 function createEmptySearchFilters() {
   return {
     agent: null,
+    workspace: null,
     since: null,
     until: null,
     timePreset: null,
@@ -40,6 +40,7 @@ function createEmptySearchFilters() {
 // Module state
 let currentQuery = "";
 let currentFilters = createEmptySearchFilters();
+let currentFilterError = null;
 let currentSearchMode = "auto"; // 'auto', 'prose', or 'code'
 let currentResults = [];
 let currentPage = 0;
@@ -57,6 +58,7 @@ const elements = {
   searchModeToggle: null,
   searchModeIndicator: null,
   agentFilter: null,
+  workspaceFilter: null,
   timeFilter: null,
   resultsContainer: null,
   resultsList: null,
@@ -129,19 +131,6 @@ function focusResultCardAtIndex(index, align = "start") {
   return true;
 }
 
-function parseTimestampFilterValue(value) {
-  if (value === undefined || value === null || value === "") {
-    return null;
-  }
-
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric) || numeric < 0 || !Number.isSafeInteger(numeric)) {
-    return null;
-  }
-
-  return numeric;
-}
-
 function calculateTimeFilterRange(value) {
   const now = Date.now();
   const day = 24 * 60 * 60 * 1000;
@@ -156,7 +145,10 @@ function calculateTimeFilterRange(value) {
     case "year":
       return { since: now - 365 * day, until: now, timePreset: value };
     default:
-      return createEmptySearchFilters();
+      if (value === "" || value === null) {
+        return createEmptySearchFilters();
+      }
+      throw new RangeError("Unknown time filter");
   }
 }
 
@@ -165,39 +157,38 @@ function normalizeRouteFilters(routeSearch = {}) {
     routeSearch.agent === undefined || routeSearch.agent === null || routeSearch.agent === ""
       ? null
       : String(routeSearch.agent);
-  const timePreset =
-    typeof routeSearch.timePreset === "string" && routeSearch.timePreset !== ""
-      ? routeSearch.timePreset
-      : typeof routeSearch.time === "string" && routeSearch.time !== ""
-        ? routeSearch.time
-        : null;
-
-  if (
-    timePreset === "today" ||
-    timePreset === "week" ||
-    timePreset === "month" ||
-    timePreset === "year"
-  ) {
-    return {
-      agent,
-      ...calculateTimeFilterRange(timePreset),
-    };
+  const workspace =
+    routeSearch.workspace === undefined || routeSearch.workspace === null || routeSearch.workspace === ""
+      ? null
+      : String(routeSearch.workspace);
+  const presets = ["today", "week", "month", "year", "custom"];
+  const suppliedPresets = [routeSearch.timePreset, routeSearch.time]
+    .filter((value) => value !== undefined && value !== null && value !== "");
+  if (suppliedPresets.some((value) => !presets.includes(value))) {
+    throw new RangeError("Unknown time filter; use today, week, month, year or custom");
   }
+  if (new Set(suppliedPresets).size > 1) {
+    throw new RangeError("Conflicting time and timePreset filters");
+  }
+  const timePreset = suppliedPresets[0] ?? null;
+  const { since, until } = normalizeSearchTimeRange(routeSearch.since, routeSearch.until);
+  const hasBounds = since !== null || until !== null;
 
-  const since = parseTimestampFilterValue(routeSearch.since);
-  const until = parseTimestampFilterValue(routeSearch.until);
-  if (since !== null && until !== null && since > until) {
-    return {
-      ...createEmptySearchFilters(),
-      agent,
-    };
+  // Explicit bounds are authoritative, including snapshots returned by
+  // getSearchState(). Never overwrite them with a recalculated relative range.
+  if (timePreset && timePreset !== "custom" && !hasBounds) {
+    return { agent, workspace, ...calculateTimeFilterRange(timePreset) };
+  }
+  if (timePreset === "custom" && !hasBounds) {
+    throw new RangeError("A custom time filter needs a since or until bound");
   }
 
   return {
     agent,
+    workspace,
     since,
     until,
-    timePreset: since !== null || until !== null ? SEARCH_CONFIG.TIME_FILTER_CUSTOM_VALUE : null,
+    timePreset: hasBounds ? SEARCH_CONFIG.TIME_FILTER_CUSTOM_VALUE : null,
   };
 }
 
@@ -223,6 +214,23 @@ function syncAgentFilterControl() {
   }
 
   elements.agentFilter.value = agent;
+}
+
+function syncWorkspaceFilterControl() {
+  const control = elements.workspaceFilter;
+  if (!control) {
+    return;
+  }
+  const workspace = currentFilters.workspace;
+  // A link may name a workspace absent from this export. Keep that exact
+  // selection visible and return no matches; never substitute "All".
+  if (workspace && !Array.from(control.options).some((option) => option.value === workspace)) {
+    const option = document.createElement("option");
+    option.value = workspace;
+    option.textContent = workspace;
+    control.appendChild(option);
+  }
+  control.value = workspace || "";
 }
 
 function syncTimeFilterControl() {
@@ -255,6 +263,7 @@ function syncTimeFilterControl() {
 
 function syncFilterControls() {
   syncAgentFilterControl();
+  syncWorkspaceFilterControl();
   syncTimeFilterControl();
 }
 
@@ -331,6 +340,13 @@ function renderSearchUI() {
                 </div>
 
                 <div class="filter-group">
+                    <label for="workspace-filter">Workspace</label>
+                    <select id="workspace-filter" class="filter-select" aria-label="Filter by exact workspace path">
+                        <option value="">All workspaces</option>
+                    </select>
+                </div>
+
+                <div class="filter-group">
                     <label for="time-filter">Time</label>
                     <select id="time-filter" class="filter-select">
                         <option value="">All time</option>
@@ -377,6 +393,7 @@ function cacheElements() {
   elements.searchModeToggle = document.getElementById("search-mode-toggle");
   elements.searchModeIndicator = document.getElementById("search-mode-indicator");
   elements.agentFilter = document.getElementById("agent-filter");
+  elements.workspaceFilter = document.getElementById("workspace-filter");
   elements.timeFilter = document.getElementById("time-filter");
   elements.resultsContainer = elements.container.querySelector(".search-results");
   elements.resultsList = document.getElementById("results-list");
@@ -420,6 +437,13 @@ function setupEventListeners() {
   // Agent filter
   elements.agentFilter.addEventListener("change", (e) => {
     currentFilters.agent = e.target.value || null;
+    handleSearch(elements.searchInput.value);
+  });
+
+  // Workspace changes invalidate pending work and reset the page through
+  // the same handler as query edits. No filtering of a truncated result page.
+  elements.workspaceFilter.addEventListener("change", (e) => {
+    currentFilters.workspace = e.target.value || null;
     handleSearch(elements.searchInput.value);
   });
 
@@ -546,6 +570,20 @@ async function populateFilters() {
         elements.agentFilter.appendChild(option);
       });
     }
+    // Full stored paths disambiguate identically named projects on different
+    // hosts. Render as text, not HTML, and retain an unknown route selection.
+    const known = new Set(Array.from(elements.workspaceFilter.options, (option) => option.value));
+    for (const workspace of (stats.workspaces || []).filter((path) => typeof path === "string" && path).sort()) {
+      if (known.has(workspace)) {
+        continue;
+      }
+      known.add(workspace);
+      const option = document.createElement("option");
+      option.value = workspace;
+      option.textContent = workspace;
+      elements.workspaceFilter.appendChild(option);
+    }
+    syncWorkspaceFilterControl();
   } catch (error) {
     console.error("[Search] Failed to populate filters:", error);
   }
@@ -599,7 +637,12 @@ function updateSearchModeIndicator(query) {
  * Update time filter values
  */
 function updateTimeFilter(value) {
+  // The custom option represents existing route bounds, not "All time".
+  if (value === SEARCH_CONFIG.TIME_FILTER_CUSTOM_VALUE) {
+    return;
+  }
   const nextFilters = calculateTimeFilterRange(value);
+  currentFilterError = null;
   currentFilters.since = nextFilters.since;
   currentFilters.until = nextFilters.until;
   currentFilters.timePreset = nextFilters.timePreset;
@@ -650,38 +693,24 @@ async function handleSearch(query) {
  * Filtering and ordering stay in SQL. Only the current page is retained.
  */
 function readSearchPage(page) {
-  const limit = SEARCH_CONFIG.PAGE_SIZE + 1;
-  const offset = page * SEARCH_CONFIG.PAGE_SIZE;
+  // Query/agent/mode edits must not turn a rejected route into an
+  // unrestricted search. Only a corrected route/time selection can clear it.
+  if (currentFilterError) {
+    throw new RangeError(currentFilterError);
+  }
+  const options = {
+    limit: SEARCH_CONFIG.PAGE_SIZE + 1,
+    offset: page * SEARCH_CONFIG.PAGE_SIZE,
+    agent: currentFilters.agent,
+    workspace: currentFilters.workspace,
+    since: currentFilters.since,
+    until: currentFilters.until,
+  };
   if (currentQuery) {
-    return searchConversations(currentQuery, {
-      limit,
-      offset,
-      agent: currentFilters.agent,
-      searchMode: currentSearchMode,
-      since: currentFilters.since,
-      until: currentFilters.until,
-    });
+    return searchConversations(currentQuery, { ...options, searchMode: currentSearchMode });
   }
 
-  let results;
-  if (currentFilters.agent) {
-    results = getConversationsByAgent(
-      currentFilters.agent,
-      limit,
-      currentFilters.since,
-      currentFilters.until,
-      offset,
-    );
-  } else if (currentFilters.since !== null || currentFilters.until !== null) {
-    results = getConversationsByTimeRange(
-      currentFilters.since,
-      currentFilters.until,
-      limit,
-      offset,
-    );
-  } else {
-    results = getRecentConversations(limit, offset);
-  }
+  const results = getConversations(options);
 
   return results.map((conv) => ({
     conversation_id: conv.id,
@@ -722,7 +751,11 @@ async function loadSearchPage(page, focusResults = false) {
       return;
     }
     console.error("[Search] Search error:", error);
-    showError("Search failed. Please try again.");
+    showError(
+      error instanceof SyntaxError || error instanceof RangeError
+        ? error.message
+        : "Search failed. Please try again.",
+    );
   } finally {
     if (isCurrentSearchEpoch(epoch)) {
       isSearching = false;
@@ -1155,12 +1188,36 @@ export async function setSearchRoute(routeSearch = {}, options = {}) {
     return;
   }
 
-  clearTimeout(searchTimeout);
-  currentFilters = normalizeRouteFilters(routeSearch);
-  syncFilterControls();
-
+  // Cancel old page work before validation, including the failure path.
+  invalidateSearchResults();
   const normalizedQuery = (routeSearch.query ?? routeSearch.q ?? "").toString();
   elements.searchInput.value = normalizedQuery;
+  currentQuery = normalizedQuery.trim();
+  try {
+    currentFilters = normalizeRouteFilters(routeSearch);
+    currentFilterError = null;
+  } catch (error) {
+    if (!(error instanceof RangeError)) {
+      throw error;
+    }
+    currentFilterError = error.message;
+    currentFilters = {
+      ...createEmptySearchFilters(),
+      // Correcting a bad time range must not discard the other filters.
+      agent: routeSearch.agent === undefined || routeSearch.agent === null || routeSearch.agent === ""
+        ? null
+        : String(routeSearch.agent),
+      workspace: routeSearch.workspace === undefined || routeSearch.workspace === null || routeSearch.workspace === ""
+        ? null
+        : String(routeSearch.workspace),
+      timePreset: SEARCH_CONFIG.TIME_FILTER_CUSTOM_VALUE,
+    };
+    syncFilterControls();
+    updateSearchModeIndicator(currentQuery);
+    showError(currentFilterError);
+    return;
+  }
+  syncFilterControls();
 
   if (runSearch) {
     await handleSearch(normalizedQuery);
@@ -1180,6 +1237,7 @@ export function clearSearch(options = {}) {
   invalidateSearchResults();
   currentQuery = "";
   currentFilters = createEmptySearchFilters();
+  currentFilterError = null;
   currentSearchMode = "auto";
 
   if (elements.searchInput) {
@@ -1217,6 +1275,7 @@ export function getSearchState() {
   return {
     query: currentQuery,
     filters: { ...currentFilters },
+    filterError: currentFilterError,
     searchMode: currentSearchMode,
     resultCount: currentResults.length,
     page: currentPage + 1,

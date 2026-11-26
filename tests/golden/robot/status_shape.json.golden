@@ -79,6 +79,9 @@
         "hollow": {
           "type": "boolean"
         },
+        "manifest_source": {
+          "type": "null"
+        },
         "segment_files": {
           "type": "null"
         },
@@ -177,11 +180,31 @@
         }
       }
     },
+    "source_scan": {
+      "type": "object",
+      "properties": {
+        "last_completed_at_ms": {
+          "type": "null"
+        },
+        "age_seconds": {
+          "type": "null"
+        },
+        "interval_seconds": {
+          "type": "integer"
+        },
+        "overdue": {
+          "type": "null"
+        }
+      }
+    },
     "pending": {
       "type": "object",
       "properties": {
         "sessions": {
           "type": "integer"
+        },
+        "lexical_replay": {
+          "type": "null"
         },
         "watch_active": {
           "type": "boolean"
@@ -314,10 +337,19 @@
             "controller_loadavg_low_watermark_1m": {
               "type": "number"
             },
+            "startup_page_fetch_message_bytes": {
+              "type": "integer"
+            },
+            "steady_page_fetch_message_bytes": {
+              "type": "integer"
+            },
             "runtime": {
               "type": "null"
             }
           }
+        },
+        "expected_docs_scan": {
+          "type": "null"
         }
       }
     },
@@ -606,6 +638,9 @@
         "quarantined_conversations": {
           "type": "integer"
         },
+        "deferred_conversations": {
+          "type": "integer"
+        },
         "recent_quarantined_conversations": {
           "type": "integer"
         },
@@ -742,6 +777,12 @@
             },
             "memory_available_bytes": {
               "type": "integer"
+            },
+            "host_memory_total_bytes": {
+              "type": "integer"
+            },
+            "memory_limit_source": {
+              "type": "string"
             }
           }
         },
@@ -1348,6 +1389,37 @@
         },
         "recommended_action": {
           "type": "string"
+        }
+      }
+    },
+    "raw_mirror_capture": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "capture_enabled": {
+          "type": "boolean"
+        },
+        "configuration": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string"
+            },
+            "max_bytes": {
+              "type": "integer"
+            },
+            "min_free_bytes": {
+              "type": "integer"
+            }
+          }
+        },
+        "receipt_status": {
+          "type": "string"
+        },
+        "last_run": {
+          "type": "null"
         }
       }
     },

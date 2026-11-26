@@ -175,6 +175,14 @@ fn run_swarm_observer(
         .filter(|remaining| !remaining.is_zero())
         .ok_or("live provider deadline exceeded")?;
     let executable = std::env::current_exe().map_err(|_| "CASS executable unavailable")?;
+    // Only re-execute the real `cass` binary. Under `cargo test`, current_exe() is the
+    // libtest harness, which reads `swarm <subcommand>` as test-name filters: it re-runs
+    // the swarm tests, which spawn the observer again, recursively. Each child gets its
+    // own process group, so the parent's deadline kill never reaches the grandchildren
+    // (2026-10-08 an rch worker ran ~2.5 CPU-days of these orphans in 5h).
+    if executable.file_stem().and_then(|stem| stem.to_str()) != Some("cass") {
+        return Err("CASS executable unavailable".to_string());
+    }
     let mut command = Command::new(executable);
     command.args(["swarm", subcommand]);
     for (flag, path) in paths {
@@ -206,19 +214,18 @@ const MAX_PROOF_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_PROOF_MANIFEST_ROWS: usize = 128;
 
 fn same_proof_metadata(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    if left.len() != right.len() || left.modified().ok() != right.modified().ok() {
-        return false;
-    }
+    let same_contents = left.len() == right.len() && left.modified().ok() == right.modified().ok();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (left.dev(), left.ino(), left.ctime(), left.ctime_nsec())
-            != (right.dev(), right.ino(), right.ctime(), right.ctime_nsec())
-        {
-            return false;
-        }
+        same_contents
+            && (left.dev(), left.ino(), left.ctime(), left.ctime_nsec())
+                == (right.dev(), right.ino(), right.ctime(), right.ctime_nsec())
     }
-    true
+    #[cfg(not(unix))]
+    {
+        same_contents
+    }
 }
 
 /// Read only the canonical manifest. Never follow artifact/log references or
@@ -443,14 +450,23 @@ fn live_command(
     Ok(output.stdout)
 }
 
+/// The Agent Mail project key for `repo`: its canonical working directory in
+/// the plain spelling agents register, never Windows' verbatim `\\?\C:\...`
+/// (9v9xi).
+fn mail_project_key(repo: &Path) -> Result<String, &'static str> {
+    let project = dunce::canonicalize(repo).map_err(|_| "cannot identify Mail project")?;
+    project
+        .to_str()
+        .map(str::to_owned)
+        .ok_or("Mail project is not UTF-8")
+}
+
 fn collect_live_mail(repo: &Path, started: Instant) -> Result<Value, String> {
     let endpoint = dotenvy::var("CASS_SWARM_AGENT_MAIL_URL")
         .map_err(|_| "CASS_SWARM_AGENT_MAIL_URL is not configured")?;
     let token = dotenvy::var("CASS_SWARM_AGENT_MAIL_TOKEN").ok();
-    let project = repo
-        .canonicalize()
-        .map_err(|_| "cannot identify Mail project")?;
-    let project = project.to_str().ok_or("Mail project is not UTF-8")?;
+    let project = mail_project_key(repo)?;
+    let project = project.as_str();
     let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
     crate::ensure_rustls_crypto_provider();
     let client = reqwest::blocking::Client::builder()
@@ -873,17 +889,24 @@ fn unchanged_beads_export(path: &Path, before: &fs::Metadata) -> Result<fs::Meta
     Ok(after)
 }
 
+/// br lines whose read-only JSON contract this reader has checked: `ready`
+/// returns an issue array, and `list`/`blocked` return complete
+/// `{issues, has_more: false}` pages whose rows carry string `id` and
+/// `status`. 0.7.x keeps 0.6.x's contract (verified with br 0.7.6, GH #529).
+const SUPPORTED_BEADS_LINES: [&str; 2] = ["br 0.6.", "br 0.7."];
+
 fn supported_beads_version(bytes: &[u8]) -> Result<&str, String> {
     let version = std::str::from_utf8(bytes)
         .map_err(|_| "invalid br version")?
         .trim();
-    if version
-        .strip_prefix("br 0.6.")
-        .is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit()))
-    {
+    if SUPPORTED_BEADS_LINES.iter().any(|line| {
+        version.strip_prefix(line).is_some_and(|patch| {
+            !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    }) {
         Ok(version)
     } else {
-        Err("unsupported br version; live reader supports 0.6.x".to_string())
+        Err("unsupported br version; live reader supports 0.6.x and 0.7.x".to_string())
     }
 }
 
@@ -1538,6 +1561,21 @@ mod tests {
     }
 
     #[test]
+    fn mail_project_key_is_the_plain_canonical_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let key = mail_project_key(root.path()).unwrap();
+        assert!(
+            !key.starts_with(r"\\?\"),
+            "verbatim Mail project key: {key}"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&key).unwrap(),
+            std::fs::canonicalize(root.path()).unwrap()
+        );
+        assert!(mail_project_key(&root.path().join("missing")).is_err());
+    }
+
+    #[test]
     #[ignore = "requires explicitly configured live Mail HTTP endpoint; run through RCH"]
     fn live_mail_resource_read_preserves_metadata_only_contract() {
         let repo = std::env::current_dir().unwrap();
@@ -1833,6 +1871,20 @@ mod tests {
     }
 
     #[test]
+    fn swarm_observer_never_reexecutes_a_non_cass_binary() {
+        // current_exe() is this test harness; spawning it would recurse through the
+        // swarm tests instead of running a CASS observer.
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let error = run_swarm_observer(dir.path(), "observe-evidence", &[], Instant::now())
+            .expect_err("the test harness is not the cass binary");
+        assert_eq!(error, "CASS executable unavailable");
+        assert_eq!(
+            fs::read_dir(dir.path()).expect("directory intact").count(),
+            0
+        );
+    }
+
+    #[test]
     fn live_command_refuses_an_expired_budget_before_spawning() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let started = Instant::now()
@@ -1908,8 +1960,13 @@ mod tests {
             supported_beads_version(b"br 0.6.12\n").unwrap(),
             "br 0.6.12"
         );
+        // GH #529: 0.7.x keeps the reader's JSON contract.
+        assert_eq!(supported_beads_version(b"br 0.7.6\n").unwrap(), "br 0.7.6");
         for bytes in [
-            b"br 0.7.0".as_slice(),
+            b"br 0.8.0".as_slice(),
+            b"br 0.7.".as_slice(),
+            b"br 0.7.1-dev".as_slice(),
+            b"br 1.0.0".as_slice(),
             b"br 0.6.".as_slice(),
             b"br 0.6.1-dev".as_slice(),
             b"br 0.6.future".as_slice(),

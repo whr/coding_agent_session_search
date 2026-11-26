@@ -14,7 +14,7 @@
 let sqlite3 = null;
 let db = null;
 let isInitialized = false;
-let initializationPromise = null;
+let initializationAttempt = null;
 let lifecycleGeneration = 0;
 
 // sqlite3.h's stable sqlite3_deserialize() flags. The official JS wrapper
@@ -71,22 +71,21 @@ export async function initDatabase(dbBytes) {
     throw new TypeError("Database payload must be a Uint8Array");
   }
 
-  let pending = null;
+  let attempt = null;
   try {
     checkedDatabaseAllocationSize(dbBytes.byteLength);
     if (isInitialized) {
       console.warn("[DB] Already initialized");
       return;
     }
-    if (initializationPromise) {
+    if (initializationAttempt) {
       throw new Error("Database initialization is already in progress");
     }
 
     console.log("[DB] Initializing sqlite-wasm...");
-    const generation = ++lifecycleGeneration;
-    pending = initializeDatabase(dbBytes, generation);
-    initializationPromise = pending;
-    await pending;
+    attempt = { generation: ++lifecycleGeneration, bytes: dbBytes };
+    initializationAttempt = attempt;
+    await initializeDatabase(dbBytes, attempt.generation);
   } finally {
     try {
       dbBytes.fill(0);
@@ -94,8 +93,10 @@ export async function initDatabase(dbBytes) {
       // A caller which violated the ownership contract may have detached
       // the view; never let cleanup obscure the initialization result.
     }
-    if (pending && initializationPromise === pending) {
-      initializationPromise = null;
+    // A cancelled startup can settle after its replacement was admitted.
+    // Only the attempt that owns admission may release it.
+    if (attempt && initializationAttempt === attempt) {
+      initializationAttempt = null;
     }
   }
 }
@@ -244,7 +245,7 @@ export function queryValue(sql, params = []) {
 /**
  * Execute a statement (INSERT, UPDATE, DELETE)
  * @param {string} sql - SQL statement
- * @param {Array} params - Statement parameters
+ * @param {Array} params - Query parameters
  * @returns {number} Number of affected rows
  */
 export function execute(sql, params = []) {
@@ -480,6 +481,140 @@ export class ConversationMessageSource {
     );
   }
 
+  /**
+   * Find the next/previous message containing exact, case-sensitive text.
+   * Searches stored message content, not just the mounted DOM. The starting
+   * message is exclusive; wrapping visits it last, so a sole match is reusable.
+   *
+   * Each query returns at most 128 IDs, order keys and match flags, never bodies.
+   * Keyset pages use the same NULL-first (idx, id) order as get()/indexOfId().
+   * No transcript-sized result list or body cache is built. Yield between pages
+   * so callers can cancel, change queries, navigate or lock the archive. This
+   * bounds JavaScript hydration, not the time/memory SQLite needs for one huge
+   * message. A cancelled/invalidated search rejects; it is not an empty result.
+   */
+  async findText(text, { afterMessageId = null, direction = 1, signal, onProgress } = {}) {
+    if (typeof text !== "string" || text.length === 0 || text.length > 4096 ||
+        !text.isWellFormed()) {
+      throw new TypeError("Find text must contain 1-4096 well-formed UTF-16 code units");
+    }
+    if (direction !== 1 && direction !== -1) {
+      throw new RangeError("Find direction must be 1 or -1");
+    }
+    if (afterMessageId !== null &&
+        (!Number.isSafeInteger(afterMessageId) || afterMessageId <= 0)) {
+      throw new TypeError("Find anchor must be a positive safe-integer message ID");
+    }
+    if (onProgress !== undefined && typeof onProgress !== "function") {
+      throw new TypeError("Find progress callback must be a function");
+    }
+    const checkActive = () => {
+      this.#ensureActive();
+      if (signal?.aborted) {
+        const error = new Error("Conversation find cancelled");
+        error.name = "AbortError";
+        throw error;
+      }
+    };
+    checkActive();
+    const total = this.#length;
+    let cursor = null;
+    let position = direction === 1 ? 0 : total - 1;
+    if (afterMessageId !== null) {
+      cursor = queryOne(
+        "SELECT id, idx FROM messages WHERE conversation_id = ? AND id = ?",
+        [this.#conversationId, afterMessageId],
+      );
+      if (!cursor) {
+        throw new Error("Find anchor is not in this conversation");
+      }
+      this.#validateFindRow(cursor);
+      const anchorIndex = this.indexOfId(afterMessageId);
+      if (!Number.isSafeInteger(anchorIndex) || anchorIndex < 0 || anchorIndex >= total) {
+        throw new Error("Conversation changed while locating find anchor");
+      }
+      position = anchorIndex + direction;
+    }
+
+    let checked = 0;
+    let wrapped = false;
+    while (checked < total) {
+      checkActive();
+      if (position < 0 || position >= total) {
+        wrapped = true;
+        cursor = null;
+        position = direction === 1 ? 0 : total - 1;
+      }
+      const toBoundary = direction === 1 ? total - position : position + 1;
+      const limit = Math.min(128, total - checked, toBoundary);
+      const rows = this.#findTextPage(text, cursor, direction, limit);
+      if (rows.length !== limit) {
+        throw new Error("Conversation changed while finding text");
+      }
+      for (const row of rows) {
+        this.#validateFindRow(row);
+        checked += 1;
+        if (row.matched === 1) {
+          checkActive();
+          return { messageId: row.id, index: position, wrapped, checked, total };
+        }
+        cursor = row;
+        position += direction;
+      }
+      onProgress?.({ checked, total });
+      checkActive();
+      if (checked < total) {
+        // A macrotask, not Promise.resolve(): input/lock events need to run.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    checkActive();
+    return { messageId: null, index: -1, wrapped, checked, total };
+  }
+
+  #validateFindRow(row) {
+    if (!Number.isSafeInteger(row.id) || row.id <= 0 ||
+        (row.idx !== null && !Number.isSafeInteger(row.idx))) {
+      throw new Error("Invalid message identity or order key in archive");
+    }
+  }
+
+  #findTextPage(text, cursor, direction, limit) {
+    const order = direction === 1 ? "ASC" : "DESC";
+    const compare = direction === 1 ? ">" : "<";
+    // Separate the NULL partition from tuple comparisons. SQL row comparisons
+    // with NULL are unknown, and a broad OR would lose the composite-index seek.
+    let ranges;
+    if (cursor === null) {
+      ranges = [["", [], `idx ${order}, id ${order}`]];
+    } else if (cursor.idx === null) {
+      ranges = [[` AND idx IS NULL AND id ${compare} ?`, [cursor.id], `id ${order}`]];
+      if (direction === 1) {
+        ranges.push([" AND idx IS NOT NULL", [], "idx ASC, id ASC"]);
+      }
+    } else {
+      ranges = [[
+        ` AND (idx, id) ${compare} (?, ?)`, [cursor.idx, cursor.id], `idx ${order}, id ${order}`,
+      ]];
+      if (direction === -1) {
+        ranges.push([" AND idx IS NULL", [], "id DESC"]);
+      }
+    }
+    const rows = [];
+    for (const [condition, params, sort] of ranges) {
+      if (rows.length === limit) {
+        break;
+      }
+      rows.push(...queryAll(
+        `SELECT id, idx, instr(content, ?) > 0 AS matched
+         FROM messages WHERE conversation_id = ?${condition}
+         ORDER BY ${sort} LIMIT ?`,
+        [text, this.#conversationId, ...params, limit - rows.length],
+      ));
+    }
+    return rows;
+  }
+
   // Eager traversal is reserved for short direct-rendered conversations and
   // an explicit full-conversation Copy action, never initial virtual loading.
   forEach(callback) {
@@ -595,30 +730,310 @@ function isCodeQuery(query) {
 }
 
 /**
- * Escape query for FTS5 MATCH
- * Wraps each term in double-quotes and escapes internal quotes
+ * Compile the viewer's query language to a bound FTS5 MATCH expression.
+ *
+ * Bare terms are ANDed; quotes preserve a phrase and a trailing * requests a
+ * token prefix. Uppercase AND/OR and binary NOT support grouping with
+ * parentheses (NOT > AND > OR). `a AND NOT b` is also accepted. Standalone
+ * negation has no positive FTS candidate set and is rejected, not dropped.
+ * Quote operator words to search them literally; double a quote inside a
+ * quoted phrase. Other punctuation, paths and column-looking text stay data,
+ * never raw FTS syntax. Attached call parentheses such as foo() stay literal.
+ *
+ * The byte-independent input, token and nesting limits bound parser work on
+ * pasted queries. Invalid syntax is surfaced through the UI's search error
+ * path instead of silently broadening the search or pretending there are no
+ * matches. No term is ever interpolated into SQL.
  * @param {string} query - Search query
- * @returns {string} Escaped query safe for FTS5
+ * @returns {string} Escaped, precedence-preserving expression safe for FTS5
  */
 function escapeFts5Query(query) {
-  return query
-    .split(/\s+/)
-    .filter((t) => t.length > 0)
-    .map((t) => `"${t.replace(/"/g, '""')}"`)
-    .join(" ");
+  if (typeof query !== "string") {
+    throw new TypeError("Search query must be a string");
+  }
+  if (query.length > 4096) {
+    throw new RangeError("Search query exceeds the 4096-character limit");
+  }
+
+  const tokens = [];
+  const operators = new Set(["AND", "OR", "NOT"]);
+  const whitespace = /\s/;
+  let position = 0;
+  while (position < query.length) {
+    const character = query[position];
+    if (whitespace.test(character)) {
+      position += 1;
+      continue;
+    }
+    if (tokens.length >= 128) {
+      throw new RangeError("Search query exceeds the 128-token limit");
+    }
+    if (character === "(" || character === ")") {
+      tokens.push({ kind: character });
+      position += 1;
+      continue;
+    }
+
+    let text = "";
+    let quoted = false;
+    let prefix = false;
+    if (character === '"') {
+      quoted = true;
+      position += 1;
+      let closed = false;
+      while (position < query.length) {
+        const next = query[position++];
+        if (next !== '"') {
+          text += next;
+        } else if (query[position] === '"') {
+          text += '"';
+          position += 1;
+        } else {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) {
+        throw new SyntaxError("Unterminated quoted phrase");
+      }
+      if (!text.trim()) {
+        throw new SyntaxError("Quoted search phrases must not be empty");
+      }
+      if (query[position] === "*") {
+        prefix = true;
+        position += 1;
+      }
+      if (position < query.length && !whitespace.test(query[position]) && query[position] !== ")") {
+        throw new SyntaxError("Separate a quoted phrase from the next term with a space");
+      }
+    } else {
+      let attachedDepth = 0;
+      while (position < query.length && !whitespace.test(query[position])) {
+        const next = query[position];
+        if (next === '"') {
+          // Quotes inside a bare code token are literal, as they were before
+          // phrase support; only a leading quote opens a phrase.
+          text += next;
+        } else if (next === "(") {
+          if (operators.has(text)) {
+            break;
+          }
+          attachedDepth += 1;
+          text += next;
+        } else if (next === ")") {
+          if (attachedDepth === 0) {
+            break;
+          }
+          attachedDepth -= 1;
+          text += next;
+        } else {
+          text += next;
+        }
+        position += 1;
+      }
+      if (text.endsWith("*")) {
+        prefix = true;
+        text = text.slice(0, -1);
+        if (!text || text.includes("*")) {
+          throw new SyntaxError("A prefix search needs a term followed by a single *");
+        }
+      }
+    }
+    tokens.push(
+      !quoted && !prefix && operators.has(text)
+        ? { kind: text }
+        : { kind: "term", value: `"${text.replace(/"/g, '""')}"${prefix ? "*" : ""}` },
+    );
+  }
+  if (tokens.length === 0) {
+    return "";
+  }
+
+  let cursor = 0;
+  const peek = () => tokens[cursor]?.kind;
+  // Render only necessary grouping. Wrapping each link in a long AND chain
+  // would overflow FTS5's parser stack even within our token budget.
+  const combine = (left, operator, right) => {
+    const precedence = { OR: 1, AND: 2, NOT: 3 }[operator];
+    const lhs = left.precedence < precedence ? `(${left.value})` : left.value;
+    const rhs = right.precedence < precedence ||
+      (operator === "NOT" && right.precedence === precedence)
+      ? `(${right.value})` : right.value;
+    return { value: `${lhs} ${operator} ${rhs}`, precedence };
+  };
+
+  function primary(depth) {
+    const token = tokens[cursor++];
+    if (token?.kind === "term") {
+      return { value: token.value, precedence: 4 };
+    }
+    if (token?.kind === "(") {
+      if (depth >= 16) {
+        throw new RangeError("Search groups exceed the 16-level nesting limit");
+      }
+      const expression = disjunction(depth + 1);
+      if (peek() !== ")") {
+        throw new SyntaxError("Missing closing parenthesis in search query");
+      }
+      cursor += 1;
+      return expression;
+    }
+    if (token?.kind === "NOT") {
+      throw new SyntaxError("NOT needs a positive term on its left, such as error NOT timeout");
+    }
+    throw new SyntaxError("Expected a search term or quoted phrase");
+  }
+
+  function exclusion(depth) {
+    let expression = primary(depth);
+    while (peek() === "NOT" || (peek() === "AND" && tokens[cursor + 1]?.kind === "NOT")) {
+      cursor += peek() === "AND" ? 2 : 1;
+      expression = combine(expression, "NOT", primary(depth));
+    }
+    return expression;
+  }
+
+  function conjunction(depth) {
+    let expression = exclusion(depth);
+    while (peek() === "AND" || peek() === "term" || peek() === "(") {
+      if (peek() === "AND") {
+        cursor += 1;
+      }
+      expression = combine(expression, "AND", exclusion(depth));
+    }
+    return expression;
+  }
+
+  function disjunction(depth) {
+    let expression = conjunction(depth);
+    while (peek() === "OR") {
+      cursor += 1;
+      expression = combine(expression, "OR", conjunction(depth));
+    }
+    return expression;
+  }
+
+  const expression = disjunction(0);
+  if (cursor !== tokens.length) {
+    throw new SyntaxError("Unexpected closing parenthesis in search query");
+  }
+  return expression.value;
 }
 
-function normalizeTimestampFilterValue(value) {
+function normalizeTimestampFilterValue(value, bound) {
   if (value === undefined || value === null || value === "") {
     return null;
   }
 
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric) || numeric < 0 || !Number.isSafeInteger(numeric)) {
+  const invalid = () => new RangeError(
+    `${bound} must be a non-negative integer timestamp in milliseconds or a valid YYYY-MM-DD date`,
+  );
+  let numeric;
+  if (typeof value === "number") {
+    numeric = value;
+  } else if (typeof value === "string") {
+    const text = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+      // Date.parse can normalize impossible dates (for example February 30).
+      // Check the round trip, and use UTC so links do not change across zones.
+      numeric = Date.parse(`${text}T00:00:00.000Z`);
+      if (!Number.isFinite(numeric) || new Date(numeric).toISOString().slice(0, 10) !== text) {
+        throw invalid();
+      }
+      if (bound === "until") {
+        numeric += 24 * 60 * 60 * 1000 - 1;
+      }
+    } else if (/^\d+$/.test(text)) {
+      numeric = Number(text);
+    } else {
+      throw invalid();
+    }
+  } else {
+    // Number(true), Number([]), etc. are not timestamp validation.
+    throw invalid();
+  }
+  if (!Number.isSafeInteger(numeric) || numeric < 0) {
+    throw invalid();
+  }
+  return numeric;
+}
+
+/**
+ * Validate optional, inclusive archive time bounds without silently dropping
+ * a supplied filter. Numeric strings are decimal milliseconds. Date-only
+ * strings mean the beginning of the UTC day for since, and its end for until.
+ * Shared by direct database queries and browser search routes.
+ * @returns {{since: number|null, until: number|null}}
+ */
+export function normalizeSearchTimeRange(since = null, until = null) {
+  const start = normalizeTimestampFilterValue(since, "since");
+  const end = normalizeTimestampFilterValue(until, "until");
+  if (start !== null && end !== null && start > end) {
+    throw new RangeError("since must not be later than until");
+  }
+  return { since: start, until: end };
+}
+
+/**
+ * Workspace identities are exact archive values, not local filesystem paths.
+ * Preserve case, separators, whitespace and wildcard characters. An absent or
+ * empty selector means all workspaces; malformed selectors must not widen it.
+ */
+function normalizeWorkspaceFilter(workspace) {
+  if (workspace === undefined || workspace === null || workspace === "") {
     return null;
   }
+  if (typeof workspace !== "string" || workspace.length > 4096 ||
+      workspace.includes("\0") || !workspace.isWellFormed()) {
+    throw new RangeError("Workspace must be a well-formed path of at most 4096 characters without NUL");
+  }
+  return workspace;
+}
 
-  return numeric;
+// Both text search and recent-session browsing apply the SAME intersection
+// before ordering/limiting. The fixed c alias is internal, never user input.
+function conversationScope({ agent = null, workspace = null, since = null, until = null }) {
+  const selectedWorkspace = normalizeWorkspaceFilter(workspace);
+  const bounds = normalizeSearchTimeRange(since, until);
+  const clauses = [];
+  const params = [];
+  if (agent) {
+    clauses.push("c.agent = ?");
+    params.push(agent);
+  }
+  if (selectedWorkspace !== null) {
+    clauses.push("c.workspace = ? COLLATE BINARY");
+    params.push(selectedWorkspace);
+  }
+  if (bounds.since !== null) {
+    clauses.push("c.started_at >= ?");
+    params.push(bounds.since);
+  }
+  if (bounds.until !== null) {
+    clauses.push("c.started_at <= ?");
+    params.push(bounds.until);
+  }
+  return { sql: clauses.length ? ` AND ${clauses.join(" AND ")}` : "", params };
+}
+
+/**
+ * Browse one page of conversations with intersecting agent/workspace/time
+ * filters. Uses searchConversations' filter semantics without requiring FTS
+ * text. Workspace is an exact stored path; omitted filters keep all sessions.
+ * @param {Object} options - limit (0-1000), offset, agent, workspace, since, until
+ * @returns {Array<Object>} Recent conversation metadata, never message bodies
+ */
+export function getConversations(options = {}) {
+  const { limit = 50, offset = 0 } = options;
+  validatePagination(limit, offset);
+  const scope = conversationScope(options);
+  return queryAll(
+    `SELECT c.id, c.agent, c.workspace, c.title, c.source_path,
+            c.started_at, c.ended_at, c.message_count
+     FROM conversations c WHERE 1 = 1${scope.sql}
+     ORDER BY c.started_at DESC, c.id DESC LIMIT ? OFFSET ?`,
+    [...scope.params, limit, offset],
+  );
 }
 
 /**
@@ -632,9 +1047,10 @@ function normalizeTimestampFilterValue(value) {
  * @param {number} [options.limit=50] - Maximum results (0-1000)
  * @param {number} [options.offset=0] - Result offset for pagination
  * @param {string|null} [options.agent=null] - Filter by agent name
+ * @param {string|null} [options.workspace=null] - Exact stored workspace path
  * @param {SearchMode} [options.searchMode='auto'] - Search mode: 'auto', 'prose', or 'code'
- * @param {number|string|null} [options.since=null] - Earliest conversation start timestamp (ms)
- * @param {number|string|null} [options.until=null] - Latest conversation start timestamp (ms)
+ * @param {number|string|null} [options.since=null] - Earliest conversation start timestamp (ms or YYYY-MM-DD)
+ * @param {number|string|null} [options.until=null] - Latest conversation start timestamp (ms or YYYY-MM-DD)
  * @returns {Array<Object>} Search results
  */
 export function searchConversations(query, options = {}) {
@@ -642,13 +1058,15 @@ export function searchConversations(query, options = {}) {
     limit = 50,
     offset = 0,
     agent = null,
+    workspace = null,
     searchMode = "auto",
     since = null,
     until = null,
   } = options;
   validatePagination(limit, offset);
+  const scope = conversationScope({ agent, workspace, since, until });
 
-  // Escape query for FTS5
+  // Parse and escape the query before preparing any database statement.
   const escapedQuery = escapeFts5Query(query);
   if (!escapedQuery) {
     return [];
@@ -682,24 +1100,8 @@ export function searchConversations(query, options = {}) {
         WHERE ${ftsTable} MATCH ?
     `;
 
-  const params = [escapedQuery];
-
-  if (agent) {
-    sql += " AND c.agent = ?";
-    params.push(agent);
-  }
-
-  const sinceTimestamp = normalizeTimestampFilterValue(since);
-  if (sinceTimestamp !== null) {
-    sql += " AND c.started_at >= ?";
-    params.push(sinceTimestamp);
-  }
-
-  const untilTimestamp = normalizeTimestampFilterValue(until);
-  if (untilTimestamp !== null) {
-    sql += " AND c.started_at <= ?";
-    params.push(untilTimestamp);
-  }
+  sql += scope.sql;
+  const params = [escapedQuery, ...scope.params];
 
   sql += `
         ORDER BY score, m.id ASC
@@ -715,13 +1117,14 @@ export function searchConversations(query, options = {}) {
  * Get conversations by agent
  * @param {string} agent - Agent name
  * @param {number} limit - Maximum results
- * @param {number|string|null} since - Earliest conversation start timestamp (ms)
- * @param {number|string|null} until - Latest conversation start timestamp (ms)
+ * @param {number|string|null} since - Earliest conversation start timestamp (ms or YYYY-MM-DD)
+ * @param {number|string|null} until - Latest conversation start timestamp (ms or YYYY-MM-DD)
  * @param {number} offset - Number of matching conversations to skip
  * @returns {Array<Object>} Conversation objects
  */
 export function getConversationsByAgent(agent, limit = 50, since = null, until = null, offset = 0) {
   validatePagination(limit, offset);
+  const { since: sinceTimestamp, until: untilTimestamp } = normalizeSearchTimeRange(since, until);
   let sql = `
         SELECT id, agent, workspace, title, source_path, started_at, message_count
         FROM conversations
@@ -729,13 +1132,11 @@ export function getConversationsByAgent(agent, limit = 50, since = null, until =
     `;
   const params = [agent];
 
-  const sinceTimestamp = normalizeTimestampFilterValue(since);
   if (sinceTimestamp !== null) {
     sql += " AND started_at >= ?";
     params.push(sinceTimestamp);
   }
 
-  const untilTimestamp = normalizeTimestampFilterValue(until);
   if (untilTimestamp !== null) {
     sql += " AND started_at <= ?";
     params.push(untilTimestamp);
@@ -773,25 +1174,24 @@ export function getConversationsByWorkspace(workspace, limit = 50, offset = 0) {
 
 /**
  * Get conversations by time range (either bound may be omitted)
- * @param {number|string|null} since - Start timestamp (ms)
+ * @param {number|string|null} since - Start timestamp (ms or YYYY-MM-DD)
  * @param {number} limit - Maximum results (0-1000)
  * @param {number} offset - Number of matching conversations to skip
  * @returns {Array<Object>} Conversation objects
  */
 export function getConversationsByTimeRange(since, until, limit = 50, offset = 0) {
   validatePagination(limit, offset);
+  const { since: sinceTimestamp, until: untilTimestamp } = normalizeSearchTimeRange(since, until);
   let sql = `
         SELECT id, agent, workspace, title, source_path, started_at, message_count
         FROM conversations
         WHERE 1 = 1
     `;
   const params = [];
-  const sinceTimestamp = normalizeTimestampFilterValue(since);
   if (sinceTimestamp !== null) {
     sql += " AND started_at >= ?";
     params.push(sinceTimestamp);
   }
-  const untilTimestamp = normalizeTimestampFilterValue(until);
   if (untilTimestamp !== null) {
     sql += " AND started_at <= ?";
     params.push(untilTimestamp);
@@ -845,6 +1245,17 @@ export function checkMemoryPressure() {
  */
 export function closeDatabase() {
   lifecycleGeneration += 1;
+  // Retire admission synchronously: a pending WASM startup belongs to the old
+  // generation and must neither retain plaintext nor block a fresh unlock.
+  const cancelledAttempt = initializationAttempt;
+  initializationAttempt = null;
+  if (cancelledAttempt) {
+    try {
+      cancelledAttempt.bytes.fill(0);
+    } catch {
+      // A detached view is already inaccessible; continue revoking authority.
+    }
+  }
   if (db) {
     try {
       db.close();
@@ -888,9 +1299,11 @@ export default {
   getExportMeta,
   getStatistics,
   getRecentConversations,
+  getConversations,
   getConversation,
   getConversationMessages,
   searchConversations,
+  normalizeSearchTimeRange,
   detectSearchMode,
   getConversationsByAgent,
   getConversationsByWorkspace,

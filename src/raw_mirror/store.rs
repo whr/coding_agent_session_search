@@ -1,13 +1,14 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RAW_MIRROR_SCHEMA_VERSION: u32 = 1;
 const RAW_MIRROR_ROOT_DIR: &str = "raw-mirror";
@@ -19,6 +20,7 @@ const RAW_MIRROR_MANIFEST_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const RAW_MIRROR_CHUNK_SIZE_BYTES: usize = 4 * 1024 * 1024;
 const RAW_MIRROR_CHUNK_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const RAW_MIRROR_FIXED_CHUNKS_KIND: &str = "fixed_chunks_v1";
+const RAW_MIRROR_FIXED_CHUNKS_V2_KIND: &str = "fixed_chunks_v2";
 const RAW_MIRROR_BLOB_CACHE_MAX_ENTRIES: usize = 16_384;
 const RAW_MIRROR_MUTATION_LOCK_FILE: &str = ".mutation.lock";
 
@@ -26,7 +28,164 @@ static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 static BLOB_CAPTURE_CACHE: OnceLock<
     Mutex<HashMap<RawMirrorBlobSourceKey, CachedRawMirrorBlobRecord>>,
 > = OnceLock::new();
-static MANIFEST_UPDATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Clone)]
+struct RawMirrorIoObserver {
+    on_progress: Arc<dyn Fn() + Send + Sync>,
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+thread_local! {
+    static RAW_MIRROR_IO_OBSERVER: RefCell<Option<RawMirrorIoObserver>> = const { RefCell::new(None) };
+}
+
+/// The observer belongs to the thread doing the I/O, including connector
+/// producer threads. Dropping a nested scope restores the previous observer.
+pub(crate) struct RawMirrorIoScope {
+    previous: Option<RawMirrorIoObserver>,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for RawMirrorIoScope {
+    fn drop(&mut self) {
+        RAW_MIRROR_IO_OBSERVER.with(|observer| {
+            *observer.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+pub(crate) fn observe_raw_mirror_io(
+    on_progress: Arc<dyn Fn() + Send + Sync>,
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> RawMirrorIoScope {
+    let previous = RAW_MIRROR_IO_OBSERVER.with(|observer| {
+        observer.replace(Some(RawMirrorIoObserver {
+            on_progress,
+            is_cancelled,
+        }))
+    });
+    RawMirrorIoScope {
+        previous,
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+struct RawMirrorActiveIo {
+    operation: &'static str,
+    path: PathBuf,
+    started: Instant,
+}
+
+static RAW_MIRROR_IO_NONCE: AtomicU64 = AtomicU64::new(0);
+static RAW_MIRROR_ACTIVE_IO: OnceLock<Mutex<BTreeMap<u64, RawMirrorActiveIo>>> = OnceLock::new();
+
+struct RawMirrorActiveIoGuard(u64);
+
+impl Drop for RawMirrorActiveIoGuard {
+    fn drop(&mut self) {
+        if let Some(active) = RAW_MIRROR_ACTIVE_IO.get() {
+            active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+}
+
+/// This snapshot performs no filesystem I/O and never waits for a filesystem
+/// operation or its lock. In particular it can name an lstat that has not
+/// returned on macOS, even in a stripped release binary (GH #538).
+pub(crate) fn raw_mirror_io_snapshot() -> Value {
+    let Some(active) = RAW_MIRROR_ACTIVE_IO.get() else {
+        return json!([]);
+    };
+    let active = active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Value::Array(
+        active
+            .values()
+            .map(|entry| {
+                json!({
+                    "operation": entry.operation,
+                    "path": entry.path.to_string_lossy(),
+                    "elapsed_ms": entry.started.elapsed().as_millis() as u64,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn raw_mirror_checkpoint() -> std::io::Result<()> {
+    let cancelled = RAW_MIRROR_IO_OBSERVER.with(|observer| {
+        observer
+            .borrow()
+            .as_ref()
+            .is_some_and(|observer| (observer.is_cancelled)())
+    });
+    if cancelled {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "raw-mirror operation cancelled",
+        ));
+    }
+    Ok(())
+}
+
+fn raw_mirror_record_progress() {
+    let observer = RAW_MIRROR_IO_OBSERVER.with(|observer| observer.borrow().clone());
+    if let Some(observer) = observer {
+        (observer.on_progress)();
+    }
+}
+
+pub(super) fn raw_mirror_io<T>(
+    operation: &'static str,
+    path: &Path,
+    perform: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    raw_mirror_checkpoint()?;
+    raw_mirror_tracked_io(operation, path, perform)
+}
+
+/// Attribute an operation without introducing a cancellation boundary. In
+/// particular, publication's durability steps and staging cleanup must still
+/// finish when cancellation arrives after a link/rename. Cancellable work uses
+/// `raw_mirror_io`; both paths report progress only after the operation returns.
+fn raw_mirror_tracked_io<T>(
+    operation: &'static str,
+    path: &Path,
+    perform: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let observed = RAW_MIRROR_IO_OBSERVER.with(|observer| observer.borrow().is_some());
+    // The before-operation trace is useful even outside an index run. No
+    // timer manufactures liveness while a syscall or lock is still blocked.
+    tracing::trace!(operation, path = %path.display(), "raw-mirror filesystem operation");
+    let guard = observed.then(|| {
+        let id = RAW_MIRROR_IO_NONCE.fetch_add(1, Ordering::Relaxed);
+        RAW_MIRROR_ACTIVE_IO
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                RawMirrorActiveIo {
+                    operation,
+                    path: path.to_path_buf(),
+                    started: Instant::now(),
+                },
+            );
+        RawMirrorActiveIoGuard(id)
+    });
+    let result = perform();
+    drop(guard);
+    raw_mirror_record_progress();
+    result
+}
+
+fn raw_mirror_symlink_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    raw_mirror_io("symlink_metadata", path, || fs::symlink_metadata(path))
+}
 
 #[derive(Debug)]
 struct RawMirrorFileLockGuard {
@@ -259,6 +418,9 @@ pub struct RawMirrorPruneOptions {
     pub providers: Vec<String>,
     pub source_path: Option<String>,
     pub keep_tags: Vec<String>,
+    /// Retire every capture of a source file except its newest N. Those N
+    /// are also out of reach of the age and size rules.
+    pub keep_latest: Option<usize>,
     pub safety_hold_down_ms: i64,
     pub apply: bool,
 }
@@ -281,13 +443,19 @@ pub struct RawMirrorPruneReport {
     pub orphan_blob_bytes: u64,
     pub safety_hold_down_ms: i64,
     pub keep_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_latest: Option<usize>,
     pub pinned_manifest_count: u64,
     pub pinned_blob_count: u64,
     pub planned_manifest_count: u64,
     pub planned_blob_count: u64,
     pub planned_reclaim_bytes: u64,
+    /// `tmp/capture.*` staging left by captures that were killed or failed
+    /// before publishing; reclaimed only by an unscoped prune.
+    pub planned_staging_count: u64,
     pub applied_manifest_count: u64,
     pub applied_blob_count: u64,
+    pub applied_staging_count: u64,
     pub applied_reclaim_bytes: u64,
     pub audit_log_path: Option<String>,
     /// Preview details omitted from `entries`; aggregate counts still cover the full plan.
@@ -319,6 +487,9 @@ struct RawMirrorPruneManifest {
     blob_references: Vec<RawMirrorChunkRef>,
     captured_at_ms: i64,
     provider: String,
+    source_id: String,
+    origin_kind: String,
+    origin_host: Option<String>,
     original_path: String,
     db_links: Vec<RawMirrorDbLink>,
 }
@@ -350,6 +521,9 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
             glob::Pattern::new(pattern).context("invalid raw-mirror prune source-path glob")
         })
         .transpose()?;
+    if options.keep_latest == Some(0) {
+        anyhow::bail!("raw-mirror prune keep-latest must keep at least one capture per source");
+    }
     let scoped = !providers.is_empty() || source_pattern.is_some();
     let matches_scope = |manifest: &RawMirrorPruneManifest| {
         (providers.is_empty() || providers.contains(&manifest.provider))
@@ -378,13 +552,16 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
         orphan_blob_bytes: 0,
         safety_hold_down_ms: options.safety_hold_down_ms,
         keep_tags: options.keep_tags.clone(),
+        keep_latest: options.keep_latest,
         pinned_manifest_count: 0,
         pinned_blob_count: 0,
         planned_manifest_count: 0,
         planned_blob_count: 0,
         planned_reclaim_bytes: 0,
+        planned_staging_count: 0,
         applied_manifest_count: 0,
         applied_blob_count: 0,
+        applied_staging_count: 0,
         applied_reclaim_bytes: 0,
         audit_log_path: None,
         omitted_entry_count: 0,
@@ -489,6 +666,35 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
             .filter(|manifest| !matches_scope(manifest))
             .map(|manifest| manifest.manifest_id.clone()),
     );
+    // The newest N captures of each source file are kept whatever the age
+    // and size rules select, so a timer-driven prune can never retire the
+    // only copy of a session whose provider has since deleted it (#522). A
+    // source file is the same exact identity automatic retention uses:
+    // provider, source, origin kind and host, and original path. `manifests`
+    // is sorted oldest first, so walking it backwards meets each source's
+    // newest captures first.
+    let mut beyond_latest = Vec::new();
+    if let Some(keep_latest) = options.keep_latest {
+        type SourceIdentity<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, &'a str);
+        let mut kept_per_source: HashMap<SourceIdentity<'_>, usize> = HashMap::new();
+        for manifest in manifests.iter().rev() {
+            let kept = kept_per_source
+                .entry((
+                    manifest.provider.as_str(),
+                    manifest.source_id.as_str(),
+                    manifest.origin_kind.as_str(),
+                    manifest.origin_host.as_deref(),
+                    manifest.original_path.as_str(),
+                ))
+                .or_default();
+            if *kept < keep_latest {
+                *kept += 1;
+                pinned_manifests.insert(manifest.manifest_id.clone());
+            } else {
+                beyond_latest.push(manifest.manifest_id.clone());
+            }
+        }
+    }
     let budget_bytes = if scoped {
         let scope_blobs = manifests
             .iter()
@@ -560,6 +766,20 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
                     format!("unreferenced blob modified_at_ms <= {cutoff_ms}"),
                 );
             }
+        }
+    }
+
+    if let Some(keep_latest) = options.keep_latest {
+        for manifest_id in beyond_latest {
+            if pinned_manifests.contains(&manifest_id) {
+                continue;
+            }
+            manifest_reasons
+                .entry(manifest_id.clone())
+                .or_insert_with(|| {
+                    format!("superseded by the newest {keep_latest} captures of its source file")
+                });
+            selected_manifests.insert(manifest_id);
         }
     }
 
@@ -718,6 +938,37 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
         });
     }
 
+    // Every capture creates its staging dir after taking the mutation lock this
+    // prune holds, and keeps the lock until it publishes or fails, so a staging
+    // dir seen here belongs to a capture that was killed (GH #523). A staging
+    // dir cannot be attributed to a provider or source path, so only an
+    // unscoped prune reclaims it.
+    if !scoped {
+        let staging_cutoff_ms = now.saturating_sub(ABANDONED_STAGING_MIN_AGE_MS);
+        for staging in collect_capture_staging_dirs(&root)? {
+            if staging.contains_symlink || staging.newest_modified_ms > staging_cutoff_ms {
+                continue;
+            }
+            report.planned_staging_count += 1;
+            report.planned_reclaim_bytes = report
+                .planned_reclaim_bytes
+                .saturating_add(staging.size_bytes);
+            if !options.apply && entries.len() == PRUNE_PREVIEW_ENTRY_LIMIT {
+                report.omitted_entry_count += 1;
+                continue;
+            }
+            entries.push(RawMirrorPruneEntry {
+                kind: "staging".to_string(),
+                path: staging.relative_path,
+                blob_blake3: None,
+                manifest_blake3: None,
+                size_bytes: staging.size_bytes,
+                reason: "capture staging abandoned by a killed capture (no capture holds the raw-mirror lock; untouched for 1 h)".to_string(),
+                applied: false,
+            });
+        }
+    }
+
     report.entries = entries;
     if options.apply {
         // A destructive apply is authority-bearing. Re-read every selected
@@ -729,6 +980,19 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
         for manifest_id in &selected_manifest_ids {
             let manifest = read_validated_raw_mirror_manifest(&root, manifest_id)
                 .with_context(|| format!("preflight selected raw mirror manifest {manifest_id}"))?;
+            if manifest
+                .content_storage
+                .as_ref()
+                .is_some_and(|storage| storage.kind == RAW_MIRROR_FIXED_CHUNKS_V2_KIND)
+            {
+                // A matching compressed-blob hash does not prove that its
+                // frame can reconstruct the source. Refuse before erasing
+                // any pointer when decoding or logical authentication fails.
+                stream_verified_raw_mirror_content(&root, &manifest, |_| Ok(()))?;
+                for reference in raw_mirror_manifest_blob_references(&manifest)? {
+                    verified_blob_paths.insert(reference.blob_relative_path);
+                }
+            }
             for reference in raw_mirror_manifest_blob_references(&manifest)? {
                 if verified_blob_paths.insert(reference.blob_relative_path.clone()) {
                     verify_existing_blob_reference(&root, &reference).with_context(|| {
@@ -753,14 +1017,21 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
                     blob_relative_path: physical.relative_path.clone(),
                     blob_blake3: physical.blob_blake3.clone(),
                     blob_size_bytes: physical.size_bytes,
+                    encoding: None,
+                    content_blake3: None,
+                    content_size_bytes: None,
                 },
             )
             .with_context(|| format!("preflight selected raw mirror blob {}", entry.path))?;
         }
         for entry in &report.entries {
             let path = root.join(&entry.path);
-            validate_prune_target_file(&root, &path)
-                .with_context(|| format!("preflight raw mirror prune target {}", path.display()))?;
+            if entry.kind == "staging" {
+                validate_prune_target_staging(&root, &path)
+            } else {
+                validate_prune_target_file(&root, &path)
+            }
+            .with_context(|| format!("preflight raw mirror prune target {}", path.display()))?;
         }
 
         // Record and fsync the exact authority-bearing plan before removing
@@ -768,6 +1039,7 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
         // fails, the audit still contains a durable intent record for every
         // target that may have been touched.
         if !report.entries.is_empty() {
+            policy::note_mutation(&root)?;
             let (audit_path, mut audit_file) = open_prune_audit_log(&root)?;
             report.audit_log_path = Some(audit_path.display().to_string());
             apply_prune_entries(&root, &mut report, &audit_path, &mut audit_file)?;
@@ -785,6 +1057,7 @@ fn apply_prune_entries(
     audit_path: &Path,
     audit_file: &mut File,
 ) -> Result<()> {
+    policy::forget_measured_usage(root);
     append_prune_audit_records(audit_file, audit_path, &report.entries, "intent")?;
     for entry in &mut report.entries {
         let path = root.join(&entry.path);
@@ -796,6 +1069,8 @@ fn apply_prune_entries(
                 report.applied_manifest_count = report.applied_manifest_count.saturating_add(1);
             } else if entry.kind == "blob" {
                 report.applied_blob_count = report.applied_blob_count.saturating_add(1);
+            } else if entry.kind == "staging" {
+                report.applied_staging_count = report.applied_staging_count.saturating_add(1);
             }
             report.applied_reclaim_bytes = report
                 .applied_reclaim_bytes
@@ -815,7 +1090,7 @@ fn apply_prune_entries(
 
 fn collect_prune_manifests(root: &Path) -> Result<Vec<RawMirrorPruneManifest>> {
     let manifests_dir = root.join("manifests");
-    let metadata = match fs::symlink_metadata(&manifests_dir) {
+    let metadata = match raw_mirror_symlink_metadata(&manifests_dir) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err).with_context(|| format!("stat {}", manifests_dir.display())),
@@ -828,15 +1103,16 @@ fn collect_prune_manifests(root: &Path) -> Result<Vec<RawMirrorPruneManifest>> {
     }
 
     let mut manifests = Vec::new();
-    for entry in
-        fs::read_dir(&manifests_dir).with_context(|| format!("read {}", manifests_dir.display()))?
-    {
-        let entry = entry?;
+    let mut entries = raw_mirror_io("read_dir", &manifests_dir, || fs::read_dir(&manifests_dir))
+        .with_context(|| format!("read {}", manifests_dir.display()))?;
+    while let Some(entry) = raw_mirror_io("read_dir_next", &manifests_dir, || {
+        entries.next().transpose()
+    })? {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let manifest_metadata = fs::symlink_metadata(&path)
+        let manifest_metadata = raw_mirror_symlink_metadata(&path)
             .with_context(|| format!("stat raw mirror manifest {}", path.display()))?;
         if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
             anyhow::bail!(
@@ -882,6 +1158,9 @@ fn collect_prune_manifests(root: &Path) -> Result<Vec<RawMirrorPruneManifest>> {
             blob_references,
             captured_at_ms: parsed_manifest.captured_at_ms,
             provider: parsed_manifest.provider,
+            source_id: parsed_manifest.source_id,
+            origin_kind: parsed_manifest.origin_kind,
+            origin_host: parsed_manifest.origin_host,
             original_path: parsed_manifest.original_path,
             db_links: parsed_manifest.db_links,
         });
@@ -1003,7 +1282,7 @@ fn load_keep_tag_conversation_ids(
 
 fn collect_raw_mirror_physical_blobs(root: &Path) -> Result<Vec<RawMirrorPhysicalBlob>> {
     let blobs_root = root.join("blobs").join(RAW_MIRROR_HASH_ALGORITHM);
-    let metadata = match fs::symlink_metadata(&blobs_root) {
+    let metadata = match raw_mirror_symlink_metadata(&blobs_root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
@@ -1021,12 +1300,13 @@ fn collect_raw_mirror_physical_blobs(root: &Path) -> Result<Vec<RawMirrorPhysica
     let mut stack = vec![blobs_root];
     let mut blobs = Vec::new();
     while let Some(directory) = stack.pop() {
-        for entry in fs::read_dir(&directory)
-            .with_context(|| format!("read raw mirror blob directory {}", directory.display()))?
+        let mut entries = raw_mirror_io("read_dir", &directory, || fs::read_dir(&directory))
+            .with_context(|| format!("read raw mirror blob directory {}", directory.display()))?;
+        while let Some(entry) =
+            raw_mirror_io("read_dir_next", &directory, || entries.next().transpose())?
         {
-            let entry = entry?;
             let path = entry.path();
-            let metadata = fs::symlink_metadata(&path).with_context(|| {
+            let metadata = raw_mirror_symlink_metadata(&path).with_context(|| {
                 format!("stat raw mirror blob inventory path {}", path.display())
             })?;
             if metadata.file_type().is_symlink() {
@@ -1092,7 +1372,7 @@ fn validate_prune_target_file(root: &Path, path: &Path) -> Result<bool> {
             path.display()
         );
     }
-    let metadata = match fs::symlink_metadata(path) {
+    let metadata = match raw_mirror_symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
@@ -1108,10 +1388,13 @@ fn validate_prune_target_file(root: &Path, path: &Path) -> Result<bool> {
 
 fn remove_prune_entry_file(root: &Path, entry: &RawMirrorPruneEntry) -> Result<bool> {
     let path = root.join(&entry.path);
+    if entry.kind == "staging" {
+        return remove_abandoned_capture_staging(root, &path, entry.size_bytes);
+    }
     if !validate_prune_target_file(root, &path)? {
         return Ok(false);
     }
-    let metadata = fs::symlink_metadata(&path)
+    let metadata = raw_mirror_symlink_metadata(&path)
         .with_context(|| format!("restat raw mirror prune target {}", path.display()))?;
     if metadata.len() != entry.size_bytes {
         return Err(anyhow!(
@@ -1136,6 +1419,9 @@ fn remove_prune_entry_file(root: &Path, entry: &RawMirrorPruneEntry) -> Result<b
                     blob_relative_path: entry.path.clone(),
                     blob_blake3: expected_blake3.to_string(),
                     blob_size_bytes: entry.size_bytes,
+                    encoding: None,
+                    content_blake3: None,
+                    content_size_bytes: None,
                 },
             )
             .with_context(|| {
@@ -1182,8 +1468,143 @@ fn remove_prune_entry_file(root: &Path, entry: &RawMirrorPruneEntry) -> Result<b
         }
     }
 
-    fs::remove_file(&path).with_context(|| format!("remove raw mirror file {}", path.display()))?;
+    raw_mirror_tracked_io("remove_pruned_file", &path, || fs::remove_file(&path))
+        .with_context(|| format!("remove raw mirror file {}", path.display()))?;
     sync_parent_unconditionally(&path)?;
+    Ok(true)
+}
+
+/// Capture staging untouched for this long is reclaimed by an unscoped prune.
+/// The mutation lock already proves no capture owns it; the age is a margin.
+const ABANDONED_STAGING_MIN_AGE_MS: i64 = 60 * 60 * 1000;
+
+struct CaptureStagingDir {
+    relative_path: String,
+    size_bytes: u64,
+    newest_modified_ms: i64,
+    contains_symlink: bool,
+}
+
+/// `capture.<pid>.<nanos>.<nonce>`, the name `unique_capture_temp_dir` gives.
+fn is_capture_staging_name(name: &str) -> bool {
+    let parts = name.split('.').collect::<Vec<_>>();
+    parts.len() == 4
+        && parts[0] == "capture"
+        && parts[1..]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn collect_capture_staging_dirs(root: &Path) -> Result<Vec<CaptureStagingDir>> {
+    let tmp = root.join("tmp");
+    let metadata = match fs::symlink_metadata(&tmp) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("stat {}", tmp.display())),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        anyhow::bail!(
+            "refusing to prune invalid raw mirror staging directory {}",
+            tmp.display()
+        );
+    }
+    let mut staging = Vec::new();
+    for entry in fs::read_dir(&tmp).with_context(|| format!("read {}", tmp.display()))? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if !is_capture_staging_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata =
+            fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        let (size_bytes, newest_modified_ms, contains_symlink) = measure_capture_staging(&path)?;
+        staging.push(CaptureStagingDir {
+            relative_path: format!("tmp/{name}"),
+            size_bytes,
+            newest_modified_ms,
+            contains_symlink,
+        });
+    }
+    staging.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    Ok(staging)
+}
+
+/// File bytes below `path`, the newest mtime of it or anything in it (an
+/// unknown mtime counts as now), and whether a symlink appears below it.
+fn measure_capture_staging(path: &Path) -> Result<(u64, i64, bool)> {
+    let mut size_bytes = 0_u64;
+    let mut newest_modified_ms = i64::MIN;
+    let mut contains_symlink = false;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let metadata = fs::symlink_metadata(&current)
+            .with_context(|| format!("stat {}", current.display()))?;
+        let modified_ms = metadata
+            .modified()
+            .ok()
+            .and_then(system_time_to_ms)
+            .unwrap_or(i64::MAX);
+        newest_modified_ms = newest_modified_ms.max(modified_ms);
+        if metadata.file_type().is_symlink() {
+            contains_symlink = true;
+        } else if metadata.is_dir() {
+            for entry in
+                fs::read_dir(&current).with_context(|| format!("read {}", current.display()))?
+            {
+                pending.push(entry?.path());
+            }
+        } else {
+            size_bytes = size_bytes.saturating_add(metadata.len());
+        }
+    }
+    Ok((size_bytes, newest_modified_ms, contains_symlink))
+}
+
+fn validate_prune_target_staging(root: &Path, path: &Path) -> Result<bool> {
+    if raw_mirror_path_has_symlink_below_root(root, path) {
+        anyhow::bail!(
+            "refusing to prune raw mirror path with a symlinked ancestor {}",
+            path.display()
+        );
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        anyhow::bail!(
+            "refusing to prune non-directory raw mirror capture staging {}",
+            path.display()
+        );
+    }
+    Ok(true)
+}
+
+fn remove_abandoned_capture_staging(
+    root: &Path,
+    path: &Path,
+    expected_size_bytes: u64,
+) -> Result<bool> {
+    if !validate_prune_target_staging(root, path)? {
+        return Ok(false);
+    }
+    let (size_bytes, _, contains_symlink) = measure_capture_staging(path)?;
+    if contains_symlink || size_bytes != expected_size_bytes {
+        return Err(anyhow!(
+            "raw mirror capture staging {} changed after preflight: observed {size_bytes} bytes, expected {expected_size_bytes}",
+            path.display()
+        ));
+    }
+    fs::remove_dir_all(path)
+        .with_context(|| format!("remove raw mirror capture staging {}", path.display()))?;
+    sync_parent_unconditionally(path)?;
     Ok(true)
 }
 
@@ -1194,16 +1615,20 @@ fn open_prune_audit_log(root: &Path) -> Result<(PathBuf, File)> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     configure_lock_open_options(&mut options);
-    let file = options
-        .open(&audit_path)
-        .with_context(|| format!("open raw mirror prune audit {}", audit_path.display()))?;
-    let opened_metadata = file.metadata().with_context(|| {
-        format!(
-            "stat opened raw mirror prune audit {}",
-            audit_path.display()
-        )
-    })?;
-    let path_metadata = fs::symlink_metadata(&audit_path)
+    let file = raw_mirror_io("open_prune_audit", &audit_path, || {
+        options.open(&audit_path)
+    })
+    .with_context(|| format!("open raw mirror prune audit {}", audit_path.display()))?;
+    let opened_metadata =
+        raw_mirror_tracked_io("fstat_prune_audit", &audit_path, || file.metadata()).with_context(
+            || {
+                format!(
+                    "stat opened raw mirror prune audit {}",
+                    audit_path.display()
+                )
+            },
+        )?;
+    let path_metadata = raw_mirror_symlink_metadata(&audit_path)
         .with_context(|| format!("restat raw mirror prune audit {}", audit_path.display()))?;
     if path_metadata.file_type().is_symlink()
         || !path_metadata.is_file()
@@ -1239,19 +1664,21 @@ fn append_prune_audit_records(
             "reason": entry.reason,
             "applied": entry.applied,
         });
-        writeln!(file, "{record}")
-            .with_context(|| format!("write raw mirror prune audit {}", audit_path.display()))?;
+        raw_mirror_tracked_io("write_prune_audit", audit_path, || {
+            writeln!(file, "{record}")
+        })
+        .with_context(|| format!("write raw mirror prune audit {}", audit_path.display()))?;
     }
     // Unlike optional capture durability, this journal authorizes deletion.
     // Never advance past an intent/result whose sync failed or was disabled.
-    file.sync_all()
+    raw_mirror_tracked_io("sync_prune_audit", audit_path, || file.sync_all())
         .with_context(|| format!("sync raw mirror prune audit {}", audit_path.display()))?;
     sync_parent_unconditionally(audit_path)?;
     Ok(())
 }
 
 fn ensure_prune_audit_log_appendable(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
+    match raw_mirror_symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             anyhow::bail!(
                 "refusing to append raw mirror prune audit through symlink {}",
@@ -1283,7 +1710,7 @@ fn acquire_raw_mirror_mutation_lock(root: &Path) -> Result<RawMirrorFileLockGuar
             lock_path.display()
         ));
     }
-    match fs::symlink_metadata(&lock_path) {
+    match raw_mirror_symlink_metadata(&lock_path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             return Err(anyhow!(
                 "raw mirror mutation lock path {} is not a regular file",
@@ -1301,7 +1728,10 @@ fn acquire_raw_mirror_mutation_lock(root: &Path) -> Result<RawMirrorFileLockGuar
     // bet45: first use of a mirror may acquire the mutation lock before the
     // root has ever been created; the root was just verified symlink-free
     // (or nonexistent) above, so creating it here is safe.
-    fs::create_dir_all(root).with_context(|| {
+    raw_mirror_tracked_io("create_mutation_lock_parent", root, || {
+        fs::create_dir_all(root)
+    })
+    .with_context(|| {
         format!(
             "create raw mirror root for mutation lock {}",
             root.display()
@@ -1311,19 +1741,36 @@ fn acquire_raw_mirror_mutation_lock(root: &Path) -> Result<RawMirrorFileLockGuar
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     configure_lock_open_options(&mut options);
-    let file = options
-        .open(&lock_path)
-        .with_context(|| format!("open raw mirror mutation lock {}", lock_path.display()))?;
-    file.lock()
-        .with_context(|| format!("acquire raw mirror mutation lock {}", lock_path.display()))?;
+    let file = raw_mirror_io("open_mutation_lock", &lock_path, || {
+        options.open(&lock_path)
+    })
+    .with_context(|| format!("open raw mirror mutation lock {}", lock_path.display()))?;
+    raw_mirror_io("acquire_mutation_lock", &lock_path, || {
+        loop {
+            raw_mirror_checkpoint()?;
+            match file.try_lock() {
+                Ok(()) => break Ok(()),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    // Waiting is not forward progress. Keep the operation visible
+                    // to diagnostics and observe cancellation between attempts.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(error)) => break Err(error),
+            }
+        }
+    })
+    .with_context(|| format!("acquire raw mirror mutation lock {}", lock_path.display()))?;
 
-    let opened_metadata = file.metadata().with_context(|| {
-        format!(
-            "stat opened raw mirror mutation lock {}",
-            lock_path.display()
-        )
-    })?;
-    let path_metadata = fs::symlink_metadata(&lock_path)
+    let opened_metadata =
+        raw_mirror_tracked_io("fstat_mutation_lock", &lock_path, || file.metadata()).with_context(
+            || {
+                format!(
+                    "stat opened raw mirror mutation lock {}",
+                    lock_path.display()
+                )
+            },
+        )?;
+    let path_metadata = raw_mirror_symlink_metadata(&lock_path)
         .with_context(|| format!("restat raw mirror mutation lock {}", lock_path.display()))?;
     if path_metadata.file_type().is_symlink()
         || !path_metadata.is_file()
@@ -1342,7 +1789,7 @@ fn acquire_raw_mirror_mutation_lock(root: &Path) -> Result<RawMirrorFileLockGuar
 
 fn try_acquire_index_run_lock_for_prune(data_dir: &Path) -> Result<RawMirrorFileLockGuard> {
     let lock_path = data_dir.join("index-run.lock");
-    match fs::symlink_metadata(&lock_path) {
+    match raw_mirror_symlink_metadata(&lock_path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             return Err(anyhow!(
                 "refusing raw mirror prune because index-run lock {} is not a regular file",
@@ -1359,9 +1806,10 @@ fn try_acquire_index_run_lock_for_prune(data_dir: &Path) -> Result<RawMirrorFile
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     configure_lock_open_options(&mut options);
-    let file = options
-        .open(&lock_path)
-        .with_context(|| format!("open index-run lock {}", lock_path.display()))?;
+    let file = raw_mirror_io("open_index_run_lock_for_prune", &lock_path, || {
+        options.open(&lock_path)
+    })
+    .with_context(|| format!("open index-run lock {}", lock_path.display()))?;
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -1375,10 +1823,12 @@ fn try_acquire_index_run_lock_for_prune(data_dir: &Path) -> Result<RawMirrorFile
                 .with_context(|| format!("acquire index-run lock {}", lock_path.display()));
         }
     }
-    let opened_metadata = file
-        .metadata()
+    let opened_metadata =
+        raw_mirror_tracked_io("fstat_index_run_lock_for_prune", &lock_path, || {
+            file.metadata()
+        })
         .with_context(|| format!("stat opened index-run lock {}", lock_path.display()))?;
-    let path_metadata = fs::symlink_metadata(&lock_path)
+    let path_metadata = raw_mirror_symlink_metadata(&lock_path)
         .with_context(|| format!("restat index-run lock {}", lock_path.display()))?;
     if path_metadata.file_type().is_symlink()
         || !path_metadata.is_file()
@@ -1408,8 +1858,18 @@ fn configure_lock_open_options(options: &mut OpenOptions) {
 fn set_private_open_file_permissions(file: &File, path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("set raw mirror lock permissions {}", path.display()))
+    if raw_mirror_tracked_io("fstat_permissions", path, || file.metadata())?
+        .permissions()
+        .mode()
+        & 0o7777
+        == 0o600
+    {
+        return Ok(());
+    }
+    raw_mirror_tracked_io("set_file_permissions", path, || {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+    })
+    .with_context(|| format!("set raw mirror lock permissions {}", path.display()))
 }
 
 #[cfg(not(unix))]
@@ -1505,6 +1965,12 @@ struct RawMirrorChunkRef {
     blob_relative_path: String,
     blob_blake3: String,
     blob_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1568,6 +2034,9 @@ struct RawMirrorManifestFile {
     manifest_blake3: Option<String>,
 }
 
+// Store codec tests route through `policy::capture` so test and production share
+// a single capture and admission implementation.
+#[cfg(test)]
 pub fn capture_source_file(input: RawMirrorCaptureInput<'_>) -> Result<RawMirrorCaptureRecord> {
     capture_source_file_with_chunk_policy(
         input,
@@ -1576,212 +2045,18 @@ pub fn capture_source_file(input: RawMirrorCaptureInput<'_>) -> Result<RawMirror
     )
 }
 
+#[cfg(test)]
 pub(crate) fn capture_source_file_with_chunk_policy(
     input: RawMirrorCaptureInput<'_>,
     chunk_threshold_bytes: u64,
     chunk_size_bytes: usize,
 ) -> Result<RawMirrorCaptureRecord> {
-    if matches!(input.provider, "shelley" | "grok_bot") {
-        // These providers co-locate chat with credentials, approval payloads,
-        // or application configuration. The parser's chat allowlist must not
-        // be bypassed by preserving the entire source container.
-        // Keep this check before filesystem access and mirror initialization.
-        return Err(anyhow!(
-            "disabled_sensitive_container: {} source files cannot be raw-mirrored",
-            input.provider
-        ));
-    }
-    if chunk_threshold_bytes == 0 {
-        return Err(anyhow!(
-            "raw mirror chunk threshold must be greater than zero"
-        ));
-    }
-    if chunk_size_bytes == 0 {
-        return Err(anyhow!("raw mirror chunk size must be greater than zero"));
-    }
-    let source_metadata = fs::symlink_metadata(input.source_path)
-        .with_context(|| format!("stat raw mirror source {}", input.source_path.display()))?;
-    if source_metadata.file_type().is_symlink() {
-        return Err(anyhow!(
-            "refusing to raw-mirror symlink source {}",
-            input.source_path.display()
-        ));
-    }
-    if !source_metadata.is_file() {
-        return Err(anyhow!(
-            "refusing to raw-mirror non-file source {}",
-            input.source_path.display()
-        ));
-    }
-
-    let root = ensure_raw_mirror_root(input.data_dir)?;
-    ensure_private_dir_descendant(&root, &root.join("tmp"))?;
-    let _mutation_lock = acquire_raw_mirror_mutation_lock(&root)?;
-
-    // Acquiring the mirror lock can wait behind another capture. Its source
-    // metadata must be current when it authorizes either cache or copy work.
-    let source_metadata = fs::symlink_metadata(input.source_path)?;
-    if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
-        return Err(anyhow!(
-            "raw mirror source changed identity while waiting for capture"
-        ));
-    }
-    let cache_key = raw_mirror_blob_cache_key(
-        &input,
-        &source_metadata,
+    policy::capture(
+        input,
         chunk_threshold_bytes,
         chunk_size_bytes,
-    );
-    let (blob_record, pending_publish) = match cached_raw_mirror_blob_record(&cache_key, &root) {
-        Some(record) => (record, None),
-        None => {
-            let temp_dir = unique_capture_temp_dir(&root);
-            ensure_private_dir_descendant(&root, &temp_dir)?;
-            let prepared = prepare_source_content(
-                &root,
-                input.source_path,
-                &temp_dir,
-                &source_metadata,
-                chunk_threshold_bytes,
-                chunk_size_bytes,
-            )?;
-            (prepared.record, Some((temp_dir, prepared.files)))
-        }
-    };
-    let blob_blake3 = blob_record.blob_blake3.clone();
-    let blob_relative_path = raw_mirror_blob_relative_path(&blob_blake3)
-        .ok_or_else(|| anyhow!("computed invalid raw mirror blake3 digest"))?;
-
-    let original_path = input.source_path.display().to_string();
-    let original_path_blake3 = raw_mirror_original_path_blake3(&original_path);
-    let manifest_id = raw_mirror_manifest_id(
-        input.provider,
-        input.source_id,
-        input.origin_kind,
-        input.origin_host,
-        &original_path_blake3,
-        &blob_blake3,
-    );
-    let manifest_relative_path = raw_mirror_manifest_relative_path(&manifest_id);
-    let manifest_path = root.join(&manifest_relative_path);
-    let captured_at_ms = now_ms();
-    let source_mtime_ms = source_metadata.modified().ok().and_then(system_time_to_ms);
-    let mut manifest = RawMirrorManifestFile {
-        schema_version: RAW_MIRROR_SCHEMA_VERSION,
-        manifest_kind: RAW_MIRROR_MANIFEST_KIND.to_string(),
-        manifest_id: manifest_id.clone(),
-        blob_hash_algorithm: RAW_MIRROR_HASH_ALGORITHM.to_string(),
-        blob_relative_path: blob_relative_path.clone(),
-        blob_blake3: blob_blake3.clone(),
-        blob_size_bytes: blob_record.blob_size_bytes,
-        provider: input.provider.to_string(),
-        source_id: input.source_id.to_string(),
-        origin_kind: input.origin_kind.to_string(),
-        origin_host: input.origin_host.map(ToOwned::to_owned),
-        original_path,
-        redacted_original_path: redacted_original_path(input.provider, input.source_path),
-        original_path_blake3,
-        captured_at_ms,
-        source_mtime_ms,
-        source_size_bytes: blob_record.source_size_bytes,
-        content_storage: blob_record.content_storage.clone(),
-        compression: RawMirrorCompressionEnvelope {
-            state: "none".to_string(),
-            algorithm: None,
-            uncompressed_size_bytes: Some(blob_record.source_size_bytes),
-        },
-        encryption: RawMirrorEncryptionEnvelope {
-            state: "none".to_string(),
-            algorithm: None,
-            key_id: None,
-            envelope_version: None,
-        },
-        db_links: unique_db_links(input.db_links),
-        verification: RawMirrorVerificationRecord {
-            status: "captured".to_string(),
-            verifier: "cass_indexer".to_string(),
-            content_blake3: Some(blob_record.source_content_blake3.clone()),
-            verified_at_ms: Some(captured_at_ms),
-        },
-        manifest_blake3: None,
-    };
-    manifest.manifest_blake3 = Some(raw_mirror_manifest_blake3(&manifest));
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    if manifest_bytes.len() as u64 > RAW_MIRROR_MANIFEST_MAX_BYTES {
-        if let Some((temp_dir, files)) = &pending_publish {
-            for file in files {
-                remove_temp_best_effort(&file.temp_path);
-            }
-            remove_empty_temp_dir_best_effort(temp_dir);
-        }
-        return Err(anyhow!(
-            "raw mirror manifest for {} exceeds the {}-byte validation limit",
-            input.source_path.display(),
-            RAW_MIRROR_MANIFEST_MAX_BYTES
-        ));
-    }
-    let blob_already_present = if let Some((temp_dir, files)) = pending_publish {
-        let mut all_already_present = true;
-        for file in &files {
-            let file_blob_relative_path = raw_mirror_blob_relative_path(&file.blob_blake3)
-                .ok_or_else(|| anyhow!("computed invalid raw mirror blake3 digest"))?;
-            let blob_path = root.join(&file_blob_relative_path);
-            all_already_present &= publish_content_addressed_temp(
-                &root,
-                &file.temp_path,
-                &blob_path,
-                &file.blob_blake3,
-            )?;
-        }
-        remove_empty_temp_dir_best_effort(&temp_dir);
-        cache_raw_mirror_blob_record(cache_key, blob_record.clone());
-        all_already_present
-    } else {
-        true
-    };
-    let manifest_already_present =
-        publish_manifest_bytes_create_new(&root, &manifest_path, &manifest_bytes, &blob_blake3)?;
-    let (record_blob_size_bytes, record_captured_at_ms, record_source_mtime_ms) =
-        if manifest_already_present {
-            merge_raw_mirror_manifest_db_links(
-                &root,
-                &manifest_path,
-                input.db_links,
-                Some(&blob_blake3),
-            )?;
-            let published = read_raw_mirror_manifest(&manifest_path)?;
-            (
-                published.blob_size_bytes,
-                published.captured_at_ms,
-                published.source_mtime_ms,
-            )
-        } else {
-            (blob_record.blob_size_bytes, captured_at_ms, source_mtime_ms)
-        };
-
-    let storage_kind = blob_record.content_storage.as_ref().map_or_else(
-        || "whole_blob_v1".to_string(),
-        |storage| storage.kind.clone(),
-    );
-    let chunk_count = blob_record
-        .content_storage
-        .as_ref()
-        .map_or(1, |storage| storage.chunks.len());
-
-    Ok(RawMirrorCaptureRecord {
-        manifest_id,
-        manifest_relative_path,
-        blob_relative_path,
-        blob_blake3: blob_blake3.clone(),
-        blob_size_bytes: record_blob_size_bytes,
-        source_content_blake3: blob_record.source_content_blake3,
-        source_size_bytes: blob_record.source_size_bytes,
-        storage_kind,
-        chunk_count,
-        captured_at_ms: record_captured_at_ms,
-        source_mtime_ms: record_source_mtime_ms,
-        already_present: blob_already_present && manifest_already_present,
-    })
+        policy::RawMirrorRetentionPolicy::from_env()?,
+    )
 }
 
 pub fn merge_manifest_db_links(
@@ -1801,6 +2076,10 @@ pub fn merge_manifest_db_links(
 struct CopyToTempResult {
     temp_path: PathBuf,
     blob_blake3: String,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read only by chunk-preparation unit assertions")
+    )]
     bytes_copied: u64,
 }
 
@@ -1809,230 +2088,42 @@ struct PreparedRawMirrorContent {
     files: Vec<CopyToTempResult>,
 }
 
+#[cfg(test)]
 fn prepare_source_content(
     root: &Path,
     source_path: &Path,
-    temp_dir: &Path,
+    _temp_dir: &Path,
     source_metadata: &fs::Metadata,
     chunk_threshold_bytes: u64,
     chunk_size_bytes: usize,
 ) -> Result<PreparedRawMirrorContent> {
-    if source_metadata.len() < chunk_threshold_bytes {
-        let whole = copy_source_to_private_temp(source_path, temp_dir, source_metadata)?;
-        return Ok(PreparedRawMirrorContent {
-            record: RawMirrorBlobRecord {
-                blob_blake3: whole.blob_blake3.clone(),
-                blob_size_bytes: whole.bytes_copied,
-                source_content_blake3: whole.blob_blake3.clone(),
-                source_size_bytes: whole.bytes_copied,
-                content_storage: None,
-            },
-            files: vec![whole],
-        });
-    }
-
-    copy_source_to_private_chunks(
+    policy::prepare_for_test(
         root,
         source_path,
-        temp_dir,
         source_metadata,
+        chunk_threshold_bytes,
         chunk_size_bytes,
     )
 }
 
-fn copy_source_to_private_temp(
-    source_path: &Path,
-    temp_dir: &Path,
-    source_metadata: &fs::Metadata,
-) -> Result<CopyToTempResult> {
-    let temp_path = unique_temp_path(temp_dir, "blob");
-    let mut source = open_stable_source_file(source_path, source_metadata)?;
-    let mut temp = private_create_new_file(&temp_path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut bytes_copied = 0u64;
-    loop {
-        let read = source
-            .read(&mut buffer)
-            .with_context(|| format!("read raw mirror source {}", source_path.display()))?;
-        if read == 0 {
-            break;
-        }
-        temp.write_all(&buffer[..read])
-            .with_context(|| format!("write raw mirror temp {}", temp_path.display()))?;
-        hasher.update(&buffer[..read]);
-        bytes_copied = bytes_copied.saturating_add(read as u64);
-    }
-    sync_open_file_if_required(&temp, || {
-        format!("sync raw mirror temp {}", temp_path.display())
-    })?;
-
-    let final_source_metadata = source
-        .metadata()
-        .with_context(|| format!("stat opened raw mirror source {}", source_path.display()))?;
-    if source_file_changed_during_capture(source_metadata, &final_source_metadata)
-        || source_path_changed_identity_during_capture(source_path, source_metadata)
-    {
-        remove_temp_best_effort(&temp_path);
-        return Err(anyhow!(
-            "raw mirror source {} changed while it was being captured; retry indexing to capture a stable copy",
-            source_path.display()
-        ));
-    }
-
-    Ok(CopyToTempResult {
-        temp_path,
-        blob_blake3: hasher.finalize().to_hex().to_string(),
-        bytes_copied,
-    })
-}
-
-fn copy_source_to_private_chunks(
-    root: &Path,
-    source_path: &Path,
-    temp_dir: &Path,
-    source_metadata: &fs::Metadata,
-    chunk_size_bytes: usize,
-) -> Result<PreparedRawMirrorContent> {
-    let mut source = open_stable_source_file(source_path, source_metadata)?;
-    let mut content_hasher = blake3::Hasher::new();
-    let mut chunk_buffer = vec![0_u8; chunk_size_bytes];
-    let mut chunk_files = Vec::new();
-    let mut prepared_blob_blake3 = HashSet::new();
-    let mut chunks = Vec::new();
-    let mut content_size_bytes = 0_u64;
-
-    loop {
-        let mut filled = 0_usize;
-        while filled < chunk_buffer.len() {
-            let read = source
-                .read(&mut chunk_buffer[filled..])
-                .with_context(|| format!("read raw mirror source {}", source_path.display()))?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
-        }
-        if filled == 0 {
-            break;
-        }
-
-        let chunk_bytes = &chunk_buffer[..filled];
-        content_hasher.update(chunk_bytes);
-        content_size_bytes = content_size_bytes.saturating_add(filled as u64);
-        let chunk_blake3 = blake3::hash(chunk_bytes).to_hex().to_string();
-        let chunk_relative_path = raw_mirror_blob_relative_path(&chunk_blake3)
-            .ok_or_else(|| anyhow!("computed invalid raw mirror chunk digest"))?;
-        let chunk_reference = RawMirrorChunkRef {
-            blob_relative_path: chunk_relative_path,
-            blob_blake3: chunk_blake3.clone(),
-            blob_size_bytes: filled as u64,
-        };
-        if prepared_blob_blake3.insert(chunk_blake3.clone())
-            && !content_addressed_blob_is_verified(root, &chunk_reference)?
-        {
-            let chunk_temp_path = unique_temp_path(temp_dir, "chunk");
-            let mut chunk_temp = private_create_new_file(&chunk_temp_path)?;
-            chunk_temp.write_all(chunk_bytes).with_context(|| {
-                format!("write raw mirror chunk temp {}", chunk_temp_path.display())
-            })?;
-            sync_open_file_if_required(&chunk_temp, || {
-                format!("sync raw mirror chunk temp {}", chunk_temp_path.display())
-            })?;
-            drop(chunk_temp);
-            chunk_files.push(CopyToTempResult {
-                temp_path: chunk_temp_path,
-                blob_blake3: chunk_blake3,
-                bytes_copied: filled as u64,
-            });
-        }
-        chunks.push(chunk_reference);
-
-        if filled < chunk_buffer.len() {
-            break;
-        }
-    }
-
-    let final_source_metadata = source
-        .metadata()
-        .with_context(|| format!("stat opened raw mirror source {}", source_path.display()))?;
-    if source_file_changed_during_capture(source_metadata, &final_source_metadata)
-        || source_path_changed_identity_during_capture(source_path, source_metadata)
-    {
-        for chunk in &chunk_files {
-            remove_temp_best_effort(&chunk.temp_path);
-        }
-        return Err(anyhow!(
-            "raw mirror source {} changed while it was being captured; retry indexing to capture a stable copy",
-            source_path.display()
-        ));
-    }
-
-    let content_blake3 = content_hasher.finalize().to_hex().to_string();
-    let content_storage = RawMirrorContentStorage {
-        kind: RAW_MIRROR_FIXED_CHUNKS_KIND.to_string(),
-        content_hash_algorithm: RAW_MIRROR_HASH_ALGORITHM.to_string(),
-        content_blake3: content_blake3.clone(),
-        content_size_bytes,
-        chunk_size_bytes: chunk_size_bytes as u64,
-        chunks,
-    };
-    let descriptor_bytes = serde_json::to_vec(&content_storage)?;
-    let descriptor_blake3 = blake3::hash(&descriptor_bytes).to_hex().to_string();
-    let descriptor_reference = RawMirrorChunkRef {
-        blob_relative_path: raw_mirror_blob_relative_path(&descriptor_blake3)
-            .ok_or_else(|| anyhow!("computed invalid raw mirror descriptor digest"))?,
-        blob_blake3: descriptor_blake3.clone(),
-        blob_size_bytes: descriptor_bytes.len() as u64,
-    };
-    if prepared_blob_blake3.insert(descriptor_blake3.clone())
-        && !content_addressed_blob_is_verified(root, &descriptor_reference)?
-    {
-        let descriptor_temp_path = unique_temp_path(temp_dir, "chunk-descriptor");
-        let mut descriptor_temp = private_create_new_file(&descriptor_temp_path)?;
-        descriptor_temp
-            .write_all(&descriptor_bytes)
-            .with_context(|| {
-                format!(
-                    "write raw mirror chunk descriptor {}",
-                    descriptor_temp_path.display()
-                )
-            })?;
-        sync_open_file_if_required(&descriptor_temp, || {
-            format!(
-                "sync raw mirror chunk descriptor {}",
-                descriptor_temp_path.display()
-            )
-        })?;
-        drop(descriptor_temp);
-        chunk_files.push(CopyToTempResult {
-            temp_path: descriptor_temp_path,
-            blob_blake3: descriptor_blake3.clone(),
-            bytes_copied: descriptor_bytes.len() as u64,
-        });
-    }
-
-    Ok(PreparedRawMirrorContent {
-        record: RawMirrorBlobRecord {
-            blob_blake3: descriptor_blake3,
-            blob_size_bytes: descriptor_bytes.len() as u64,
-            source_content_blake3: content_blake3,
-            source_size_bytes: content_size_bytes,
-            content_storage: Some(content_storage),
-        },
-        files: chunk_files,
-    })
-}
-
 fn content_addressed_blob_is_verified(root: &Path, reference: &RawMirrorChunkRef) -> Result<bool> {
     let path = root.join(&reference.blob_relative_path);
+    if let Some(parent) = path.parent()
+        && raw_mirror_path_has_symlink_below_root(root, parent)
+    {
+        return Err(anyhow!(
+            "refusing to use symlink raw mirror dir {}; raw mirror blob path {} contains a symlink",
+            parent.display(),
+            path.display()
+        ));
+    }
     if raw_mirror_path_has_symlink_below_root(root, &path) {
         return Err(anyhow!(
             "raw mirror blob path {} contains a symlink",
             path.display()
         ));
     }
-    match fs::symlink_metadata(&path) {
+    match raw_mirror_symlink_metadata(&path) {
         Ok(_) => {
             verify_existing_blob_reference(root, reference)?;
             Ok(true)
@@ -2044,11 +2135,27 @@ fn content_addressed_blob_is_verified(root: &Path, reference: &RawMirrorChunkRef
     }
 }
 
-fn open_stable_source_file(source_path: &Path, expected_metadata: &fs::Metadata) -> Result<File> {
-    let source = File::open(source_path)
+pub(super) fn open_stable_source_file(
+    source_path: &Path,
+    expected_metadata: &fs::Metadata,
+) -> Result<File> {
+    // The producer can rotate a file after lstat. Do not follow a replacement
+    // symlink or wait for a FIFO writer while the archive mutation lock is held.
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let source = raw_mirror_io("open_source", source_path, || options.open(source_path))
         .with_context(|| format!("open raw mirror source {}", source_path.display()))?;
-    let opened_metadata = source
-        .metadata()
+    let opened_metadata = raw_mirror_tracked_io("fstat_source", source_path, || source.metadata())
         .with_context(|| format!("stat opened raw mirror source {}", source_path.display()))?;
     if !same_source_identity(expected_metadata, &opened_metadata) {
         return Err(anyhow!(
@@ -2056,7 +2163,7 @@ fn open_stable_source_file(source_path: &Path, expected_metadata: &fs::Metadata)
             source_path.display()
         ));
     }
-    let current_path_metadata = fs::symlink_metadata(source_path)
+    let current_path_metadata = raw_mirror_symlink_metadata(source_path)
         .with_context(|| format!("restat raw mirror source {}", source_path.display()))?;
     if current_path_metadata.file_type().is_symlink() {
         return Err(anyhow!(
@@ -2137,7 +2244,7 @@ fn source_file_changed_during_capture(
 }
 
 fn source_path_changed_identity_during_capture(source_path: &Path, initial: &fs::Metadata) -> bool {
-    match fs::symlink_metadata(source_path) {
+    match raw_mirror_symlink_metadata(source_path) {
         Ok(current) => current.file_type().is_symlink() || !same_source_identity(initial, &current),
         Err(_) => true,
     }
@@ -2158,13 +2265,16 @@ fn publish_content_addressed_temp(
             expected_blake3
         ));
     }
-    let temp_size_bytes = fs::symlink_metadata(temp_path)
+    let temp_size_bytes = raw_mirror_symlink_metadata(temp_path)
         .with_context(|| format!("stat raw mirror temp {}", temp_path.display()))?
         .len();
     let reference = RawMirrorChunkRef {
         blob_relative_path: expected_relative_path,
         blob_blake3: expected_blake3.to_string(),
         blob_size_bytes: temp_size_bytes,
+        encoding: None,
+        content_blake3: None,
+        content_size_bytes: None,
     };
     ensure_private_dir_descendant(
         root,
@@ -2172,7 +2282,7 @@ fn publish_content_addressed_temp(
             .parent()
             .ok_or_else(|| anyhow!("raw mirror blob path has no parent"))?,
     )?;
-    match fs::symlink_metadata(final_path) {
+    match raw_mirror_symlink_metadata(final_path) {
         Ok(_) => {
             verify_existing_blob_reference(root, &reference)?;
             remove_temp_best_effort(temp_path);
@@ -2185,7 +2295,9 @@ fn publish_content_addressed_temp(
         }
     }
 
-    match fs::hard_link(temp_path, final_path) {
+    match raw_mirror_tracked_io("publish_blob", final_path, || {
+        fs::hard_link(temp_path, final_path)
+    }) {
         Ok(()) => {
             sync_file(final_path)?;
             sync_parent(final_path)?;
@@ -2217,22 +2329,37 @@ fn publish_manifest_bytes_create_new(
             .parent()
             .ok_or_else(|| anyhow!("raw mirror manifest path has no parent"))?,
     )?;
-    if manifest_path.exists() {
-        verify_existing_manifest(root, manifest_path, blob_blake3)?;
-        return Ok(true);
+    match raw_mirror_symlink_metadata(manifest_path) {
+        Ok(_) => {
+            verify_existing_manifest(root, manifest_path, blob_blake3)?;
+            return Ok(true);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspect raw mirror manifest {} before publication",
+                    manifest_path.display()
+                )
+            });
+        }
     }
 
     let temp_dir = unique_capture_temp_dir(root);
     ensure_private_dir_descendant(root, &temp_dir)?;
     let temp_path = unique_temp_path(&temp_dir, "manifest");
     let mut temp = private_create_new_file(&temp_path)?;
-    temp.write_all(manifest_bytes)
-        .with_context(|| format!("write raw mirror manifest temp {}", temp_path.display()))?;
-    sync_open_file_if_required(&temp, || {
+    raw_mirror_tracked_io("write_manifest", &temp_path, || {
+        temp.write_all(manifest_bytes)
+    })
+    .with_context(|| format!("write raw mirror manifest temp {}", temp_path.display()))?;
+    sync_open_file_if_required(&temp, &temp_path, || {
         format!("sync raw mirror manifest temp {}", temp_path.display())
     })?;
 
-    match fs::hard_link(&temp_path, manifest_path) {
+    match raw_mirror_tracked_io("publish_manifest", manifest_path, || {
+        fs::hard_link(&temp_path, manifest_path)
+    }) {
         Ok(()) => {
             sync_file(manifest_path)?;
             sync_parent(manifest_path)?;
@@ -2264,15 +2391,15 @@ fn merge_raw_mirror_manifest_db_links(
         return Ok(());
     }
 
-    let lock = MANIFEST_UPDATE_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock
-        .lock()
-        .map_err(|_| anyhow!("raw mirror manifest update lock poisoned"))?;
-
-    let parsed_manifest = read_raw_mirror_manifest(manifest_path)?;
-    let expected_manifest_path = root.join(raw_mirror_manifest_relative_path(
-        &parsed_manifest.manifest_id,
-    ));
+    // All callers hold this root's mutation file lock. A second process-wide
+    // mutex held across the read/write used to stall unrelated mirrors behind
+    // a slow filesystem without exposing the waiter or observing cancellation.
+    if raw_mirror_path_has_symlink_below_root(root, manifest_path) {
+        return Err(anyhow!("raw mirror manifest path contains a symlink"));
+    }
+    let mut manifest = read_raw_mirror_manifest(manifest_path)?;
+    let expected_manifest_path =
+        root.join(raw_mirror_manifest_relative_path(&manifest.manifest_id));
     if manifest_path != expected_manifest_path {
         return Err(anyhow!(
             "raw mirror manifest {} is not at its canonical path {}",
@@ -2280,7 +2407,10 @@ fn merge_raw_mirror_manifest_db_links(
             expected_manifest_path.display()
         ));
     }
-    let mut manifest = read_validated_raw_mirror_manifest(root, &parsed_manifest.manifest_id)?;
+    // Validate the snapshot already read. A second read both repeats metadata
+    // work for every conversation and needlessly separates identity validation
+    // from the descriptor whose links are being changed.
+    validate_raw_mirror_manifest_contents(&manifest, &manifest.manifest_id)?;
     if let Some(expected_blob_blake3) = expected_blob_blake3
         && manifest.blob_blake3 != expected_blob_blake3
     {
@@ -2310,44 +2440,72 @@ fn merge_raw_mirror_manifest_db_links(
             RAW_MIRROR_MANIFEST_MAX_BYTES
         ));
     }
-    replace_manifest_bytes(root, manifest_path, &manifest_bytes)
+    // An already-linked conversation is a read-only no-op, including the
+    // cross-process usage fence. Fence only an actual replacement.
+    policy::note_mutation(root)?;
+    replace_raw_mirror_bytes(root, manifest_path, &manifest_bytes)
 }
 
-fn replace_manifest_bytes(root: &Path, manifest_path: &Path, manifest_bytes: &[u8]) -> Result<()> {
-    ensure_private_dir_descendant(
-        root,
-        manifest_path
-            .parent()
-            .ok_or_else(|| anyhow!("raw mirror manifest path has no parent"))?,
-    )?;
-    let temp_dir = unique_capture_temp_dir(root);
-    ensure_private_dir_descendant(root, &temp_dir)?;
-    let temp_path = unique_temp_path(&temp_dir, "manifest-update");
-    let mut temp = private_create_new_file(&temp_path)?;
-    temp.write_all(manifest_bytes).with_context(|| {
-        format!(
-            "write raw mirror manifest update temp {}",
-            temp_path.display()
-        )
-    })?;
-    sync_open_file_if_required(&temp, || {
-        format!(
-            "sync raw mirror manifest update temp {}",
-            temp_path.display()
-        )
-    })?;
-    drop(temp);
+fn replace_raw_mirror_bytes(
+    root: &Path,
+    manifest_path: &Path,
+    manifest_bytes: &[u8],
+) -> Result<()> {
+    let previous_size = match raw_mirror_symlink_metadata(manifest_path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error).context("inspect raw mirror replacement size"),
+    };
+    let result = (|| -> Result<()> {
+        ensure_private_dir_descendant(
+            root,
+            manifest_path
+                .parent()
+                .ok_or_else(|| anyhow!("raw mirror manifest path has no parent"))?,
+        )?;
+        let temp_dir = unique_capture_temp_dir(root);
+        ensure_private_dir_descendant(root, &temp_dir)?;
+        let temp_path = unique_temp_path(&temp_dir, "manifest-update");
+        let mut temp = private_create_new_file(&temp_path)?;
+        raw_mirror_tracked_io("write_manifest", &temp_path, || {
+            temp.write_all(manifest_bytes)
+        })
+        .with_context(|| {
+            format!(
+                "write raw mirror manifest update temp {}",
+                temp_path.display()
+            )
+        })?;
+        sync_open_file_if_required(&temp, &temp_path, || {
+            format!(
+                "sync raw mirror manifest update temp {}",
+                temp_path.display()
+            )
+        })?;
+        drop(temp);
 
-    fs::rename(&temp_path, manifest_path).with_context(|| {
-        format!(
-            "replace raw mirror manifest {} from {}",
-            manifest_path.display(),
-            temp_path.display()
-        )
-    })?;
-    sync_parent(manifest_path)?;
-    remove_empty_temp_dir_best_effort(&temp_dir);
-    Ok(())
+        raw_mirror_tracked_io("replace_manifest", manifest_path, || {
+            fs::rename(&temp_path, manifest_path)
+        })
+        .with_context(|| {
+            format!(
+                "replace raw mirror manifest {} from {}",
+                manifest_path.display(),
+                temp_path.display()
+            )
+        })?;
+        sync_parent(manifest_path)?;
+        remove_empty_temp_dir_best_effort(&temp_dir);
+        Ok(())
+    })();
+    if result.is_ok() {
+        policy::record_file_size_change(root, previous_size, manifest_bytes.len() as u64);
+    } else {
+        // Failed replacement may leave retained staging bytes. Never reuse a
+        // total that cannot account for the actual error outcome.
+        policy::forget_measured_usage(root);
+    }
+    result
 }
 
 fn raw_mirror_manifest_path_from_relative(root: &Path, relative_path: &str) -> Result<PathBuf> {
@@ -2386,7 +2544,7 @@ fn raw_mirror_manifest_path_from_relative(root: &Path, relative_path: &str) -> R
 }
 
 fn verify_existing_file(path: &Path, expected_blake3: &str) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
+    let metadata = raw_mirror_symlink_metadata(path)
         .with_context(|| format!("stat raw mirror blob {}", path.display()))?;
     if metadata.file_type().is_symlink() {
         return Err(anyhow!(
@@ -2450,7 +2608,7 @@ fn validated_existing_manifest(
 }
 
 fn read_raw_mirror_manifest(path: &Path) -> Result<RawMirrorManifestFile> {
-    let metadata = fs::symlink_metadata(path)
+    let metadata = raw_mirror_symlink_metadata(path)
         .with_context(|| format!("stat raw mirror manifest {}", path.display()))?;
     if metadata.file_type().is_symlink() {
         return Err(anyhow!(
@@ -2483,9 +2641,11 @@ fn read_raw_mirror_manifest_from_open_file(
     // reading. Read one sentinel byte beyond the limit, then reject before JSON
     // parsing rather than accepting a truncated prefix.
     let mut bytes = Vec::new();
-    file.take(RAW_MIRROR_MANIFEST_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("read raw mirror manifest {}", path.display()))?;
+    raw_mirror_io("read_manifest", path, || {
+        file.take(RAW_MIRROR_MANIFEST_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+    })
+    .with_context(|| format!("read raw mirror manifest {}", path.display()))?;
     if bytes.len() as u64 > RAW_MIRROR_MANIFEST_MAX_BYTES {
         anyhow::bail!(
             "refusing to read raw mirror manifest {} larger than {} bytes",
@@ -2536,7 +2696,7 @@ fn raw_mirror_source_sidecars_fingerprint(source_path: &Path) -> Option<String> 
         let mut path = source_path.as_os_str().to_os_string();
         path.push(suffix);
         hasher.update(suffix.as_bytes());
-        match fs::symlink_metadata(Path::new(&path)) {
+        match raw_mirror_symlink_metadata(Path::new(&path)) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                 let fingerprint = format!(
                     "{}:{}:{}:{};",
@@ -2568,24 +2728,39 @@ fn read_persisted_raw_mirror_blob_cache(
     root: &Path,
     key: &RawMirrorBlobCacheKey,
 ) -> Option<CachedRawMirrorBlobRecord> {
+    read_persisted_raw_mirror_blob_cache_for_source(root, key)
+        .filter(|entry| entry.cache_key == *key)
+}
+
+/// A previous capture may still certify immutable blobs after its source
+/// changes. This lookup binds the source namespace, but does not authorize
+/// reuse of source bytes: that requires the exact key check above.
+fn read_persisted_raw_mirror_blob_cache_for_source(
+    root: &Path,
+    key: &RawMirrorBlobCacheKey,
+) -> Option<CachedRawMirrorBlobRecord> {
     let path = raw_mirror_blob_cache_path(root, key)?;
     if raw_mirror_path_has_symlink_below_root(root, &path) {
         return None;
     }
-    let metadata = fs::symlink_metadata(&path).ok()?;
+    let metadata = raw_mirror_symlink_metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() > RAW_MIRROR_MANIFEST_MAX_BYTES {
         return None;
     }
     let file = open_stable_source_file(&path, &metadata).ok()?;
     let mut bytes = Vec::new();
-    file.take(RAW_MIRROR_MANIFEST_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    raw_mirror_io("read_capture_cache", &path, || {
+        file.take(RAW_MIRROR_MANIFEST_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+    })
+    .ok()?;
     if bytes.len() as u64 > RAW_MIRROR_MANIFEST_MAX_BYTES {
         return None;
     }
     let persisted: PersistedRawMirrorBlobCache = serde_json::from_slice(&bytes).ok()?;
-    if persisted.version != 1 || persisted.entry.cache_key != *key {
+    if persisted.version != 1
+        || raw_mirror_blob_source_key(&persisted.entry.cache_key) != raw_mirror_blob_source_key(key)
+    {
         return None;
     }
     let entry_bytes = serde_json::to_vec(&persisted.entry).ok()?;
@@ -2595,6 +2770,7 @@ fn read_persisted_raw_mirror_blob_cache(
     Some(persisted.entry)
 }
 
+#[cfg(test)]
 fn persist_raw_mirror_blob_cache(root: &Path, entry: &CachedRawMirrorBlobRecord) -> Result<()> {
     let path = raw_mirror_blob_cache_path(root, &entry.cache_key)
         .ok_or_else(|| anyhow!("raw mirror cache source path is not serializable"))?;
@@ -2617,13 +2793,16 @@ fn persist_raw_mirror_blob_cache(root: &Path, entry: &CachedRawMirrorBlobRecord)
     let temporary = unique_temp_path(parent, "cache");
     let mut file = private_create_new_file(&temporary)?;
     file.write_all(&bytes)?;
-    sync_open_file_if_required(&file, || "sync raw mirror capture cache".to_string())?;
+    sync_open_file_if_required(&file, &temporary, || {
+        "sync raw mirror capture cache".to_string()
+    })?;
     drop(file);
     fs::rename(&temporary, &path)?;
     sync_parent(&path)?;
     Ok(())
 }
 
+#[cfg(all(test, unix))]
 fn cached_raw_mirror_blob_record(
     key: &RawMirrorBlobCacheKey,
     root: &Path,
@@ -2688,7 +2867,7 @@ fn cached_raw_mirror_blob_record(
 }
 
 fn raw_mirror_blob_cache_source_is_current(key: &RawMirrorBlobCacheKey) -> bool {
-    fs::symlink_metadata(&key.source_path)
+    raw_mirror_symlink_metadata(&key.source_path)
         .ok()
         .is_some_and(|metadata| {
             !metadata.file_type().is_symlink()
@@ -2706,10 +2885,14 @@ fn raw_mirror_stored_blob_fingerprints(
     root: &Path,
     record: &RawMirrorBlobRecord,
 ) -> Option<Vec<RawMirrorStoredBlobFingerprint>> {
+    validate_raw_mirror_blob_record(record).ok()?;
     let mut references = vec![RawMirrorChunkRef {
         blob_relative_path: raw_mirror_blob_relative_path(&record.blob_blake3)?,
         blob_blake3: record.blob_blake3.clone(),
         blob_size_bytes: record.blob_size_bytes,
+        encoding: None,
+        content_blake3: None,
+        content_size_bytes: None,
     }];
     if let Some(storage) = &record.content_storage {
         references.extend(storage.chunks.iter().cloned());
@@ -2726,46 +2909,103 @@ fn raw_mirror_stored_blob_fingerprints(
         if !seen.insert(reference.blob_relative_path.clone()) {
             continue;
         }
-        let path = root.join(&reference.blob_relative_path);
-        if raw_mirror_path_has_symlink_below_root(root, &path) {
-            return None;
-        }
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if metadata.file_type().is_symlink()
-            || !metadata.is_file()
-            || metadata.len() != reference.blob_size_bytes
-        {
-            return None;
-        }
-        fingerprints.push(RawMirrorStoredBlobFingerprint {
-            blob_relative_path: reference.blob_relative_path,
-            file_identity: source_identity_token(&metadata)?,
-            size_bytes: metadata.len(),
-            modified_ns: metadata.modified().ok().and_then(system_time_to_ns)?,
-            change_time_ns: source_change_time_ns(&metadata)?,
-        });
+        fingerprints.push(raw_mirror_stored_blob_fingerprint(root, &reference)?);
     }
     Some(fingerprints)
+}
+
+fn raw_mirror_stored_blob_fingerprint(
+    root: &Path,
+    reference: &RawMirrorChunkRef,
+) -> Option<RawMirrorStoredBlobFingerprint> {
+    if raw_mirror_blob_relative_path(&reference.blob_blake3).as_deref()
+        != Some(reference.blob_relative_path.as_str())
+    {
+        return None;
+    }
+    let path = root.join(&reference.blob_relative_path);
+    if raw_mirror_path_has_symlink_below_root(root, &path) {
+        return None;
+    }
+    let metadata = raw_mirror_symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() != reference.blob_size_bytes
+    {
+        return None;
+    }
+    Some(RawMirrorStoredBlobFingerprint {
+        blob_relative_path: reference.blob_relative_path.clone(),
+        file_identity: source_identity_token(&metadata)?,
+        size_bytes: metadata.len(),
+        modified_ns: metadata.modified().ok().and_then(system_time_to_ns)?,
+        change_time_ns: source_change_time_ns(&metadata)?,
+    })
 }
 
 fn cached_raw_mirror_blob_record_is_verified(
     root: &Path,
     record: &RawMirrorBlobRecord,
 ) -> Result<()> {
+    validate_raw_mirror_blob_record(record)?;
     let descriptor = RawMirrorChunkRef {
         blob_relative_path: raw_mirror_blob_relative_path(&record.blob_blake3)
             .ok_or_else(|| anyhow!("cached raw mirror blob has an invalid digest"))?,
         blob_blake3: record.blob_blake3.clone(),
         blob_size_bytes: record.blob_size_bytes,
+        encoding: None,
+        content_blake3: None,
+        content_size_bytes: None,
     };
-    verify_existing_blob_reference(root, &descriptor)?;
-    let mut verified_blobs = HashSet::from([descriptor.blob_blake3]);
     if let Some(storage) = &record.content_storage {
-        for chunk in &storage.chunks {
-            if verified_blobs.insert(chunk.blob_blake3.clone()) {
-                verify_existing_blob_reference(root, chunk)?;
-            }
+        let bytes = read_bounded_raw_mirror_blob(root, &descriptor, RAW_MIRROR_MANIFEST_MAX_BYTES)?;
+        let observed: RawMirrorContentStorage = serde_json::from_slice(&bytes)?;
+        if &observed != storage {
+            return Err(anyhow!(
+                "cached raw mirror descriptor differs from its stored bytes"
+            ));
         }
+        let mut content_hasher = blake3::Hasher::new();
+        for chunk in &storage.chunks {
+            stream_verified_raw_mirror_chunk(root, chunk, |bytes| {
+                content_hasher.update(bytes);
+                Ok(())
+            })?;
+        }
+        if content_hasher.finalize().to_hex().as_str() != record.source_content_blake3 {
+            return Err(anyhow!(
+                "cached raw mirror chunks do not reconstruct the source digest"
+            ));
+        }
+    } else {
+        verify_existing_blob_reference(root, &descriptor)?;
+    }
+    Ok(())
+}
+
+fn validate_raw_mirror_blob_record(record: &RawMirrorBlobRecord) -> Result<()> {
+    if raw_mirror_blob_relative_path(&record.blob_blake3).is_none() {
+        return Err(anyhow!("raw mirror cache has an invalid stored digest"));
+    }
+    if let Some(storage) = &record.content_storage {
+        validate_raw_mirror_content_storage(storage)?;
+        let bytes = serde_json::to_vec(storage)?;
+        if bytes.len() as u64 > RAW_MIRROR_MANIFEST_MAX_BYTES
+            || bytes.len() as u64 != record.blob_size_bytes
+            || blake3::hash(&bytes).to_hex().as_str() != record.blob_blake3
+            || storage.content_size_bytes != record.source_size_bytes
+            || storage.content_blake3 != record.source_content_blake3
+        {
+            return Err(anyhow!(
+                "raw mirror cache has inconsistent source or descriptor identity"
+            ));
+        }
+    } else if record.source_content_blake3 != record.blob_blake3
+        || record.source_size_bytes != record.blob_size_bytes
+    {
+        return Err(anyhow!(
+            "raw mirror whole-blob cache has inconsistent source identity"
+        ));
     }
     Ok(())
 }
@@ -2785,6 +3025,7 @@ fn remove_cached_raw_mirror_blob_record_if_unchanged(
     }
 }
 
+#[cfg(test)]
 fn cache_raw_mirror_blob_record(key: RawMirrorBlobCacheKey, record: RawMirrorBlobRecord) {
     if !raw_mirror_blob_cache_key_is_strong(&key) {
         return;
@@ -2849,9 +3090,131 @@ fn raw_mirror_blob_relative_path(blob_blake3: &str) -> Option<String> {
     ))
 }
 
+fn raw_mirror_chunk_content_size(chunk: &RawMirrorChunkRef) -> u64 {
+    chunk.content_size_bytes.unwrap_or(chunk.blob_size_bytes)
+}
+
+fn raw_mirror_chunk_content_hash(chunk: &RawMirrorChunkRef) -> &str {
+    chunk
+        .content_blake3
+        .as_deref()
+        .unwrap_or(&chunk.blob_blake3)
+}
+
+fn validate_raw_mirror_chunk_encoding(chunk: &RawMirrorChunkRef, version_two: bool) -> Result<()> {
+    match (
+        chunk.encoding.as_deref(),
+        chunk.content_blake3.as_deref(),
+        chunk.content_size_bytes,
+    ) {
+        (None, None, None) if !version_two => Ok(()),
+        (Some(encoding @ ("none" | "zstd")), Some(digest), Some(size)) if version_two => {
+            if size == 0
+                || size > crate::raw_mirror::codec::MAX_DECODED_CHUNK_BYTES as u64
+                || raw_mirror_blob_relative_path(digest).is_none()
+            {
+                return Err(anyhow!(
+                    "raw mirror chunk has invalid decoded content metadata"
+                ));
+            }
+            if encoding == "none" && (size != chunk.blob_size_bytes || digest != chunk.blob_blake3)
+            {
+                return Err(anyhow!(
+                    "plain raw mirror chunk has conflicting content identity"
+                ));
+            }
+            if encoding == "zstd"
+                && (chunk.blob_size_bytes == 0
+                    || chunk.blob_size_bytes
+                        > crate::raw_mirror::codec::MAX_ENCODED_CHUNK_BYTES as u64)
+            {
+                return Err(anyhow!("raw mirror encoded chunk exceeds its bounded size"));
+            }
+            Ok(())
+        }
+        _ => Err(anyhow!(
+            "raw mirror chunk encoding metadata is unsupported or incomplete"
+        )),
+    }
+}
+
+fn validate_raw_mirror_content_storage(storage: &RawMirrorContentStorage) -> Result<()> {
+    let version_two = match storage.kind.as_str() {
+        RAW_MIRROR_FIXED_CHUNKS_KIND => false,
+        RAW_MIRROR_FIXED_CHUNKS_V2_KIND => true,
+        _ => return Err(anyhow!("unsupported raw mirror content-storage version")),
+    };
+    if storage.content_hash_algorithm != RAW_MIRROR_HASH_ALGORITHM
+        || storage.chunk_size_bytes == 0
+        || storage.chunks.is_empty()
+        || raw_mirror_blob_relative_path(&storage.content_blake3).is_none()
+        || (version_two
+            && storage.chunk_size_bytes > crate::raw_mirror::codec::MAX_DECODED_CHUNK_BYTES as u64)
+    {
+        return Err(anyhow!(
+            "raw mirror fixed-chunk storage metadata is invalid"
+        ));
+    }
+    let mut content_size_bytes = 0_u64;
+    for (index, chunk) in storage.chunks.iter().enumerate() {
+        validate_raw_mirror_chunk_encoding(chunk, version_two)?;
+        let expected_chunk_path = raw_mirror_blob_relative_path(&chunk.blob_blake3)
+            .ok_or_else(|| anyhow!("raw mirror chunk has an invalid digest"))?;
+        let size = raw_mirror_chunk_content_size(chunk);
+        let is_last = index + 1 == storage.chunks.len();
+        if chunk.blob_relative_path != expected_chunk_path
+            || chunk.blob_size_bytes == 0
+            || size == 0
+            || size > storage.chunk_size_bytes
+            || (!is_last && size != storage.chunk_size_bytes)
+        {
+            return Err(anyhow!("raw mirror fixed-chunk entry is invalid"));
+        }
+        content_size_bytes = content_size_bytes
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("raw mirror fixed-chunk sizes overflow the source size"))?;
+    }
+    if content_size_bytes != storage.content_size_bytes {
+        return Err(anyhow!(
+            "raw mirror fixed-chunk sizes do not reconstruct the source size"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the versioned chunk contract without reading evidence bytes. Doctor
+/// uses this only for bounded metadata inventory, never as a verification proof.
+pub(crate) fn validate_content_storage_metadata(storage: &Value) -> Result<()> {
+    let storage: RawMirrorContentStorage = serde_json::from_value(storage.clone())
+        .context("parse raw mirror content-storage metadata")?;
+    validate_raw_mirror_content_storage(&storage)
+}
+
 fn raw_mirror_manifest_blob_references(
     manifest: &RawMirrorManifestFile,
 ) -> Result<Vec<RawMirrorChunkRef>> {
+    let version_two = manifest
+        .content_storage
+        .as_ref()
+        .is_some_and(|storage| storage.kind == RAW_MIRROR_FIXED_CHUNKS_V2_KIND);
+    let expected_compression = if version_two { "per_chunk" } else { "none" };
+    if manifest.compression.state != expected_compression
+        || manifest.compression.algorithm.is_some()
+        || manifest
+            .compression
+            .uncompressed_size_bytes
+            .is_some_and(|size| size != manifest.source_size_bytes)
+        || (version_two
+            && manifest.compression.uncompressed_size_bytes != Some(manifest.source_size_bytes))
+        || manifest.encryption.state != "none"
+        || manifest.encryption.algorithm.is_some()
+        || manifest.encryption.key_id.is_some()
+        || manifest.encryption.envelope_version.is_some()
+    {
+        return Err(anyhow!(
+            "raw mirror compression or encryption envelope is unsupported or inconsistent"
+        ));
+    }
     let expected_descriptor_path = raw_mirror_blob_relative_path(&manifest.blob_blake3)
         .ok_or_else(|| anyhow!("raw mirror manifest has an invalid blob digest"))?;
     if manifest.blob_relative_path != expected_descriptor_path {
@@ -2864,6 +3227,9 @@ fn raw_mirror_manifest_blob_references(
         blob_relative_path: manifest.blob_relative_path.clone(),
         blob_blake3: manifest.blob_blake3.clone(),
         blob_size_bytes: manifest.blob_size_bytes,
+        encoding: None,
+        content_blake3: None,
+        content_size_bytes: None,
     };
     let Some(storage) = manifest.content_storage.as_ref() else {
         if manifest.source_size_bytes != manifest.blob_size_bytes {
@@ -2884,13 +3250,9 @@ fn raw_mirror_manifest_blob_references(
         return Ok(vec![descriptor]);
     };
 
-    if storage.kind != RAW_MIRROR_FIXED_CHUNKS_KIND
-        || storage.content_hash_algorithm != RAW_MIRROR_HASH_ALGORITHM
-        || storage.chunk_size_bytes == 0
-        || storage.chunks.is_empty()
-        || storage.content_size_bytes != manifest.source_size_bytes
+    validate_raw_mirror_content_storage(storage)?;
+    if storage.content_size_bytes != manifest.source_size_bytes
         || manifest.verification.content_blake3.as_deref() != Some(storage.content_blake3.as_str())
-        || raw_mirror_blob_relative_path(&storage.content_blake3).is_none()
     {
         return Err(anyhow!(
             "raw mirror fixed-chunk storage metadata is invalid"
@@ -2905,111 +3267,223 @@ fn raw_mirror_manifest_blob_references(
         ));
     }
 
-    let mut content_size_bytes = 0_u64;
-    for (index, chunk) in storage.chunks.iter().enumerate() {
-        let expected_chunk_path = raw_mirror_blob_relative_path(&chunk.blob_blake3)
-            .ok_or_else(|| anyhow!("raw mirror chunk has an invalid digest"))?;
-        let is_last = index + 1 == storage.chunks.len();
-        if chunk.blob_relative_path != expected_chunk_path
-            || chunk.blob_size_bytes == 0
-            || chunk.blob_size_bytes > storage.chunk_size_bytes
-            || (!is_last && chunk.blob_size_bytes != storage.chunk_size_bytes)
-        {
-            return Err(anyhow!("raw mirror fixed-chunk entry is invalid"));
-        }
-        content_size_bytes = content_size_bytes
-            .checked_add(chunk.blob_size_bytes)
-            .ok_or_else(|| anyhow!("raw mirror fixed-chunk sizes overflow the source size"))?;
-    }
-    if content_size_bytes != storage.content_size_bytes {
-        return Err(anyhow!(
-            "raw mirror fixed-chunk sizes do not reconstruct the source size"
-        ));
-    }
-
     let mut references = Vec::with_capacity(storage.chunks.len() + 1);
     references.push(descriptor);
     references.extend(storage.chunks.iter().cloned());
     Ok(references)
 }
 
-pub(crate) fn read_source_bytes(data_dir: &Path, manifest_id: &str) -> Result<Vec<u8>> {
-    let root = raw_mirror_root(data_dir);
-    let manifest = read_validated_raw_mirror_manifest(&root, manifest_id)?;
-    let references = raw_mirror_manifest_blob_references(&manifest)?;
+/// A legacy whole blob stays on disk; only one bounded compressed chunk is
+/// decoded at a time. Retention uses this after verifying both capture proofs.
+enum RawMirrorChunkReader {
+    Plain(File),
+    Decoded(Cursor<Vec<u8>>),
+}
 
-    let Some(storage) = manifest.content_storage.as_ref() else {
-        validate_existing_blob_metadata(&root, &references[0])?;
-        let bytes = fs::read(root.join(&manifest.blob_relative_path)).with_context(|| {
-            format!(
-                "read raw mirror source blob for manifest {}",
-                manifest.manifest_id
-            )
+impl Read for RawMirrorChunkReader {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(file) => file.read(bytes),
+            Self::Decoded(bytes_reader) => bytes_reader.read(bytes),
+        }
+    }
+}
+
+impl Seek for RawMirrorChunkReader {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Plain(file) => file.seek(position),
+            Self::Decoded(bytes_reader) => bytes_reader.seek(position),
+        }
+    }
+}
+
+fn open_raw_mirror_blob_file(root: &Path, reference: &RawMirrorChunkRef) -> Result<File> {
+    validate_existing_blob_metadata(root, reference)?;
+    let path = root.join(&reference.blob_relative_path);
+    let metadata = raw_mirror_symlink_metadata(&path)?;
+    let file = open_stable_source_file(&path, &metadata)?;
+    if file.metadata()?.len() != reference.blob_size_bytes {
+        return Err(anyhow!("raw mirror blob changed size while opening"));
+    }
+    Ok(file)
+}
+
+fn read_bounded_raw_mirror_blob(
+    root: &Path,
+    reference: &RawMirrorChunkRef,
+    maximum: u64,
+) -> Result<Vec<u8>> {
+    if reference.blob_size_bytes > maximum {
+        return Err(anyhow!("raw mirror blob exceeds the bounded read size"));
+    }
+    let file = open_raw_mirror_blob_file(root, reference)?;
+    let mut reader = file.take(reference.blob_size_bytes.saturating_add(1));
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        raw_mirror_checkpoint()?;
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        if (bytes.len() as u64).saturating_add(read as u64) > reference.blob_size_bytes {
+            return Err(anyhow!("raw mirror blob grew past its recorded size"));
+        }
+        bytes
+            .try_reserve(read)
+            .context("reserve bounded raw mirror blob buffer")?;
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    if bytes.len() as u64 != reference.blob_size_bytes
+        || blake3::hash(&bytes).to_hex().as_str() != reference.blob_blake3
+    {
+        return Err(anyhow!(
+            "raw mirror blob has the wrong stored size or digest"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn open_raw_mirror_chunk_reader(
+    root: &Path,
+    chunk: &RawMirrorChunkRef,
+) -> Result<RawMirrorChunkReader> {
+    validate_raw_mirror_chunk_encoding(chunk, chunk.encoding.is_some())?;
+    if chunk.encoding.as_deref() != Some("zstd") {
+        return open_raw_mirror_blob_file(root, chunk).map(RawMirrorChunkReader::Plain);
+    }
+    let stored = read_bounded_raw_mirror_blob(
+        root,
+        chunk,
+        crate::raw_mirror::codec::MAX_ENCODED_CHUNK_BYTES as u64,
+    )?;
+    let decoded =
+        crate::raw_mirror::codec::decode_chunk(&stored, raw_mirror_chunk_content_size(chunk))?;
+    if blake3::hash(&decoded).to_hex().as_str() != raw_mirror_chunk_content_hash(chunk) {
+        return Err(anyhow!(
+            "raw mirror decoded chunk failed content verification"
+        ));
+    }
+    Ok(RawMirrorChunkReader::Decoded(Cursor::new(decoded)))
+}
+
+fn stream_verified_raw_mirror_chunk(
+    root: &Path,
+    chunk: &RawMirrorChunkRef,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let chunk_path = root.join(&chunk.blob_relative_path);
+    let mut reader = open_raw_mirror_chunk_reader(root, chunk)?;
+    let mut chunk_hasher = blake3::Hasher::new();
+    let mut observed_chunk_bytes = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = raw_mirror_io("read_decoded_chunk", &chunk_path, || {
+            reader.read(&mut buffer)
         })?;
-        if bytes.len() as u64 != manifest.source_size_bytes
-            || blake3::hash(&bytes).to_hex().as_str() != manifest.blob_blake3.as_str()
-        {
+        if read == 0 {
+            break;
+        }
+        observed_chunk_bytes = observed_chunk_bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| anyhow!("raw mirror decoded size overflow"))?;
+        if observed_chunk_bytes > raw_mirror_chunk_content_size(chunk) {
             return Err(anyhow!(
-                "raw mirror source blob has the wrong size or digest for manifest {}",
-                manifest.manifest_id
+                "raw mirror chunk exceeds its recorded decoded size"
             ));
         }
-        return Ok(bytes);
+        chunk_hasher.update(&buffer[..read]);
+        consume(&buffer[..read])?;
+    }
+    if observed_chunk_bytes != raw_mirror_chunk_content_size(chunk)
+        || chunk_hasher.finalize().to_hex().as_str() != raw_mirror_chunk_content_hash(chunk)
+    {
+        return Err(anyhow!(
+            "raw mirror chunk {} failed content verification",
+            chunk_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn stream_verified_raw_mirror_content(
+    root: &Path,
+    manifest: &RawMirrorManifestFile,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<RawMirrorVerifiedCapture> {
+    let references = raw_mirror_manifest_blob_references(manifest)?;
+    let (chunks, kind, expected_content) = if let Some(storage) = &manifest.content_storage {
+        let descriptor_bytes =
+            read_bounded_raw_mirror_blob(root, &references[0], RAW_MIRROR_MANIFEST_MAX_BYTES)?;
+        let descriptor: RawMirrorContentStorage = serde_json::from_slice(&descriptor_bytes)
+            .context("parse raw mirror chunk descriptor")?;
+        if &descriptor != storage {
+            return Err(anyhow!(
+                "raw mirror chunk descriptor disagrees with its manifest"
+            ));
+        }
+        (
+            storage.chunks.as_slice(),
+            storage.kind.as_str(),
+            storage.content_blake3.as_str(),
+        )
+    } else {
+        (
+            references.as_slice(),
+            "whole_blob_v1",
+            manifest.blob_blake3.as_str(),
+        )
     };
 
-    validate_existing_blob_metadata(&root, &references[0])?;
-    let descriptor_bytes =
-        fs::read(root.join(&manifest.blob_relative_path)).with_context(|| {
-            format!(
-                "read raw mirror chunk descriptor for manifest {}",
-                manifest.manifest_id
-            )
+    let mut content_hasher = blake3::Hasher::new();
+    let mut content_size_bytes = 0_u64;
+    let mut stored_paths = HashSet::new();
+    stored_paths.insert(manifest.blob_relative_path.clone());
+    let mut stored_bytes = manifest.blob_size_bytes;
+    let mut stored_blobs = vec![(manifest.blob_blake3.clone(), manifest.blob_size_bytes)];
+    for chunk in chunks {
+        stream_verified_raw_mirror_chunk(root, chunk, |bytes| {
+            content_hasher.update(bytes);
+            consume(bytes)
         })?;
-    if blake3::hash(&descriptor_bytes).to_hex().as_str() != manifest.blob_blake3.as_str() {
-        return Err(anyhow!(
-            "raw mirror chunk descriptor failed content verification for manifest {}",
-            manifest.manifest_id
-        ));
-    }
-    let descriptor: RawMirrorContentStorage = serde_json::from_slice(&descriptor_bytes)
-        .with_context(|| {
-            format!(
-                "parse raw mirror chunk descriptor for manifest {}",
-                manifest.manifest_id
-            )
-        })?;
-    if &descriptor != storage {
-        return Err(anyhow!(
-            "raw mirror chunk descriptor disagrees with manifest {}",
-            manifest.manifest_id
-        ));
-    }
-
-    let content_capacity = usize::try_from(storage.content_size_bytes)
-        .map_err(|_| anyhow!("raw mirror source is too large to reconstruct in memory"))?;
-    let mut content = Vec::with_capacity(content_capacity);
-    for chunk in &storage.chunks {
-        let chunk_path = root.join(&chunk.blob_relative_path);
-        validate_existing_blob_metadata(&root, chunk)?;
-        let bytes = fs::read(&chunk_path)
-            .with_context(|| format!("read raw mirror chunk {}", chunk_path.display()))?;
-        if bytes.len() as u64 != chunk.blob_size_bytes
-            || blake3::hash(&bytes).to_hex().as_str() != chunk.blob_blake3.as_str()
-        {
-            return Err(anyhow!(
-                "raw mirror chunk {} has the wrong size or digest",
-                chunk_path.display()
-            ));
+        content_size_bytes =
+            content_size_bytes.saturating_add(raw_mirror_chunk_content_size(chunk));
+        if stored_paths.insert(chunk.blob_relative_path.clone()) {
+            stored_bytes = stored_bytes.saturating_add(chunk.blob_size_bytes);
+            stored_blobs.push((chunk.blob_blake3.clone(), chunk.blob_size_bytes));
         }
-        content.extend_from_slice(&bytes);
     }
-    if content.len() as u64 != storage.content_size_bytes
-        || blake3::hash(&content).to_hex().as_str() != storage.content_blake3.as_str()
+    let observed_content_blake3 = content_hasher.finalize().to_hex().to_string();
+    if content_size_bytes != manifest.source_size_bytes
+        || observed_content_blake3 != expected_content
     {
         return Err(anyhow!(
             "raw mirror chunks do not reconstruct the recorded source content"
         ));
     }
+    Ok(RawMirrorVerifiedCapture {
+        storage_kind: kind.to_string(),
+        source_content_blake3: expected_content.to_string(),
+        source_size_bytes: content_size_bytes,
+        stored_blob_count: stored_paths.len(),
+        stored_bytes,
+        stored_blobs,
+        chunk_count: chunks.len(),
+    })
+}
+
+pub(crate) fn read_source_bytes(data_dir: &Path, manifest_id: &str) -> Result<Vec<u8>> {
+    let root = raw_mirror_root(data_dir);
+    let manifest = read_validated_raw_mirror_manifest(&root, manifest_id)?;
+    let mut content = Vec::new();
+    stream_verified_raw_mirror_content(&root, &manifest, |bytes| {
+        content
+            .try_reserve(bytes.len())
+            .context("reserve reconstructed raw mirror content")?;
+        content.extend_from_slice(bytes);
+        Ok(())
+    })?;
     Ok(content)
 }
 
@@ -3019,99 +3493,7 @@ pub(crate) fn verify_source_capture(
 ) -> Result<RawMirrorVerifiedCapture> {
     let root = raw_mirror_root(data_dir);
     let manifest = read_validated_raw_mirror_manifest(&root, manifest_id)?;
-    let references = raw_mirror_manifest_blob_references(&manifest)?;
-    let descriptor_path = root.join(&references[0].blob_relative_path);
-    verify_existing_blob_reference(&root, &references[0])?;
-
-    let Some(storage) = manifest.content_storage.as_ref() else {
-        return Ok(RawMirrorVerifiedCapture {
-            storage_kind: "whole_blob_v1".to_string(),
-            source_content_blake3: manifest.blob_blake3.clone(),
-            source_size_bytes: manifest.source_size_bytes,
-            stored_blob_count: 1,
-            stored_bytes: manifest.blob_size_bytes,
-            stored_blobs: vec![(manifest.blob_blake3, manifest.blob_size_bytes)],
-            chunk_count: 1,
-        });
-    };
-
-    let descriptor_bytes = fs::read(&descriptor_path).with_context(|| {
-        format!(
-            "read raw mirror chunk descriptor for manifest {}",
-            manifest.manifest_id
-        )
-    })?;
-    let descriptor: RawMirrorContentStorage = serde_json::from_slice(&descriptor_bytes)
-        .with_context(|| {
-            format!(
-                "parse raw mirror chunk descriptor for manifest {}",
-                manifest.manifest_id
-            )
-        })?;
-    if &descriptor != storage {
-        return Err(anyhow!(
-            "raw mirror chunk descriptor disagrees with manifest {}",
-            manifest.manifest_id
-        ));
-    }
-
-    let mut content_hasher = blake3::Hasher::new();
-    let mut content_size_bytes = 0_u64;
-    let mut stored_paths = HashSet::new();
-    stored_paths.insert(manifest.blob_relative_path.clone());
-    let mut stored_bytes = manifest.blob_size_bytes;
-    let mut stored_blobs = vec![(manifest.blob_blake3.clone(), manifest.blob_size_bytes)];
-    let mut buffer = [0_u8; 64 * 1024];
-    for chunk in &storage.chunks {
-        let chunk_path = root.join(&chunk.blob_relative_path);
-        validate_existing_blob_metadata(&root, chunk)?;
-        let mut file = File::open(&chunk_path)
-            .with_context(|| format!("open raw mirror chunk {}", chunk_path.display()))?;
-        let mut chunk_hasher = blake3::Hasher::new();
-        let mut observed_chunk_bytes = 0_u64;
-        loop {
-            let read = file
-                .read(&mut buffer)
-                .with_context(|| format!("read raw mirror chunk {}", chunk_path.display()))?;
-            if read == 0 {
-                break;
-            }
-            chunk_hasher.update(&buffer[..read]);
-            content_hasher.update(&buffer[..read]);
-            observed_chunk_bytes = observed_chunk_bytes.saturating_add(read as u64);
-        }
-        let observed_chunk_blake3 = chunk_hasher.finalize().to_hex().to_string();
-        if observed_chunk_bytes != chunk.blob_size_bytes
-            || observed_chunk_blake3 != chunk.blob_blake3
-        {
-            return Err(anyhow!(
-                "raw mirror chunk {} failed content verification",
-                chunk_path.display()
-            ));
-        }
-        content_size_bytes = content_size_bytes.saturating_add(observed_chunk_bytes);
-        if stored_paths.insert(chunk.blob_relative_path.clone()) {
-            stored_bytes = stored_bytes.saturating_add(observed_chunk_bytes);
-            stored_blobs.push((chunk.blob_blake3.clone(), observed_chunk_bytes));
-        }
-    }
-    let observed_content_blake3 = content_hasher.finalize().to_hex().to_string();
-    if content_size_bytes != storage.content_size_bytes
-        || observed_content_blake3 != storage.content_blake3
-    {
-        return Err(anyhow!(
-            "raw mirror chunks do not reconstruct the recorded source content"
-        ));
-    }
-    Ok(RawMirrorVerifiedCapture {
-        storage_kind: storage.kind.clone(),
-        source_content_blake3: storage.content_blake3.clone(),
-        source_size_bytes: storage.content_size_bytes,
-        stored_blob_count: stored_paths.len(),
-        stored_bytes,
-        stored_blobs,
-        chunk_count: storage.chunks.len(),
-    })
+    stream_verified_raw_mirror_content(&root, &manifest, |_| Ok(()))
 }
 
 fn read_validated_raw_mirror_manifest(
@@ -3181,7 +3563,7 @@ fn validate_existing_blob_metadata(root: &Path, reference: &RawMirrorChunkRef) -
             path.display()
         ));
     }
-    let metadata = fs::symlink_metadata(&path)
+    let metadata = raw_mirror_symlink_metadata(&path)
         .with_context(|| format!("stat raw mirror blob {}", path.display()))?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
@@ -3204,7 +3586,7 @@ fn raw_mirror_path_has_symlink_below_root(root: &Path, path: &Path) -> bool {
     // created) must not be refused with a misleading symlink error. This
     // mirrors the component walk below, where NotFound => false. Any other
     // metadata error stays fail-closed.
-    match fs::symlink_metadata(root) {
+    match raw_mirror_symlink_metadata(root) {
         Ok(metadata) if metadata.file_type().is_symlink() => return true,
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
@@ -3216,7 +3598,7 @@ fn raw_mirror_path_has_symlink_below_root(root: &Path, path: &Path) -> bool {
             return true;
         };
         current.push(part);
-        match fs::symlink_metadata(&current) {
+        match raw_mirror_symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => return true,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
@@ -3313,7 +3695,7 @@ fn unique_db_links(links: &[RawMirrorDbLink]) -> Vec<RawMirrorDbLink> {
 }
 
 fn file_blake3(path: &Path) -> Result<String> {
-    let expected_metadata = fs::symlink_metadata(path)
+    let expected_metadata = raw_mirror_symlink_metadata(path)
         .with_context(|| format!("stat {} before hashing", path.display()))?;
     if expected_metadata.file_type().is_symlink() || !expected_metadata.is_file() {
         return Err(anyhow!(
@@ -3324,13 +3706,11 @@ fn file_blake3(path: &Path) -> Result<String> {
     let mut options = OpenOptions::new();
     options.read(true);
     configure_lock_open_options(&mut options);
-    let mut file = options
-        .open(path)
+    let mut file = raw_mirror_io("open_blob", path, || options.open(path))
         .with_context(|| format!("open {}", path.display()))?;
-    let opened_metadata = file
-        .metadata()
+    let opened_metadata = raw_mirror_tracked_io("fstat_blob", path, || file.metadata())
         .with_context(|| format!("stat opened raw mirror file {}", path.display()))?;
-    let current_path_metadata = fs::symlink_metadata(path)
+    let current_path_metadata = raw_mirror_symlink_metadata(path)
         .with_context(|| format!("restat raw mirror file {}", path.display()))?;
     if current_path_metadata.file_type().is_symlink()
         || !same_source_identity(&expected_metadata, &opened_metadata)
@@ -3344,8 +3724,7 @@ fn file_blake3(path: &Path) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = file
-            .read(&mut buffer)
+        let read = raw_mirror_io("hash_blob_read", path, || file.read(&mut buffer))
             .with_context(|| format!("read {}", path.display()))?;
         if read == 0 {
             break;
@@ -3356,9 +3735,9 @@ fn file_blake3(path: &Path) -> Result<String> {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
-    create_private_dir_all(path)
+    raw_mirror_io("create_dir", path, || create_private_dir_all(path))
         .with_context(|| format!("create raw mirror dir {}", path.display()))?;
-    let metadata = fs::symlink_metadata(path)
+    let metadata = raw_mirror_symlink_metadata(path)
         .with_context(|| format!("stat raw mirror dir {}", path.display()))?;
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
@@ -3424,8 +3803,7 @@ fn private_create_new_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     set_private_create_file_mode(&mut options);
-    let file = options
-        .open(path)
+    let file = raw_mirror_tracked_io("create_file", path, || options.open(path))
         .with_context(|| format!("create raw mirror file {}", path.display()))?;
     Ok(file)
 }
@@ -3453,11 +3831,15 @@ fn set_private_create_file_mode(options: &mut OpenOptions) {
 #[cfg(not(unix))]
 fn set_private_create_file_mode(_options: &mut OpenOptions) {}
 
-fn sync_open_file_if_required(message_file: &File, context: impl FnOnce() -> String) -> Result<()> {
+fn sync_open_file_if_required(
+    message_file: &File,
+    path: &Path,
+    context: impl FnOnce() -> String,
+) -> Result<()> {
     if !raw_mirror_fsync_enabled() {
         return Ok(());
     }
-    message_file.sync_all().with_context(context)
+    raw_mirror_tracked_io("sync_file", path, || message_file.sync_all()).with_context(context)
 }
 
 fn sync_file(path: &Path) -> Result<()> {
@@ -3468,9 +3850,9 @@ fn sync_file(path: &Path) -> Result<()> {
     options.read(true);
     #[cfg(windows)]
     options.write(true);
-    options
-        .open(path)
-        .and_then(|file| file.sync_all())
+    let file = raw_mirror_tracked_io("open_file_for_sync", path, || options.open(path))
+        .with_context(|| format!("open raw mirror file {} for sync", path.display()))?;
+    raw_mirror_tracked_io("sync_file", path, || file.sync_all())
         .with_context(|| format!("sync raw mirror file {}", path.display()))
 }
 
@@ -3486,8 +3868,9 @@ fn sync_parent_unconditionally(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    File::open(parent)
-        .and_then(|file| file.sync_all())
+    let directory = raw_mirror_tracked_io("open_parent_for_sync", parent, || File::open(parent))
+        .with_context(|| format!("open raw mirror parent {} for sync", parent.display()))?;
+    raw_mirror_tracked_io("sync_parent", parent, || directory.sync_all())
         .with_context(|| format!("sync raw mirror parent {}", parent.display()))
 }
 
@@ -3525,7 +3908,7 @@ fn unique_capture_temp_dir(root: &Path) -> PathBuf {
 }
 
 fn remove_temp_best_effort(path: &Path) {
-    if let Err(err) = fs::remove_file(path) {
+    if let Err(err) = raw_mirror_tracked_io("remove_temp_file", path, || fs::remove_file(path)) {
         tracing::debug!(
             path = %path.display(),
             error = %err,
@@ -3535,7 +3918,7 @@ fn remove_temp_best_effort(path: &Path) {
 }
 
 fn remove_empty_temp_dir_best_effort(path: &Path) {
-    if let Err(err) = fs::remove_dir(path) {
+    if let Err(err) = raw_mirror_tracked_io("remove_temp_dir", path, || fs::remove_dir(path)) {
         tracing::debug!(
             path = %path.display(),
             error = %err,
@@ -3571,8 +3954,10 @@ fn system_time_to_ns(time: SystemTime) -> Option<u128> {
 #[cfg(unix)]
 fn set_private_dir_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("set raw mirror dir permissions {}", path.display()))
+    raw_mirror_tracked_io("set_dir_permissions", path, || {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    })
+    .with_context(|| format!("set raw mirror dir permissions {}", path.display()))
 }
 
 #[cfg(not(unix))]
@@ -3581,8 +3966,347 @@ fn set_private_dir_permissions(_path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+mod codec_store_tests {
+    include!("codec_store_tests.rs");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone)]
+    struct RawMirrorTraceBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for RawMirrorTraceBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gh538_capture_and_link_publication_trace_real_operation_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let source = temp.path().join("session.jsonl");
+        let original = b"{\"message\":\"diagnose publication without losing recovery evidence\"}\n";
+        fs::write(&source, original)?;
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer = RawMirrorTraceBuffer(Arc::clone(&bytes));
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let completed = Arc::new(AtomicU64::new(0));
+        let progress = Arc::clone(&completed);
+        let record = tracing::subscriber::with_default(subscriber, || -> Result<_> {
+            // Other tests install scoped subscribers concurrently, and one of
+            // them can recompute the global level and callsite interest from a
+            // dispatcher list that predates this one, which silently drops the
+            // TRACE events below. Recompute them with this subscriber in place,
+            // as the other tracing-capture tests in this crate do.
+            tracing::callsite::rebuild_interest_cache();
+            let _observer = observe_raw_mirror_io(
+                Arc::new(move || {
+                    progress.fetch_add(1, Ordering::Relaxed);
+                }),
+                Arc::new(|| false),
+            );
+            let record = policy::capture_default(
+                RawMirrorCaptureInput {
+                    data_dir: &data,
+                    provider: "codex",
+                    source_id: "local",
+                    origin_kind: "local",
+                    origin_host: None,
+                    source_path: &source,
+                    db_links: &[],
+                },
+                policy::RawMirrorRetentionPolicy {
+                    max_bytes: 1024 * 1024,
+                    min_free_bytes: 0,
+                },
+            )?;
+            merge_manifest_db_links(
+                &data,
+                &record.manifest_relative_path,
+                &[RawMirrorDbLink {
+                    conversation_id: Some(538),
+                    message_count: Some(1),
+                    source_path: Some(source.display().to_string()),
+                    started_at_ms: None,
+                }],
+            )?;
+            // Exercise the actual directory flush without changing process-wide
+            // CASS_RAW_MIRROR_FSYNC or requiring any test-only filesystem path.
+            sync_parent_unconditionally(
+                &raw_mirror_root(&data).join(&record.manifest_relative_path),
+            )?;
+            Ok(record)
+        })?;
+        let log = String::from_utf8(bytes.lock().unwrap().clone())?;
+        let events = log
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let observed = |operation: &str, path: &Path| {
+            events.iter().any(|event| {
+                event["fields"]["operation"] == operation
+                    && event["fields"]["path"] == path.display().to_string()
+            })
+        };
+        let root = raw_mirror_root(&data);
+        let manifest = root.join(&record.manifest_relative_path);
+        assert!(observed("fstat_source", &source));
+        assert!(observed(
+            "fstat_mutation_lock",
+            &root.join(RAW_MIRROR_MUTATION_LOCK_FILE)
+        ));
+        assert!(observed(
+            "publish_blob",
+            &root.join(&record.blob_relative_path)
+        ));
+        assert!(observed("publish_manifest", &manifest));
+        assert!(observed("replace_manifest", &manifest));
+        assert!(observed(
+            "replace_manifest",
+            &root.join(".usage-generation")
+        ));
+        for operation in [
+            "create_file",
+            "write_manifest",
+            "remove_temp_file",
+            "remove_temp_dir",
+        ] {
+            assert!(
+                events.iter().any(|event| {
+                    event["fields"]["operation"] == operation
+                        && event["fields"]["path"]
+                            .as_str()
+                            .is_some_and(|path| Path::new(path).starts_with(root.join("tmp")))
+                }),
+                "missing staging trace for {operation}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(observed("open_parent_for_sync", &root.join("manifests")));
+            assert!(observed("sync_parent", &root.join("manifests")));
+        }
+        assert!(completed.load(Ordering::Relaxed) > 0);
+        assert!(
+            raw_mirror_io_snapshot()
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| {
+                    !entry["path"]
+                        .as_str()
+                        .is_some_and(|path| Path::new(path).starts_with(&root))
+                })
+        );
+        assert_eq!(read_source_bytes(&data, &record.manifest_id)?, original);
+        assert_eq!(fs::read_dir(root.join("tmp"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn gh538_cancellation_does_not_skip_publication_cleanup_or_durability() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let staging = temp.path().join("staging");
+        fs::create_dir(&staging)?;
+        let path = staging.join("staged.raw");
+        fs::write(&path, b"a completed write still needs cleanup")?;
+        let completed = Arc::new(AtomicU64::new(0));
+        let progress = Arc::clone(&completed);
+        let _observer = observe_raw_mirror_io(
+            Arc::new(move || {
+                progress.fetch_add(1, Ordering::Relaxed);
+            }),
+            Arc::new(|| true),
+        );
+        assert_eq!(
+            raw_mirror_symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(completed.load(Ordering::Relaxed), 0);
+        sync_parent_unconditionally(&path)?;
+        #[cfg(not(windows))]
+        assert_eq!(
+            completed.load(Ordering::Relaxed),
+            2,
+            "the directory open and sync must still complete"
+        );
+        let before_cleanup = completed.load(Ordering::Relaxed);
+        remove_temp_best_effort(&path);
+        remove_empty_temp_dir_best_effort(&staging);
+        assert_eq!(completed.load(Ordering::Relaxed), before_cleanup + 2);
+        assert!(!path.try_exists()?);
+        assert!(!staging.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gh538_dangling_manifest_symlink_is_refused_before_staging() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = ensure_raw_mirror_root(temp.path())?;
+        let manifests = root.join("manifests");
+        ensure_private_dir_descendant(&root, &manifests)?;
+        let manifest = manifests.join("pending.json");
+        let absent = temp.path().join("absent.json");
+        std::os::unix::fs::symlink(&absent, &manifest)?;
+        let error = publish_manifest_bytes_create_new(&root, &manifest, b"{}", &"a".repeat(64))
+            .expect_err("a dangling symlink is an existing unsafe manifest, not an absent path");
+        assert!(error.to_string().contains("symlink"), "{error:#}");
+        assert!(fs::symlink_metadata(&manifest)?.file_type().is_symlink());
+        assert!(!absent.try_exists()?);
+        let staging = root.join("tmp");
+        assert!(
+            !staging.try_exists()? || fs::read_dir(staging)?.count() == 0,
+            "refusing a symlink must not leak an unowned manifest staging file"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gh538_blocked_io_names_its_path_without_fabricating_progress() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("blocked-manifest.json");
+        let completed = Arc::new(AtomicU64::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_path = path.clone();
+        let worker_completed = Arc::clone(&completed);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_raw_mirror_io(
+                Arc::new(move || {
+                    worker_completed.fetch_add(1, Ordering::Relaxed);
+                }),
+                Arc::new(|| false),
+            );
+            raw_mirror_io("symlink_metadata", &worker_path, || {
+                started_tx.send(()).map_err(std::io::Error::other)?;
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(std::io::Error::other)?;
+                Ok(())
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let snapshot = raw_mirror_io_snapshot();
+        let active = snapshot
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == json!(path))
+            .expect("the blocked operation must remain attributable");
+        assert_eq!(active["operation"], "symlink_metadata");
+        assert!(active["elapsed_ms"].is_u64());
+        assert_eq!(completed.load(Ordering::Relaxed), 0);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(completed.load(Ordering::Relaxed), 1);
+        assert!(
+            raw_mirror_io_snapshot()
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["path"] != json!(path))
+        );
+    }
+
+    #[test]
+    fn gh538_blob_verification_observes_cancellation_between_real_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("blob.raw");
+        fs::write(&path, vec![b'x'; 256 * 1024]).unwrap();
+        let completed = Arc::new(AtomicU64::new(0));
+        let tick_completed = Arc::clone(&completed);
+        let cancel_completed = Arc::clone(&completed);
+        let _observer = observe_raw_mirror_io(
+            Arc::new(move || {
+                tick_completed.fetch_add(1, Ordering::Relaxed);
+            }),
+            Arc::new(move || cancel_completed.load(Ordering::Relaxed) >= 5),
+        );
+        // Metadata, open, fstat, identity restat and one 64 KiB read complete; the
+        // next read is cancelled, so a large verification is interruptible.
+        let error = file_blake3(&path).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(completed.load(Ordering::Relaxed), 5);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 256 * 1024);
+    }
+
+    #[test]
+    fn gh538_repeated_db_links_do_not_mutate_the_mirror() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("archive");
+        let source = temp.path().join("session.jsonl");
+        fs::write(&source, b"{\"message\":\"retained recovery evidence\"}\n").unwrap();
+        // This checks repeated link updates, independently of the machine's
+        // production retention settings. Keep real admission and a nonzero
+        // reserve while budgeting for this tiny fixture.
+        let record = policy::capture(
+            RawMirrorCaptureInput {
+                data_dir: &data_dir,
+                provider: "codex",
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &source,
+                db_links: &[],
+            },
+            RAW_MIRROR_CHUNK_THRESHOLD_BYTES,
+            RAW_MIRROR_CHUNK_SIZE_BYTES,
+            policy::RawMirrorRetentionPolicy {
+                max_bytes: 1024 * 1024,
+                min_free_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let links = [RawMirrorDbLink {
+            conversation_id: Some(42),
+            message_count: Some(1),
+            source_path: Some(source.display().to_string()),
+            started_at_ms: Some(123),
+        }];
+        merge_manifest_db_links(&data_dir, &record.manifest_relative_path, &links).unwrap();
+        let root = raw_mirror_root(&data_dir);
+        let manifest_path = root.join(&record.manifest_relative_path);
+        let generation_path = root.join(".usage-generation");
+        let before = fs::read(&manifest_path).unwrap();
+        let generation = fs::read(&generation_path).unwrap();
+        let manifest_mtime = fs::metadata(&manifest_path).unwrap().modified().unwrap();
+        let tmp_mtime = fs::metadata(root.join("tmp")).unwrap().modified().unwrap();
+        for _ in 0..128 {
+            merge_manifest_db_links(&data_dir, &record.manifest_relative_path, &links).unwrap();
+        }
+        assert_eq!(fs::read(&manifest_path).unwrap(), before);
+        assert_eq!(fs::read(&generation_path).unwrap(), generation);
+        assert_eq!(
+            fs::metadata(&manifest_path).unwrap().modified().unwrap(),
+            manifest_mtime
+        );
+        assert_eq!(
+            fs::metadata(root.join("tmp")).unwrap().modified().unwrap(),
+            tmp_mtime
+        );
+        assert_eq!(
+            read_validated_raw_mirror_manifest(&root, &record.manifest_id)
+                .unwrap()
+                .db_links,
+            links
+        );
+    }
 
     #[test]
     fn gh447_sensitive_containers_refuse_capture_before_reading_or_creating_mirrors() {
@@ -3592,7 +4316,7 @@ mod tests {
         let bytes = br#"{"schemaVersion":1,"value":{"entries":[{"kind":"secret-request","content":"excluded-secret"}]}}"#;
         fs::write(&source, bytes).unwrap();
         let modified = fs::metadata(&source).unwrap().modified().unwrap();
-        for provider in ["grok_bot", "shelley"] {
+        for provider in ["grok_bot", "shelley", "pi_durable", "zcode"] {
             for source_path in [&source, &temp.path().join("missing.blob")] {
                 let result = capture_source_file(RawMirrorCaptureInput {
                     data_dir: &data_dir,
@@ -3628,6 +4352,138 @@ mod tests {
             !control.already_present,
             "ordinary providers remain capturable"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_refuses_a_sidecar_with_a_nonregular_owner() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let owner = temp.path().join("store");
+        let _listener = std::os::unix::net::UnixListener::bind(&owner)?;
+        let sidecar = temp.path().join("store-wal");
+        fs::write(&sidecar, b"fixture sidecar")?;
+        let data = temp.path().join("archive");
+        let result = crate::raw_mirror::capture_source_file(RawMirrorCaptureInput {
+            data_dir: &data,
+            provider: "opencode",
+            source_id: "local",
+            origin_kind: "local",
+            origin_host: None,
+            source_path: &sidecar,
+            db_links: &[],
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("not a regular file")
+        );
+        assert!(!data.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_retries_a_source_rotated_after_admission() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("archive");
+        let source = temp.path().join("session.jsonl");
+        fs::write(&source, b"old log\n")?;
+        let rotated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observer = observe_raw_mirror_io(
+            Arc::new({
+                let source = source.clone();
+                let data = data.clone();
+                let rotated = Arc::clone(&rotated);
+                move || {
+                    // The mirror is initialized after source classification.
+                    if data.is_dir() && !rotated.swap(true, Ordering::Relaxed) {
+                        fs::rename(&source, source.with_extension("old")).unwrap();
+                        fs::write(&source, b"replacement log\n").unwrap();
+                    }
+                }
+            }),
+            Arc::new(|| false),
+        );
+        let input = RawMirrorCaptureInput {
+            data_dir: &data,
+            provider: "codex",
+            source_id: "local",
+            origin_kind: "local",
+            origin_host: None,
+            source_path: &source,
+            db_links: &[],
+        };
+        let error = crate::raw_mirror::capture_source_file(input.clone()).unwrap_err();
+        drop(observer);
+        assert!(rotated.load(Ordering::Relaxed));
+        assert!(error.to_string().contains("changed identity"));
+        assert_eq!(storage_summary(&data).manifest_count, 0);
+        let fresh = crate::raw_mirror::capture_source_file(input)?;
+        assert_eq!(
+            read_source_bytes(&data, &fresh.manifest_id)?,
+            b"replacement log\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gh573_zcode_identity_refuses_other_provider_capture_and_future_schema() -> Result<()> {
+        use crate::franken_sync::Connection;
+
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("archive");
+        let source = temp.path().join("custom-history");
+        let connection = Connection::open(source.to_string_lossy().as_ref())?;
+        connection.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             CREATE TABLE zcode_database_identity (id TEXT PRIMARY KEY);
+             CREATE TABLE local_setting (value TEXT);
+             INSERT INTO local_setting VALUES ('private-setting-must-not-be-mirrored');",
+        )?;
+        drop(connection);
+        let bytes = fs::read(&source)?;
+        // This is deliberately not a currently supported session schema.
+        // The privacy boundary depends only on the identity table.
+        for provider in ["opencode", "claude", "unknown"] {
+            let result = crate::raw_mirror::capture_source_file(RawMirrorCaptureInput {
+                data_dir: &data_dir,
+                provider,
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &source,
+                db_links: &[],
+            });
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with("disabled_sensitive_container:"),
+                "another connector's pre-parse fallback must not copy ZCode"
+            );
+            assert!(!data_dir.exists());
+        }
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut filename = source.as_os_str().to_os_string();
+            filename.push(suffix);
+            let sidecar = PathBuf::from(filename);
+            fs::write(&sidecar, b"private-database-sidecar")?;
+            let result = crate::raw_mirror::capture_source_file(RawMirrorCaptureInput {
+                data_dir: &data_dir,
+                provider: "opencode",
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &sidecar,
+                db_links: &[],
+            });
+            // An unreadable owner is refused too: no guessed safe identity.
+            assert!(result.is_err());
+            assert!(!data_dir.exists());
+        }
+        assert_eq!(fs::read(&source)?, bytes);
+        Ok(())
     }
 
     #[test]
@@ -3798,9 +4654,9 @@ mod tests {
         )
         .expect("capture appended chunked version");
 
-        assert_eq!(first.storage_kind, RAW_MIRROR_FIXED_CHUNKS_KIND);
+        assert_eq!(first.storage_kind, RAW_MIRROR_FIXED_CHUNKS_V2_KIND);
         assert_eq!(first.chunk_count, 3);
-        assert_eq!(second.storage_kind, RAW_MIRROR_FIXED_CHUNKS_KIND);
+        assert_eq!(second.storage_kind, RAW_MIRROR_FIXED_CHUNKS_V2_KIND);
         assert_eq!(second.chunk_count, 4);
         assert_eq!(
             read_source_bytes(&data_dir, &first.manifest_id).expect("reconstruct first version"),
@@ -4204,7 +5060,7 @@ mod tests {
         )
         .expect("capture without chunking");
 
-        assert_eq!(chunked.storage_kind, RAW_MIRROR_FIXED_CHUNKS_KIND);
+        assert_eq!(chunked.storage_kind, RAW_MIRROR_FIXED_CHUNKS_V2_KIND);
         assert_eq!(whole.storage_kind, "whole_blob_v1");
         assert_ne!(chunked.manifest_id, whole.manifest_id);
         assert_eq!(
@@ -4230,12 +5086,18 @@ mod tests {
                         .expect("first chunk path"),
                     blob_blake3: first_chunk_blake3,
                     blob_size_bytes: u64::MAX,
+                    encoding: None,
+                    content_blake3: None,
+                    content_size_bytes: None,
                 },
                 RawMirrorChunkRef {
                     blob_relative_path: raw_mirror_blob_relative_path(&second_chunk_blake3)
                         .expect("second chunk path"),
                     blob_blake3: second_chunk_blake3,
                     blob_size_bytes: 1,
+                    encoding: None,
+                    content_blake3: None,
+                    content_size_bytes: None,
                 },
             ],
         };
@@ -4606,9 +5468,19 @@ mod tests {
             std::slice::from_ref(&db_link),
         )
         .expect_err("symlink manifest should be rejected");
+        assert_eq!(
+            err.to_string(),
+            "raw mirror manifest path contains a symlink"
+        );
+        assert_eq!(
+            fs::read(&outside).expect("unchanged outside manifest"),
+            b"{}"
+        );
         assert!(
-            err.to_string().contains("symlink raw mirror manifest"),
-            "unexpected symlink-manifest error: {err}"
+            fs::symlink_metadata(manifest_dir.join("link.json"))
+                .expect("preserved manifest symlink")
+                .file_type()
+                .is_symlink()
         );
     }
 
@@ -5788,6 +6660,278 @@ mod tests {
     }
 
     #[test]
+    fn prune_keep_latest_retires_superseded_captures_but_never_a_sources_only_copy() {
+        const DAY_MS: i64 = 86_400_000;
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let root = raw_mirror_root(&data_dir);
+        // 64-byte chunks make successive captures of an appended transcript
+        // share their leading chunks, as 256 KiB chunks do on real logs.
+        let capture = |source_id: &str, source_path: &Path, age_ms: i64| {
+            let record = capture_source_file_with_chunk_policy(
+                RawMirrorCaptureInput {
+                    data_dir: &data_dir,
+                    provider: "codex",
+                    source_id,
+                    origin_kind: "local",
+                    origin_host: None,
+                    source_path,
+                    db_links: &[],
+                },
+                1,
+                64,
+            )
+            .expect("capture source");
+            let manifest_path = root.join(&record.manifest_relative_path);
+            let mut manifest = read_raw_mirror_manifest(&manifest_path).expect("manifest");
+            manifest.captured_at_ms = now_ms().saturating_sub(age_ms);
+            manifest.manifest_blake3 = Some(raw_mirror_manifest_blake3(&manifest));
+            fs::write(
+                &manifest_path,
+                serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
+            )
+            .expect("backdate manifest");
+            record
+        };
+
+        // A transcript appended to between three index runs.
+        let active = temp.path().join("active.jsonl");
+        let mut content = Vec::new();
+        let mut runs = Vec::new();
+        for run in 0..3_u8 {
+            let text = blake3::hash(&[run]).to_hex();
+            content.extend(format!("{{\"run\":{run},\"text\":\"{text}\"}}\n").into_bytes());
+            fs::write(&active, &content).expect("append to transcript");
+            runs.push(capture("local", &active, (3 - i64::from(run)) * DAY_MS));
+        }
+        // A session captured once, before anything else: the only copy of its
+        // source, and the first capture a size rule reaches.
+        let lone = temp.path().join("lone.jsonl");
+        fs::write(&lone, b"{\"text\":\"only copy\"}\n").expect("write lone session");
+        let only_copy = capture("local", &lone, 5 * DAY_MS);
+        // The same path captured from another machine is a different source,
+        // even though it is older than every local capture of that path.
+        let laptop = capture("laptop", &active, 4 * DAY_MS);
+
+        let size_only = prune(
+            &data_dir,
+            RawMirrorPruneOptions {
+                max_size_bytes: Some(0),
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .expect("size-only preview");
+        assert_eq!(
+            size_only.planned_manifest_count, 5,
+            "without keep-latest a size rule retires every capture, the only copy included"
+        );
+
+        let preview = prune(
+            &data_dir,
+            RawMirrorPruneOptions {
+                keep_latest: Some(1),
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .expect("keep-latest preview");
+        let mut planned = preview
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "manifest")
+            .map(|entry| (entry.path.as_str(), entry.reason.as_str()))
+            .collect::<Vec<_>>();
+        planned.sort_unstable();
+        let mut superseded = vec![
+            (
+                runs[0].manifest_relative_path.as_str(),
+                "superseded by the newest 1 captures of its source file",
+            ),
+            (
+                runs[1].manifest_relative_path.as_str(),
+                "superseded by the newest 1 captures of its source file",
+            ),
+        ];
+        superseded.sort_unstable();
+        assert_eq!(planned, superseded);
+        assert_eq!(preview.keep_latest, Some(1));
+
+        // Combined with a size rule that wants everything gone, the newest
+        // capture of each source still survives.
+        let report = prune(
+            &data_dir,
+            RawMirrorPruneOptions {
+                max_size_bytes: Some(0),
+                keep_latest: Some(1),
+                apply: true,
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .expect("keep-latest apply");
+        assert_eq!(report.applied_manifest_count, 2);
+        assert!(!root.join(&runs[0].manifest_relative_path).exists());
+        assert!(!root.join(&runs[1].manifest_relative_path).exists());
+        assert_eq!(
+            read_source_bytes(&data_dir, &runs[2].manifest_id).expect("newest capture"),
+            content
+        );
+        assert_eq!(
+            read_source_bytes(&data_dir, &laptop.manifest_id).expect("laptop capture"),
+            content
+        );
+        assert_eq!(
+            read_source_bytes(&data_dir, &only_copy.manifest_id).expect("only copy"),
+            b"{\"text\":\"only copy\"}\n"
+        );
+        let summary = storage_summary(&data_dir);
+        assert_eq!(summary.manifest_count, 3);
+        assert_eq!(summary.orphan_blob_count, 0);
+        assert_eq!(summary.missing_blob_count, 0);
+        assert!(
+            report.applied_blob_count > 0,
+            "the superseded captures' unshared tail chunks and descriptors are reclaimed"
+        );
+
+        let again = prune(
+            &data_dir,
+            RawMirrorPruneOptions {
+                keep_latest: Some(1),
+                apply: true,
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .expect("second keep-latest apply");
+        assert_eq!(again.planned_manifest_count, 0);
+
+        let zero = prune(
+            &data_dir,
+            RawMirrorPruneOptions {
+                keep_latest: Some(0),
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .expect_err("keep-latest 0 would retire every capture");
+        assert!(zero.to_string().contains("at least one capture per source"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_reclaims_abandoned_capture_staging_only_unscoped_and_after_an_hour() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, SystemTime};
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let root = raw_mirror_root(&data_dir);
+        let source = temp.path().join("session.jsonl");
+        fs::write(&source, b"{\"text\":\"kept\"}\n").expect("write source");
+        let captured = capture_source_file(RawMirrorCaptureInput {
+            data_dir: &data_dir,
+            provider: "codex",
+            source_id: "local",
+            origin_kind: "local",
+            origin_host: None,
+            source_path: &source,
+            db_links: &[],
+        })
+        .expect("capture source");
+        let tmp = root.join("tmp");
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let staging = |dir: PathBuf, bytes: &[u8], modified: Option<SystemTime>| {
+            fs::create_dir_all(&dir).expect("staging dir");
+            let file = dir.join(".blob.4242.1.0.tmp");
+            fs::write(&file, bytes).expect("staging file");
+            if let Some(modified) = modified {
+                for path in [&file, &dir] {
+                    std::fs::File::open(path)
+                        .expect("open staging entry")
+                        .set_times(fs::FileTimes::new().set_modified(modified))
+                        .expect("backdate staging entry");
+                }
+            }
+            dir
+        };
+        // What a capture killed mid-copy leaves behind.
+        let abandoned = staging(
+            tmp.join("capture.4242.1791900000000000000.7"),
+            b"0123456789",
+            Some(two_hours_ago),
+        );
+        let recent = staging(
+            tmp.join("capture.4243.1791900000000000000.8"),
+            b"young",
+            None,
+        );
+        let unrelated = staging(tmp.join("not-a-capture"), b"other", Some(two_hours_ago));
+        let outside = staging(temp.path().join("outside"), b"outside", Some(two_hours_ago));
+        let link = tmp.join("capture.4244.1791900000000000000.9");
+        symlink(&outside, &link).expect("staging-named symlink");
+
+        let preview = prune(
+            &data_dir,
+            RawMirrorPruneOptions {
+                keep_latest: Some(1),
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .expect("preview");
+        let planned = preview
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "staging")
+            .map(|entry| (entry.path.as_str(), entry.size_bytes))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            planned,
+            vec![("tmp/capture.4242.1791900000000000000.7", 10)]
+        );
+        assert_eq!(preview.planned_staging_count, 1);
+        assert_eq!(preview.planned_reclaim_bytes, 10);
+        assert!(abandoned.exists(), "a preview removes nothing");
+
+        // Staging cannot be attributed to a provider, so a scoped prune leaves it.
+        let scoped = prune(
+            &data_dir,
+            RawMirrorPruneOptions {
+                keep_latest: Some(1),
+                providers: vec!["codex".to_string()],
+                apply: true,
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .expect("scoped apply");
+        assert_eq!(scoped.planned_staging_count, 0);
+        assert!(abandoned.exists());
+
+        let applied = prune(
+            &data_dir,
+            RawMirrorPruneOptions {
+                keep_latest: Some(1),
+                apply: true,
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .expect("apply");
+        assert_eq!(applied.applied_staging_count, 1);
+        assert_eq!(applied.applied_reclaim_bytes, 10);
+        assert!(!abandoned.exists());
+        assert!(recent.exists(), "staging written within the hour stays");
+        assert!(
+            unrelated.exists(),
+            "only capture.<pid>.<nanos>.<nonce> names are staging"
+        );
+        assert!(
+            fs::symlink_metadata(&link).is_ok() && outside.join(".blob.4242.1.0.tmp").exists(),
+            "a staging-named symlink is neither followed nor removed"
+        );
+        assert_eq!(
+            read_source_bytes(&data_dir, &captured.manifest_id).expect("published capture"),
+            b"{\"text\":\"kept\"}\n"
+        );
+        let audit = fs::read_to_string(root.join("pruned.jsonl")).expect("prune audit");
+        assert!(audit.contains("\"kind\":\"staging\""));
+    }
+
+    #[test]
     fn capture_source_file_revalidates_cached_blob_contents() {
         let temp = tempfile::TempDir::new().expect("tempdir");
         let data_dir = temp.path().join("cass-data");
@@ -6551,6 +7695,44 @@ mod tests {
         assert!(
             err.to_string().contains("symlink source"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn capture_source_file_routes_through_policy_and_pauses_when_budget_exceeded() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let source_path = temp.path().join("oversized.jsonl");
+        let payload = vec![b'x'; 2048];
+        fs::write(&source_path, &payload).expect("write source");
+
+        let err = policy::capture(
+            RawMirrorCaptureInput {
+                data_dir: &data_dir,
+                provider: "codex",
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &source_path,
+                db_links: &[],
+            },
+            RAW_MIRROR_CHUNK_THRESHOLD_BYTES,
+            RAW_MIRROR_CHUNK_SIZE_BYTES,
+            policy::RawMirrorRetentionPolicy {
+                max_bytes: 32,
+                min_free_bytes: 0,
+            },
+        )
+        .expect_err("capture exceeding retention budget should pause");
+
+        let paused = err
+            .downcast_ref::<policy::RawMirrorCapturePaused>()
+            .expect("error should downcast to RawMirrorCapturePaused");
+        assert_eq!(paused.max_bytes, 32);
+        assert!(paused.requested_bytes >= 2048);
+        assert!(
+            !data_dir.join("raw-mirror/v1/manifests").exists(),
+            "paused capture must not publish manifests"
         );
     }
 }

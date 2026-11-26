@@ -96,7 +96,17 @@
       "found": false
     },
     {
+      "name": "continue",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
       "name": "antigravity",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
+      "name": "pi_durable",
       "path": "(not detected)",
       "found": false
     },
@@ -177,6 +187,11 @@
     },
     {
       "name": "shelley",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
+      "name": "zcode",
       "path": "(not detected)",
       "found": false
     }

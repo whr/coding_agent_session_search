@@ -57,6 +57,9 @@ schemas: (auto-generated from contract)
       - max_fields: integer
       - max_limit: integer
     - mistake_recoveries: array
+    - source_ingest_reuse: object
+      - disabled_by: ?
+      - enabled: boolean
     - version: string
     - workflows: array
   diag:
@@ -238,6 +241,7 @@ schemas: (auto-generated from contract)
       - db_without_raw_mirror_count: integer
       - earliest_started_at_ms: ?
       - latest_started_at_ms: ?
+      - mirror_alias_of_linked_count: integer
       - mirror_without_db_link_count: integer
       - missing_current_source_count: integer
       - notes: array
@@ -403,6 +407,7 @@ schemas: (auto-generated from contract)
       - hollow: boolean
       - last_indexed_at: ?
       - live_documents: ?
+      - manifest_source: ?
       - partial: boolean
       - partial_reason: ?
       - quarantined_conversations: integer
@@ -688,6 +693,7 @@ schemas: (auto-generated from contract)
       - fast_tier: object
         - completed_at: ?
         - conversation_count: ?
+        - coverage: object
         - current_db_matches: ?
         - doc_count: ?
         - embedder_id: ?
@@ -709,6 +715,7 @@ schemas: (auto-generated from contract)
       - quality_tier: object
         - completed_at: ?
         - conversation_count: ?
+        - coverage: object
         - current_db_matches: ?
         - doc_count: ?
         - embedder_id: ?
@@ -920,6 +927,7 @@ schemas: (auto-generated from contract)
       - db_without_raw_mirror_count: integer
       - earliest_started_at_ms: ?
       - latest_started_at_ms: ?
+      - mirror_alias_of_linked_count: integer
       - mirror_without_db_link_count: integer
       - missing_current_source_count: integer
       - notes: array
@@ -2569,6 +2577,7 @@ schemas: (auto-generated from contract)
       - fast_tier: object
         - completed_at: ?
         - conversation_count: ?
+        - coverage: object
         - current_db_matches: ?
         - doc_count: ?
         - embedder_id: ?
@@ -2590,6 +2599,7 @@ schemas: (auto-generated from contract)
       - quality_tier: object
         - completed_at: ?
         - conversation_count: ?
+        - coverage: object
         - current_db_matches: ?
         - doc_count: ?
         - embedder_id: ?
@@ -2873,6 +2883,7 @@ schemas: (auto-generated from contract)
     - ingest_quarantine: object
       - circuit_breaker_active: boolean
       - circuit_breaker_limit: integer
+      - deferred_conversations: integer
       - newest_last_attempt_at_ms: ?
       - quarantine_files: array
       - quarantined_conversations: integer
@@ -2908,6 +2919,31 @@ schemas: (auto-generated from contract)
     - policy_registry: object
       - controllers: array
       - schema_version: string
+    - raw_mirror_capture: object
+      - capture_enabled: boolean
+      - configuration: object
+        - max_bytes: ?
+        - min_free_bytes: ?
+        - status: string
+      - last_run: ?
+        - capture_enabled: boolean
+        - capture_paused: boolean
+        - completed: boolean
+        - counters_exact: boolean
+        - finished_at_ms: ?
+        - last_pause: ?
+        - max_bytes: ?
+        - min_free_bytes: ?
+        - pause_attempts: integer
+        - requested_reservation_bytes: integer
+        - run_id: string
+        - schema_version: integer
+        - skipped_sources: integer
+        - skipped_sources_exact: boolean
+        - started_at_ms: integer
+        - updated_at_ms: integer
+      - receipt_status: string
+      - status: string
     - rebuild_progress: object
       - active: boolean
       - completion_ratio: ?
@@ -3011,6 +3047,7 @@ schemas: (auto-generated from contract)
         - hollow: boolean
         - last_indexed_at: ?
         - live_documents: ?
+        - manifest_source: ?
         - partial: boolean
         - partial_reason: ?
         - quarantined_conversations: integer
@@ -3024,6 +3061,7 @@ schemas: (auto-generated from contract)
       - ingest_quarantine: object
         - circuit_breaker_active: boolean
         - circuit_breaker_limit: integer
+        - deferred_conversations: integer
         - newest_last_attempt_at_ms: ?
         - quarantine_files: array
         - quarantined_conversations: integer
@@ -3033,6 +3071,7 @@ schemas: (auto-generated from contract)
         - schema_version: integer
         - status: string
       - pending: object
+        - lexical_replay: ?
         - orphaned: boolean
         - sessions: integer
         - watch_active: boolean
@@ -3042,6 +3081,7 @@ schemas: (auto-generated from contract)
       - rebuild: object
         - active: boolean
         - engine_incompatible: boolean
+        - expected_docs_scan: ?
         - indexed_docs: ?
         - job_id: ?
         - job_kind: ?
@@ -3082,6 +3122,11 @@ schemas: (auto-generated from contract)
         - status: string
         - summary: string
         - vector_index_path: ?
+      - source_scan: object
+        - age_seconds: ?
+        - interval_seconds: integer
+        - last_completed_at_ms: ?
+        - overdue: ?
     - status: string
     - warnings: array
   index:
@@ -3097,6 +3142,19 @@ schemas: (auto-generated from contract)
     - lexical_update_deferred: boolean
     - messages: ?
     - quarantined_conversations: integer
+    - rebuild_profile: object
+      - effective: object
+        - page_prep_workers: integer
+        - pipeline_channel_size: integer
+        - pipeline_max_message_bytes_in_flight: integer
+        - staged_merge_workers: integer
+        - staged_shard_builders: integer
+        - steady_batch_fetch_conversations: integer
+        - steady_commit_every_message_bytes: integer
+        - tantivy_writer_threads: integer
+        - workers: integer
+      - name: string
+      - settings: array
     - success: boolean
   introspect:
     - api_version: integer
@@ -3291,6 +3349,7 @@ schemas: (auto-generated from contract)
         - exists: boolean
         - fresh: boolean
         - last_indexed_at: ?
+        - manifest_source: ?
         - partial: ?
         - partial_reason: ?
         - pending_sessions: integer
@@ -3324,6 +3383,18 @@ schemas: (auto-generated from contract)
         - quarantine_status: string
         - quarantined_conversations: integer
       - search_mode: ?
+      - semantic_coverage: object
+        - candidate_window_limited: boolean
+        - current_max_message_id: integer
+        - current_mutation_seq: integer
+        - excluded_candidates: integer
+        - generation: string
+        - indexed_passages: integer
+        - published_at_ms: integer
+        - published_max_message_id: integer
+        - published_mutation_seq: integer
+        - stale_reason: string
+        - status: string
       - semantic_fallback_reason: ?
       - semantic_refinement: ?
       - state: object
@@ -3335,6 +3406,7 @@ schemas: (auto-generated from contract)
         - policy_registry: object
         - rebuild: object
         - semantic: object
+        - source_scan: object
       - storage_integrity: object
         - archive_readability: string
         - attestation_check_depth: string
@@ -3540,6 +3612,7 @@ schemas: (auto-generated from contract)
       - hollow: boolean
       - last_indexed_at: ?
       - live_documents: ?
+      - manifest_source: ?
       - partial: boolean
       - partial_reason: ?
       - quarantined_conversations: integer
@@ -3553,6 +3626,7 @@ schemas: (auto-generated from contract)
     - ingest_quarantine: object
       - circuit_breaker_active: boolean
       - circuit_breaker_limit: integer
+      - deferred_conversations: integer
       - newest_last_attempt_at_ms: ?
       - quarantine_files: array
       - quarantined_conversations: integer
@@ -3563,6 +3637,7 @@ schemas: (auto-generated from contract)
       - status: string
     - initialized: boolean
     - pending: object
+      - lexical_replay: ?
       - orphaned: boolean
       - sessions: integer
       - watch_active: boolean
@@ -3570,9 +3645,39 @@ schemas: (auto-generated from contract)
       - controllers: array
       - schema_version: string
     - quarantine: object
+    - raw_mirror_capture: object
+      - capture_enabled: boolean
+      - configuration: object
+        - max_bytes: ?
+        - min_free_bytes: ?
+        - status: string
+      - last_run: ?
+        - capture_enabled: boolean
+        - capture_paused: boolean
+        - completed: boolean
+        - counters_exact: boolean
+        - finished_at_ms: ?
+        - last_pause: ?
+        - max_bytes: ?
+        - min_free_bytes: ?
+        - pause_attempts: integer
+        - requested_reservation_bytes: integer
+        - run_id: string
+        - schema_version: integer
+        - skipped_sources: integer
+        - skipped_sources_exact: boolean
+        - started_at_ms: integer
+        - updated_at_ms: integer
+      - receipt_status: string
+      - status: string
     - rebuild: object
       - active: boolean
       - engine_incompatible: boolean
+      - expected_docs_scan: ?
+        - expected_docs_so_far: integer
+        - last_conversation_id: integer
+        - max_conversation_id: integer
+        - saved_at: ?
       - indexed_docs: ?
       - job_id: ?
       - job_kind: ?
@@ -3676,6 +3781,7 @@ schemas: (auto-generated from contract)
       - fast_tier: object
         - completed_at: ?
         - conversation_count: ?
+        - coverage: object
         - current_db_matches: ?
         - doc_count: ?
         - embedder_id: ?
@@ -3697,6 +3803,7 @@ schemas: (auto-generated from contract)
       - quality_tier: object
         - completed_at: ?
         - conversation_count: ?
+        - coverage: object
         - current_db_matches: ?
         - doc_count: ?
         - embedder_id: ?
@@ -3710,6 +3817,11 @@ schemas: (auto-generated from contract)
       - status: string
       - summary: string
       - vector_index_path: ?
+    - source_scan: object
+      - age_seconds: ?
+      - interval_seconds: integer
+      - last_completed_at_ms: ?
+      - overdue: ?
     - status: string
     - storage_integrity: object
       - archive_readability: string
@@ -3746,9 +3858,11 @@ schemas: (auto-generated from contract)
         - reserved_cores: integer
       - schema_version: string
       - topology: object
+        - host_memory_total_bytes: ?
         - llc_groups: integer
         - logical_cpus: integer
         - memory_available_bytes: ?
+        - memory_limit_source: ?
         - memory_total_bytes: ?
         - numa_nodes: integer
         - physical_cores: integer
@@ -3936,6 +4050,7 @@ schemas: (auto-generated from contract)
       - hollow: boolean
       - last_indexed_at: ?
       - live_documents: ?
+      - manifest_source: ?
       - partial: boolean
       - partial_reason: ?
       - quarantined_conversations: integer
@@ -3949,6 +4064,7 @@ schemas: (auto-generated from contract)
     - ingest_quarantine: object
       - circuit_breaker_active: boolean
       - circuit_breaker_limit: integer
+      - deferred_conversations: integer
       - newest_last_attempt_at_ms: ?
       - quarantine_files: array
       - quarantined_conversations: integer
@@ -3959,6 +4075,7 @@ schemas: (auto-generated from contract)
       - status: string
     - initialized: boolean
     - pending: object
+      - lexical_replay: ?
       - orphaned: boolean
       - sessions: integer
       - watch_active: boolean
@@ -3966,9 +4083,39 @@ schemas: (auto-generated from contract)
       - controllers: array
       - schema_version: string
     - quarantine: object
+    - raw_mirror_capture: object
+      - capture_enabled: boolean
+      - configuration: object
+        - max_bytes: ?
+        - min_free_bytes: ?
+        - status: string
+      - last_run: ?
+        - capture_enabled: boolean
+        - capture_paused: boolean
+        - completed: boolean
+        - counters_exact: boolean
+        - finished_at_ms: ?
+        - last_pause: ?
+        - max_bytes: ?
+        - min_free_bytes: ?
+        - pause_attempts: integer
+        - requested_reservation_bytes: integer
+        - run_id: string
+        - schema_version: integer
+        - skipped_sources: integer
+        - skipped_sources_exact: boolean
+        - started_at_ms: integer
+        - updated_at_ms: integer
+      - receipt_status: string
+      - status: string
     - rebuild: object
       - active: boolean
       - engine_incompatible: boolean
+      - expected_docs_scan: ?
+        - expected_docs_so_far: integer
+        - last_conversation_id: integer
+        - max_conversation_id: integer
+        - saved_at: ?
       - indexed_docs: ?
       - job_id: ?
       - job_kind: ?
@@ -4072,6 +4219,7 @@ schemas: (auto-generated from contract)
       - fast_tier: object
         - completed_at: ?
         - conversation_count: ?
+        - coverage: object
         - current_db_matches: ?
         - doc_count: ?
         - embedder_id: ?
@@ -4093,6 +4241,7 @@ schemas: (auto-generated from contract)
       - quality_tier: object
         - completed_at: ?
         - conversation_count: ?
+        - coverage: object
         - current_db_matches: ?
         - doc_count: ?
         - embedder_id: ?
@@ -4106,6 +4255,11 @@ schemas: (auto-generated from contract)
       - status: string
       - summary: string
       - vector_index_path: ?
+    - source_scan: object
+      - age_seconds: ?
+      - interval_seconds: integer
+      - last_completed_at_ms: ?
+      - overdue: ?
     - status: string
     - storage_integrity: object
       - archive_readability: string
@@ -4142,9 +4296,11 @@ schemas: (auto-generated from contract)
         - reserved_cores: integer
       - schema_version: string
       - topology: object
+        - host_memory_total_bytes: ?
         - llc_groups: integer
         - logical_cpus: integer
         - memory_available_bytes: ?
+        - memory_limit_source: ?
         - memory_total_bytes: ?
         - numa_nodes: integer
         - physical_cores: integer
@@ -4206,6 +4362,7 @@ schemas: (auto-generated from contract)
         - inspected: boolean
         - last_indexed_at: ?
         - live_documents: ?
+        - manifest_source: ?
         - partial: boolean
         - partial_reason: ?
         - quarantined_conversations: integer
@@ -4219,6 +4376,7 @@ schemas: (auto-generated from contract)
       - ingest_quarantine: object
         - circuit_breaker_active: boolean
         - circuit_breaker_limit: integer
+        - deferred_conversations: integer
         - inspected: boolean
         - newest_last_attempt_at_ms: ?
         - quarantine_files: array
@@ -4230,12 +4388,14 @@ schemas: (auto-generated from contract)
         - status: string
       - pending: object
         - inspected: boolean
+        - lexical_replay: ?
         - orphaned: boolean
         - sessions: integer
         - watch_active: boolean
       - rebuild: object
         - active: boolean
         - engine_incompatible: boolean
+        - expected_docs_scan: ?
         - indexed_docs: ?
         - inspected: boolean
         - job_id: ?
@@ -4303,6 +4463,11 @@ schemas: (auto-generated from contract)
         - status: string
         - summary: string
         - vector_index_path: ?
+      - source_scan: object
+        - age_seconds: ?
+        - interval_seconds: integer
+        - last_completed_at_ms: ?
+        - overdue: ?
     - recommended_action: ?
     - recommended_commands: array
     - root_cause: object

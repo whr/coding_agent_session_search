@@ -6,6 +6,7 @@
 //! This module keeps cass-specific helpers (paths, role codes) in one place.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,9 +17,14 @@ use half::f16;
 
 pub use frankensearch::index::{Quantization, SearchParams, VectorIndex, VectorIndexWriter};
 
+use crate::search::privacy::PrivacySnapshot;
 use crate::search::query::SearchFilters;
+use crate::search::semantic_coverage::{
+    SemanticParentReader, ensure_same_file_metadata, semantic_coverage_generation,
+};
+use crate::search::semantic_manifest::SemanticCoverageCertificate;
 use crate::sources::provenance::{LOCAL_SOURCE_ID, SourceFilter, SourceKind};
-use crate::storage::sqlite::FrankenStorage;
+use crate::storage::sqlite::{FrankenStorage, SemanticArchiveState};
 
 /// Directory under the cass data dir where vector artifacts are stored.
 pub const VECTOR_INDEX_DIR: &str = "vector_index";
@@ -79,6 +85,8 @@ pub fn vector_index_path(data_dir: &Path, embedder_id: &str) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticProgressiveUnavailableReason {
+    /// Conversation title/body fusion selects one complete bounded result set.
+    TitleFusionRequiresSinglePass,
     /// Exact serving retains an opened FSVI owner, but the requested
     /// progressive/two-tier constructor cannot consume that owner without
     /// reopening a pathname and risking post-validation replacement.
@@ -107,6 +115,7 @@ impl SemanticProgressiveUnavailableReason {
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
+            Self::TitleFusionRequiresSinglePass => "title_fusion_requires_single_pass",
             Self::OwnerBackedReaderRequired => "owner_backed_reader_required",
             Self::MultipleExactShards => "multiple_exact_shards",
             Self::FastArtifactMissing => "fast_artifact_missing",
@@ -170,6 +179,61 @@ pub struct SemanticIndexArtifact {
     ann_path: Option<PathBuf>,
     ann_unavailable_reason: Option<SemanticAnnUnavailableReason>,
     owner_backed_progressive_reader: bool,
+    coverage: Option<Arc<CertifiedSemanticArtifact>>,
+    privacy: Option<PrivacySnapshot>,
+    legacy_authority: Option<SemanticArchiveState>,
+}
+
+/// Coverage observed in the same canonical snapshot as this query's hydrated
+/// hits. Passage counts and row-ID bounds are not a coverage percentage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SemanticCoverageSnapshot {
+    pub status: &'static str,
+    pub generation: String,
+    pub published_at_ms: i64,
+    pub published_mutation_seq: u64,
+    pub current_mutation_seq: u64,
+    pub published_max_message_id: i64,
+    pub current_max_message_id: i64,
+    pub indexed_passages: u64,
+    pub excluded_candidates: usize,
+    pub candidate_window_limited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<&'static str>,
+}
+
+impl SemanticCoverageSnapshot {
+    pub(crate) fn at_snapshot(
+        certificate: &SemanticCoverageCertificate,
+        current_mutation_seq: u64,
+        current_max_message_id: i64,
+    ) -> Self {
+        let current = certificate.mutation_seq == current_mutation_seq
+            && certificate.max_message_id == current_max_message_id;
+        Self {
+            status: if current { "complete" } else { "partial" },
+            generation: semantic_coverage_generation(certificate),
+            published_at_ms: certificate.published_at_ms,
+            published_mutation_seq: certificate.mutation_seq,
+            current_mutation_seq,
+            published_max_message_id: certificate.max_message_id,
+            current_max_message_id,
+            indexed_passages: certificate.doc_count,
+            excluded_candidates: 0,
+            candidate_window_limited: false,
+            stale_reason: (!current).then_some("archive_changed_since_publication"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CertifiedSemanticArtifact {
+    certificate: SemanticCoverageCertificate,
+    snapshot: SemanticCoverageSnapshot,
+    parents: Arc<SemanticParentReader>,
+    vector_file: File,
+    vector_metadata: Metadata,
+    current_pointer: PathBuf,
 }
 
 impl SemanticIndexArtifact {
@@ -193,7 +257,17 @@ impl SemanticIndexArtifact {
         };
         let fsvi_path = freeze(fsvi_path.into());
         let ann_path = ann_path.map(freeze);
-        reject_final_component_symlink("FSVI", &fsvi_path)?;
+        // The legacy engine opens both paths itself. Refuse observed special
+        // files before either blocking open, including an otherwise valid
+        // FSVI whose WAL was replaced by a FIFO. This preflight does not close
+        // the upstream pathname-reopen race; that requires a descriptor-based
+        // constructor or nonblocking opens inside the engine.
+        preflight_semantic_file("FSVI", &fsvi_path, true)?;
+        preflight_semantic_file(
+            "FSVI WAL",
+            &frankensearch::index::wal_path_for(&fsvi_path),
+            false,
+        )?;
         let index = VectorIndex::open_read_only(&fsvi_path)
             .with_context(|| format!("open semantic FSVI {}", fsvi_path.display()))?;
         let ann_unavailable_reason =
@@ -226,7 +300,104 @@ impl SemanticIndexArtifact {
             // fail-closed until an owner-accepting constructor can set this
             // capability true.
             owner_backed_progressive_reader: false,
+            coverage: None,
+            privacy: None,
+            legacy_authority: None,
         })
+    }
+
+    /// Preserve the archive epoch captured before this owner was opened.
+    /// Attaching an already loaded artifact must never authorize it under a
+    /// later epoch, even if forgetting and derived repair have both finished.
+    pub(crate) fn with_privacy_snapshot(mut self, privacy: &PrivacySnapshot) -> Result<Self> {
+        privacy.validate()?;
+        if let Some(admitted) = &self.privacy {
+            admitted.validate()?;
+            anyhow::ensure!(
+                admitted == privacy,
+                "semantic artifact already belongs to another privacy admission"
+            );
+        } else {
+            self.privacy = Some(privacy.clone());
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn privacy_snapshot(&self) -> Option<&PrivacySnapshot> {
+        self.privacy.as_ref()
+    }
+
+    /// Preserve the canonical identity boundary observed before a legacy
+    /// owner was opened. A later rebuild must not renew this reader's seal.
+    pub(crate) fn with_legacy_authority(
+        mut self,
+        authority: &SemanticArchiveState,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            self.coverage.is_none(),
+            "certified semantic artifacts retain their own canonical authority"
+        );
+        if let Some(admitted) = &self.legacy_authority {
+            anyhow::ensure!(
+                admitted == authority,
+                "legacy semantic artifact already belongs to another canonical authority"
+            );
+        } else {
+            self.legacy_authority = Some(authority.clone());
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn legacy_authority(&self) -> Option<&SemanticArchiveState> {
+        self.legacy_authority.as_ref()
+    }
+
+    pub(crate) fn with_coverage(
+        mut self,
+        certificate: SemanticCoverageCertificate,
+        snapshot: SemanticCoverageSnapshot,
+        parents: SemanticParentReader,
+        vector_file: File,
+        vector_metadata: Metadata,
+        current_pointer: PathBuf,
+    ) -> Self {
+        self.coverage = Some(Arc::new(CertifiedSemanticArtifact {
+            certificate,
+            snapshot,
+            parents: Arc::new(parents),
+            vector_file,
+            vector_metadata,
+            current_pointer,
+        }));
+        self
+    }
+
+    pub fn coverage_certificate(&self) -> Option<&SemanticCoverageCertificate> {
+        self.coverage.as_ref().map(|proof| &proof.certificate)
+    }
+
+    pub fn coverage_snapshot(&self) -> Option<&SemanticCoverageSnapshot> {
+        self.coverage.as_ref().map(|proof| &proof.snapshot)
+    }
+
+    pub fn coverage_parents(&self) -> Option<&SemanticParentReader> {
+        self.coverage.as_ref().map(|proof| proof.parents.as_ref())
+    }
+
+    pub fn parent_path(&self) -> Option<&Path> {
+        self.coverage_parents().map(SemanticParentReader::path)
+    }
+
+    pub(crate) fn verify_coverage_file(&self) -> Result<()> {
+        if let Some(proof) = &self.coverage {
+            ensure_same_file_metadata(&proof.vector_metadata, &proof.vector_file.metadata()?)?;
+            match std::fs::symlink_metadata(&proof.current_pointer) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => anyhow::bail!("owner_backed_reader_required"),
+                Err(error) => return Err(error).context("semantic_pointer_probe_failed"),
+            }
+        }
+        Ok(())
     }
 
     /// Opened FSVI reader.
@@ -264,6 +435,14 @@ impl SemanticIndexArtifact {
         self.ann_unavailable_reason
     }
 
+    /// Retain a failed path-admission diagnostic without giving the query
+    /// owner a pathname that it could later reopen as an optional accelerator.
+    pub(crate) fn with_rejected_ann_path(mut self) -> Self {
+        self.ann_path = None;
+        self.ann_unavailable_reason = Some(SemanticAnnUnavailableReason::SidecarOpenFailed);
+        self
+    }
+
     /// Whether progressive/two-tier constructors can consume this retained
     /// owner without reopening [`Self::fsvi_path`].
     ///
@@ -276,17 +455,38 @@ impl SemanticIndexArtifact {
     }
 }
 
-fn reject_final_component_symlink(role: &str, path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(anyhow!(
-            "semantic {role} artifact must not be a final-component symlink: {}",
-            path.display()
+/// Reject observed special files without opening or reading their contents.
+/// Missing paths keep the engine's existing missing-index/absent-WAL behavior.
+/// The legacy WAL reader permits symlinks to regular files, unlike the exact
+/// FSVI path; preserve that distinction while checking the actual WAL target.
+fn preflight_semantic_file(
+    role: &str,
+    path: &std::path::Path,
+    reject_symlinks: bool,
+) -> std::io::Result<()> {
+    let metadata = if reject_symlinks {
+        std::fs::symlink_metadata(path)
+    } else {
+        std::fs::metadata(path)
+    };
+    match metadata {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "semantic {role} artifact must not be a final-component symlink: {}",
+                path.display()
+            ),
+        )),
+        Ok(metadata) if !metadata.is_file() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "semantic {role} artifact must be a regular file: {}",
+                path.display()
+            ),
         )),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => {
-            Err(error).with_context(|| format!("inspect semantic {role} path {}", path.display()))
-        }
+        Err(error) => Err(error),
     }
 }
 
@@ -613,6 +813,9 @@ pub struct VectorSearchResult {
     pub message_id: u64,
     pub chunk_idx: u8,
     pub score: f32,
+    /// Exact identity of the winning vector, retained through message collapse.
+    /// Legacy synthetic candidates may omit it; certified serving may not.
+    pub identity: Option<SemanticDocId>,
 }
 
 impl frankensearch::core::filter::SearchFilter for SemanticFilter {
@@ -908,6 +1111,143 @@ mod tests {
             artifact.ann_unavailable_reason(),
             Some(SemanticAnnUnavailableReason::SidecarMissing)
         );
+    }
+
+    #[test]
+    fn exact_artifact_preflight_preserves_regular_vectors_and_pending_wal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fsvi_path = dir.path().join("selected.fsvi");
+        let mut writer = VectorIndex::create_with_revision(
+            &fsvi_path,
+            "fnv1a-2",
+            "regular-artifact-revision",
+            2,
+            Quantization::F16,
+        )?;
+        writer.write_record("main-row", &[1.0, 0.0])?;
+        writer.finish()?;
+        let mut writer = VectorIndex::open_writer(&fsvi_path)?;
+        writer.append("wal-row", &[0.0, 1.0])?;
+        drop(writer);
+
+        let wal_path = frankensearch::index::wal_path_for(&fsvi_path);
+        let fsvi_before = std::fs::read(&fsvi_path)?;
+        let wal_before = std::fs::read(&wal_path)?;
+        let artifact = SemanticIndexArtifact::open(&fsvi_path, None)?;
+        assert_eq!(artifact.index().record_count(), 1);
+        assert_eq!(artifact.index().wal_record_count(), 1);
+        let hits = artifact.index().search_top_k(&[0.0, 1.0], 2, None)?;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].doc_id, "wal-row");
+        assert_eq!(hits[1].doc_id, "main-row");
+        assert_eq!(std::fs::read(&fsvi_path)?, fsvi_before);
+        assert_eq!(std::fs::read(&wal_path)?, wal_before);
+
+        #[cfg(unix)]
+        {
+            // Existing legacy WAL symlinks to regular files remain readable.
+            // The main FSVI symlink refusal is tested independently below.
+            drop(artifact);
+            let retained_wal = dir.path().join("retained-regular.wal");
+            std::fs::rename(&wal_path, &retained_wal)?;
+            std::os::unix::fs::symlink(&retained_wal, &wal_path)?;
+            let reopened = SemanticIndexArtifact::open(&fsvi_path, None)?;
+            assert_eq!(reopened.index().wal_record_count(), 1);
+            assert_eq!(
+                reopened.index().search_top_k(&[0.0, 1.0], 1, None)?[0].doc_id,
+                "wal-row"
+            );
+            assert_eq!(std::fs::read(&retained_wal)?, wal_before);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_artifact_open_refuses_special_files_without_waiting() -> Result<()> {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const CHILD_PATH: &str = "CASS_TEST_FSVI_SPECIAL_FILE_PATH";
+        const CHILD_ROLE: &str = "CASS_TEST_FSVI_SPECIAL_FILE_ROLE";
+        if let Ok(path) = dotenvy::var(CHILD_PATH) {
+            let role = dotenvy::var(CHILD_ROLE)?;
+            let error = SemanticIndexArtifact::open(PathBuf::from(path), None)
+                .expect_err("special files must not be admitted as semantic artifacts");
+            assert!(
+                error.to_string().contains(&format!(
+                    "semantic {role} artifact must be a regular file"
+                )),
+                "special-file refusal must identify the rejected role: {error:#}"
+            );
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        for role in ["FSVI", "FSVI WAL"] {
+            for kind in ["fifo", "socket", "directory"] {
+                let fsvi_path = dir.path().join(format!("{}-{kind}.fsvi", role.replace(' ', "-")));
+                let selected_path = if role == "FSVI WAL" {
+                    VectorIndex::create_with_revision(
+                        &fsvi_path,
+                        "fnv1a-2",
+                        "special-wal-revision",
+                        2,
+                        Quantization::F16,
+                    )?
+                    .finish()?;
+                    frankensearch::index::wal_path_for(&fsvi_path)
+                } else {
+                    fsvi_path.clone()
+                };
+                match kind {
+                    "fifo" => {
+                        let status = Command::new("mkfifo").arg(&selected_path).status()?;
+                        anyhow::ensure!(status.success(), "create FIFO test fixture: {status}");
+                    }
+                    "socket" => {
+                        drop(std::os::unix::net::UnixListener::bind(&selected_path)?);
+                    }
+                    "directory" => std::fs::create_dir(&selected_path)?,
+                    _ => unreachable!("test fixture kind"),
+                }
+
+                // Execute the real artifact constructor in a disposable child.
+                // A regression to the engine's blocking FIFO open must fail
+                // within this deadline instead of wedging the whole suite.
+                let test_name = concat!(
+                    "search::vector_index::tests::",
+                    "exact_artifact_open_refuses_special_files_without_waiting"
+                );
+                let mut child = Command::new(std::env::current_exe()?)
+                    .args(["--exact", test_name, "--nocapture"])
+                    .env(CHILD_PATH, &fsvi_path)
+                    .env(CHILD_ROLE, role)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let timed_out = loop {
+                    if child.try_wait()?.is_some() {
+                        break false;
+                    }
+                    if Instant::now() >= deadline {
+                        child.kill()?;
+                        break true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                let output = child.wait_with_output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                anyhow::ensure!(
+                    !timed_out && output.status.success() && stdout.contains("1 passed"),
+                    "{role} {kind} admission failed (timed_out={timed_out}): {}\n{}",
+                    stdout,
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

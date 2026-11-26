@@ -19,6 +19,8 @@ pub mod daemon_runtime_state;
 pub mod dependency_drift;
 pub mod dependency_pin_correlation;
 pub mod doctor;
+#[cfg(test)]
+mod doctor_candidate_wal_tests;
 pub(crate) mod doctor_chokepoint;
 pub mod doctor_recover;
 pub(crate) mod doctor_robot_docs;
@@ -75,6 +77,7 @@ pub mod storage;
 pub mod subsystem_coverage_matrix;
 pub mod swarm_replay_fixture;
 pub mod swarm_status;
+mod timeline_json;
 pub mod top_session_summary;
 pub mod topology_budget;
 pub mod tui_asciicast;
@@ -91,7 +94,12 @@ pub mod workflow_macros;
 pub fn shutdown_thread_local_bridge_runtimes() -> bool {
     let fsqlite_shutdown = franken_sync::shutdown_driver();
     let quill_shutdown = search::quill_bridge::shutdown_driver();
-    fsqlite_shutdown && quill_shutdown
+    // SQLite connectors cache a separate runtime inside FAD. Drop it before
+    // Windows process teardown terminates its worker threads (GH #519).
+    // Evaluate every shutdown before combining results: a timeout in one
+    // bridge must not leave another runtime cached until process exit.
+    let fad_shutdown = franken_agent_detection::connectors::sqlite_sync::shutdown_driver();
+    fsqlite_shutdown && quill_shutdown && fad_shutdown
 }
 
 use crate::franken_sync::compat::{
@@ -405,6 +413,9 @@ pub enum Commands {
         refresh: bool,
     },
     /// Run indexer
+    #[command(
+        after_help = "Exclusions: CASS_EXCLUDE_PATHS accepts comma/newline-separated source files or directory prefixes. CASS_EXCLUDE_WORKSPACES accepts comma/newline-separated workspace globs. Both affect future ingestion; existing history remains searchable.\n\nTo remove archived conversations, preview `cass forget --workspace-glob '<glob>' --older-than 90d --json`, then add --apply. To reclaim raw source captures, use `cass mirror prune --older-than 90d --json`, then add --apply."
+    )]
     Index {
         /// Perform full rebuild
         #[arg(long)]
@@ -465,7 +476,7 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         build_hnsw: bool,
 
-        /// Embedder for semantic indexing (hash, minilm, multilingual-minilm); defaults to semantic policy
+        /// Embedder for semantic indexing (hash, minilm, multilingual-minilm, external); defaults to semantic policy
         #[arg(long)]
         embedder: Option<String>,
 
@@ -504,6 +515,18 @@ pub enum Commands {
         /// indexed.
         #[arg(long, default_value_t = false)]
         background: bool,
+
+        /// Lexical-rebuild settings preset (GH #483). `bounded` is the
+        /// single-core, low-memory recipe for a wedged or memory-starved
+        /// archive: one rebuild worker and one page-prep thread, a one-page
+        /// pipeline, 64 conversations per fetch and a durable commit every
+        /// 64 MiB of text. An explicit CASS_TANTIVY_REBUILD_* value still
+        /// wins over the preset. Applies to any lexical rebuild this run
+        /// performs (`--full`, or resuming an interrupted rebuild); it never
+        /// changes what gets indexed. `--json` reports the values used under
+        /// `rebuild_profile`.
+        #[arg(long, value_enum, default_value_t = RebuildProfileArg::Default)]
+        rebuild_profile: RebuildProfileArg,
     },
     /// Generate shell completions to stdout
     Completions {
@@ -628,7 +651,7 @@ pub enum Commands {
         // ==========================================================================
         /// Embedding model to use for semantic search.
         /// Available models depend on what's been downloaded.
-        /// Use `cass models --list` to see available options.
+        /// `cass models status --json` lists them.
         #[arg(long)]
         model: Option<String>,
 
@@ -638,7 +661,7 @@ pub enum Commands {
         rerank: bool,
 
         /// Reranker model to use (requires --rerank).
-        /// Use `cass models --list` to see available options.
+        /// Defaults to `ms-marco`, the only registered reranker.
         #[arg(long)]
         reranker: Option<String>,
 
@@ -1190,8 +1213,9 @@ pub enum Commands {
         robot_triage: bool,
 
         /// Show what `--fix` would change vs the current state. Read-only.
-        /// Optional `<REF>` compares against a prior run-id instead.
-        #[arg(long, hide = true)]
+        /// Optional `<REF>` compares against a prior run-id instead; with no
+        /// value it compares the current state, as robot-docs documents.
+        #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "current")]
         diff: Option<String>,
 
         /// Quarantine doctor runs older than `<ISO8601>`. Renames into
@@ -1396,9 +1420,15 @@ pub enum Commands {
         /// Include tool use details in export
         #[arg(long)]
         include_tools: bool,
-        /// Include skill content in export (default: stripped for privacy)
+        /// Export only user prompts and assistant prose, preserving the full archive.
+        #[arg(long, conflicts_with_all = ["include_tools", "include_skills", "include_system_reminders"])]
+        messages_only: bool,
+        #[command(flatten)]
+        injections: crate::export::ExportInjections,
+        /// Include credentials from the source text (sensitive output).
+        /// By default exports redact recognized secrets, regardless of index settings.
         #[arg(long)]
-        include_skills: bool,
+        include_secrets: bool,
     },
     /// Export session as beautiful, self-contained HTML (with optional encryption)
     #[command(name = "export-html")]
@@ -1438,6 +1468,10 @@ pub enum Commands {
         )]
         include_tools: bool,
 
+        /// Export only user prompts and assistant prose, preserving the full archive.
+        #[arg(long, conflicts_with_all = ["include_tools", "include_skills", "include_system_reminders"])]
+        messages_only: bool,
+
         /// Show message timestamps; `--show-timestamps=false` hides them
         /// (default: true)
         #[arg(
@@ -1454,11 +1488,13 @@ pub enum Commands {
         #[arg(long)]
         no_cdns: bool,
 
-        /// Include skill content in export (default: stripped for privacy).
-        /// Skills injected by Claude Code/Codex contain proprietary SKILL.md
-        /// content that should not appear in shared/published exports.
+        #[command(flatten)]
+        injections: crate::export::ExportInjections,
+
+        /// Include credentials from the source text (sensitive output, even when encrypted).
+        /// By default exports redact recognized secrets, regardless of index settings.
         #[arg(long)]
-        include_skills: bool,
+        include_secrets: bool,
 
         /// Default theme (dark or light)
         #[arg(long, default_value = "dark", value_parser = ["dark", "light"])]
@@ -1670,21 +1706,66 @@ pub enum Commands {
     /// Inspect and manage the conversation-ingest quarantine (list / clear)
     #[command(subcommand)]
     Quarantine(QuarantineCommand),
-    /// Prune an already-indexed subset of conversations by source-path glob
-    /// (dry-run by default; `--apply` to commit). Removes matching rows from the
-    /// canonical DB and rebuilds derived search/analytics assets. Source files
-    /// are kept: a source that changes afterwards is indexed again.
+    /// Prune archived conversations by source path, workspace, or age
+    /// (dry-run by default; `--apply` to commit). At least one selector is
+    /// required; source selectors form a union, intersected with workspace
+    /// and age. Rebuilds derived search and
+    /// analytics assets while keeping source files. Forgotten sessions in
+    /// shared stores stay forgotten until explicitly released with --reinclude.
+    /// Use --list to inspect recorded exclusions without changing the archive.
+    #[command(
+        group(clap::ArgGroup::new("forget_selectors")
+            .required(true)
+            .multiple(true)
+            .args(["source_glob", "source_path", "workspace_glob", "older_than", "list", "reinclude"])),
+        group(clap::ArgGroup::new("exclusion_action")
+            .multiple(false)
+            .args(["list", "reinclude"])),
+        after_long_help = "Repeat --source-path for a batch of exact stored paths; glob metacharacters and whitespace are literal. Repeat --source-glob for a union of patterns. The union of all source paths and globs is intersected with workspace and age, validated in full, then deleted in bounded transactions with one derived rebuild. Duplicates and overlaps select each conversation once. Each transaction holds at most 256 conversations and targets 8 MiB of canonical payload; one oversized conversation remains atomic. Earlier batches survive interruption: retry the same selectors with --apply. A zero-match apply skips rebuilding unless an interrupted forget still needs repair.\n\nThe optional fallback FTS shadow respects CASS_FTS_SHADOW_MAX_MESSAGES; oversized shadows are retired before any canonical write and stay retired during repair. Lexical rebuilding defaults to the bounded profile. Progress phases go to stderr; JSON reports fallback_fts and rebuild_profile.\n\nGlobs match stored paths case-sensitively; * also matches /. A source path can be a logical database/session handle. Missing workspaces do not match --workspace-glob. Age uses the latest message timestamp, strictly before the reported cutoff; sessions with no messages or any missing message timestamp are kept.\n\nShared stores use durable per-session tombstones scoped by source provenance, agent, source path and external session ID. Edits, appends, sibling changes, --full and changes to CASS_EXCLUDE_WORKSPACES do not restore that identity. Inspect exclusions with --list, then preview an explicit release with --reinclude and --source-path, --source-glob, --source-id, --agent and/or --external-id. These management modes accept only one source path or glob. Add --apply to release the reviewed exclusions, then run cass index. Current workspace/path policies still apply.\n\nHistorical exclusions have no recorded workspace or message-age metadata, so --workspace-glob and --older-than cannot select --list or --reinclude records. Exact identity selectors never silently release a path-wide source exclusion; preview a source-only release if such an overlap is reported.\n\nOrdinary single-session files retain size/mtime tombstones: unchanged files stay forgotten, and a changed stamp makes the file eligible for indexing again. Source files and existing raw-mirror captures are kept. All deletion and re-inclusion is explicit; there is no automatic age pruning."
+    )]
     Forget {
-        /// Glob over conversation `source_path` (e.g. `**/subagents/*.jsonl`).
+        /// Glob over conversation `source_path`; repeat to select a union.
         #[arg(long = "source-glob")]
-        source_glob: String,
+        source_glob: Vec<String>,
+
+        /// Glob over the recorded workspace path (e.g. `/work/scratch/**`).
+        #[arg(long = "workspace-glob", conflicts_with_all = ["list", "reinclude"])]
+        workspace_glob: Option<String>,
+
+        /// Forget sessions whose last message is older than this duration
+        /// (e.g. `90d`, `24h`). Sessions with unknown message times are kept.
+        #[arg(long = "older-than", conflicts_with_all = ["list", "reinclude"])]
+        older_than: Option<String>,
+
+        /// List durable session and legacy source exclusions without changing them.
+        #[arg(long, conflicts_with_all = ["reinclude", "apply"])]
+        list: bool,
+
+        /// Preview releasing matching exclusions; add --apply, then index.
+        #[arg(long, conflicts_with = "list")]
+        reinclude: bool,
+
+        /// Exact stored source path (no glob expansion); repeat to batch forget.
+        #[arg(long)]
+        source_path: Vec<String>,
+
+        /// Exact source/provenance ID for --list/--reinclude (e.g. local).
+        #[arg(long, requires = "exclusion_action")]
+        source_id: Option<String>,
+
+        /// Exact provider slug for --list/--reinclude (e.g. opencode).
+        #[arg(long, requires = "exclusion_action")]
+        agent: Option<String>,
+
+        /// Exact provider session ID for --list/--reinclude.
+        #[arg(long, requires = "exclusion_action")]
+        external_id: Option<String>,
 
         /// Override db path
         #[arg(long)]
         db: Option<PathBuf>,
 
-        /// Actually delete the matching conversations. Without this, runs as a
-        /// dry-run (inspect only).
+        /// Apply the selected forget or re-inclusion. Otherwise preview only.
         #[arg(long, default_value_t = false)]
         apply: bool,
 
@@ -1950,6 +2031,11 @@ pub enum MirrorCommand {
         /// Preserve raw mirror captures linked to conversations with this tag.
         #[arg(long = "keep-tag")]
         keep_tag: Vec<String>,
+
+        /// Retire every capture of a source file except its newest N. Those N
+        /// survive --older-than and --max-size too.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        keep_latest: Option<u64>,
 
         /// Refuse to prune blobs referenced by captures newer than this duration.
         #[arg(long, default_value = "7d")]
@@ -2335,6 +2421,21 @@ pub enum SourcesCommand {
         /// Skip connectivity test
         #[arg(long)]
         no_test: bool,
+        /// Output as JSON (`--robot` also works)
+        #[arg(long, visible_alias = "robot")]
+        json: bool,
+    },
+    /// Set how often scheduled jobs sync a remote source (manual, hourly, daily)
+    Schedule {
+        /// Name of the configured remote source
+        name: String,
+        /// manual: only an explicit `cass sources sync`; hourly or daily: the
+        /// jobs from `cass schedule install` sync it when due
+        #[arg(value_enum)]
+        schedule: crate::sources::config::SyncSchedule,
+        /// Output as JSON (`--robot` also works)
+        #[arg(long, visible_alias = "robot")]
+        json: bool,
     },
     /// Remove a configured source
     Remove {
@@ -2376,6 +2477,9 @@ pub enum SourcesCommand {
         /// Don't re-index after sync
         #[arg(long)]
         no_index: bool,
+        /// Override the data directory for mirrors, search assets, and locks
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<PathBuf>,
         /// Show detailed transfer information
         #[arg(long, short)]
         verbose: bool,
@@ -2408,6 +2512,9 @@ pub enum SourcesCommand {
         /// an incremental ingest pass
         #[arg(long)]
         full: bool,
+        /// Override the data directory containing the existing mirrors
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<PathBuf>,
         /// Output as JSON (`--robot` also works)
         #[arg(long, visible_alias = "robot")]
         json: bool,
@@ -2529,6 +2636,9 @@ pub enum SourcesCommand {
         /// Skip syncing data after setup completes
         #[arg(long)]
         skip_sync: bool,
+        /// Override the local data directory used by the final sync and index
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        data_dir: Option<PathBuf>,
         /// SSH connection timeout in seconds
         #[arg(long, default_value = "10")]
         timeout: u64,
@@ -2587,6 +2697,12 @@ pub enum ModelsCommand {
         /// Skip confirmation prompt
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Preview the installation without downloading, writing files, or prompting
+        #[arg(long)]
+        dry_run: bool,
+        /// Output the installation preview as JSON (`--robot` also works)
+        #[arg(long, visible_alias = "robot", requires = "dry_run")]
+        json: bool,
         /// Override data dir
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -2611,7 +2727,7 @@ pub enum ModelsCommand {
         /// Semantic tier to backfill: fast or quality
         #[arg(long, default_value = "fast")]
         tier: String,
-        /// Embedder implementation: hash, minilm, or multilingual-minilm
+        /// Embedder implementation: hash, minilm, multilingual-minilm, or opt-in external
         #[arg(long)]
         embedder: Option<String>,
         /// Maximum canonical conversations to process in this batch
@@ -2829,7 +2945,7 @@ pub enum AgentsAction {
     },
     /// Exclude an agent/connector from future indexing runs
     Exclude {
-        /// Agent slug to exclude (e.g. openclaw, claude_code, codex)
+        /// Connector slug to exclude, including all named agents (e.g. openclaw)
         agent: String,
         /// Persist the exclusion but leave already indexed archive data untouched
         #[arg(long, default_value_t = false)]
@@ -2840,6 +2956,25 @@ pub enum AgentsAction {
         /// Agent slug to re-enable
         agent: String,
     },
+}
+
+/// `cass index --rebuild-profile` (GH #483).
+#[derive(Copy, Clone, Debug, Default, ValueEnum, PartialEq, Eq)]
+pub enum RebuildProfileArg {
+    /// Host-sized defaults
+    #[default]
+    Default,
+    /// Single-core, low-memory rebuild for a wedged or memory-starved archive
+    Bounded,
+}
+
+impl From<RebuildProfileArg> for indexer::LexicalRebuildProfile {
+    fn from(profile: RebuildProfileArg) -> Self {
+        match profile {
+            RebuildProfileArg::Default => Self::Default,
+            RebuildProfileArg::Bounded => Self::Bounded,
+        }
+    }
 }
 
 /// Time bucketing for analytics aggregation.
@@ -3325,6 +3460,19 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {}
 
 impl CliError {
+    /// Stable robot error shape shared by ordinary and delegated commands.
+    pub fn json_envelope(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": {
+                "code": self.code,
+                "kind": self.kind,
+                "message": self.message,
+                "hint": self.hint,
+                "retryable": self.retryable,
+            }
+        })
+    }
+
     pub fn already_reported(code: i32, kind: &'static str, retryable: bool) -> Self {
         CliError {
             code,
@@ -5271,6 +5419,44 @@ fn recover_multiword_query_positionals(rest: &mut Vec<String>, corrections: &mut
     ));
 }
 
+/// `cass robot-docs doctor` documents the doctor run-history surface as verbs
+/// (`cass doctor ls`, `undo <run-id>`, `diff [<ref>]`, `gc --before <ts>`,
+/// `capabilities`), but `doctor` takes them as flags, so every documented
+/// spelling failed with "unexpected argument". Map `rest[1]` onto its flag and
+/// return the correction note, or `None` when `rest[1]` is not such a verb.
+/// `gc` without `--before` becomes a bare `--gc-before`, so clap reports the
+/// missing value instead of running a plain doctor check.
+fn rewrite_doctor_history_verb(rest: &mut Vec<String>) -> Option<String> {
+    let verb = rest.get(1)?.to_ascii_lowercase();
+    let flag = match verb.as_str() {
+        "ls" => "--ls",
+        "undo" => "--undo",
+        "diff" => "--diff",
+        "explain" => "--explain",
+        "watch" => "--watch",
+        "capabilities" => "--emit-capabilities",
+        "gc" => {
+            rest.remove(1);
+            if let Some(before) = rest.iter_mut().find(|arg| *arg == "--before") {
+                *before = "--gc-before".to_string();
+            } else if let Some(before) = rest.iter_mut().find(|arg| arg.starts_with("--before=")) {
+                *before = before.replacen("--before=", "--gc-before=", 1);
+            } else {
+                rest.insert(1, "--gc-before".to_string());
+            }
+            return Some(
+                "'doctor gc --before <ts>' → 'doctor --gc-before <ts>' (doctor run-history GC)"
+                    .to_string(),
+            );
+        }
+        _ => return None,
+    };
+    rest[1] = flag.to_string();
+    Some(format!(
+        "'doctor {verb}' → 'doctor {flag}' (doctor run-history surface)"
+    ))
+}
+
 /// Normalize common robot-mode invocation mistakes to make the CLI more forgiving for AI agents.
 ///
 /// This function applies multiple layers of normalization to maximize acceptance of
@@ -5300,6 +5486,7 @@ fn recover_multiword_query_positionals(rest: &mut Vec<String>, corrections: &mut
 /// 22. **Current-session shorthand**: `current --json` → `sessions --current --json`
 /// 23. **Structured help recovery**: `help search --json` → `robot-docs commands`
 /// 24. **Global flag hoisting**: Moves global flags to front regardless of position
+/// 25. **Doctor run-history verbs**: `doctor ls|undo|diff|gc --before|capabilities` → flags
 ///
 /// Returns normalized argv plus an optional correction note teaching proper syntax.
 fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
@@ -5311,6 +5498,9 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
     let mut rest: Vec<String> = Vec::new();
     let mut sub_seen = false;
     let mut corrections: Vec<String> = Vec::new();
+    // `--verbose`/`-v` written after a subcommand that declares its own detail
+    // flag. Re-attached after the positional rewrites below (GH #546).
+    let mut command_local_verbose: Option<String> = None;
 
     // Known long flags (without --) for single-dash and case normalization
     const KNOWN_LONG_FLAGS: &[&str] = &[
@@ -5688,6 +5878,20 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
             }
         }
 
+        // `--verbose`/`-v` after a subcommand with its own `verbose` field
+        // (diag, doctor, pages, sources list|sync|setup) asks for that
+        // command's detail output. Hoisting it bound it to the global
+        // log-level flag instead, so those fields could never be set (GH #546).
+        // Before the subcommand it stays the global flag.
+        if sub_seen
+            && matches!(normalized_arg.as_str(), "--verbose" | "-v")
+            && post_subcommand_verbose_is_command_local(&rest, &args[i + 1..])
+        {
+            command_local_verbose.get_or_insert(normalized_arg);
+            i += 1;
+            continue;
+        }
+
         // Handle global flags
         if is_global(&normalized_arg) {
             globals.push(normalized_arg.clone());
@@ -6006,6 +6210,13 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
     }
     if rest
         .first()
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("doctor"))
+        && let Some(correction) = rewrite_doctor_history_verb(&mut rest)
+    {
+        corrections.push(correction);
+    }
+    if rest
+        .first()
         .is_some_and(|arg| arg.eq_ignore_ascii_case("robot-docs"))
     {
         let before_len = rest.len();
@@ -6028,6 +6239,15 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
         corrections
             .push("Top-level --json/--robot → 'triage --json' (read-only agent preflight)".into());
     }
+    // Re-attach a command-local detail flag after the verb rewrites above
+    // (`doctor -v check` → `doctor --check -v`), ahead of any `--` separator.
+    if let Some(flag) = command_local_verbose {
+        let at = rest
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(rest.len());
+        rest.insert(at, flag);
+    }
     normalized.push(prog.clone());
     normalized.extend(globals);
     normalized.extend(rest);
@@ -6046,6 +6266,31 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
         ))
     };
     (normalized, note)
+}
+
+/// Whether a `--verbose`/`-v` seen after the subcommand belongs to a command
+/// that declares its own `verbose` field rather than to the global log flag.
+///
+/// `seen` holds the tokens already routed after the subcommand name (aliases
+/// already canonicalized); `remaining` is the raw argv after the flag. Only the
+/// innermost command decides: `pages key …` has no detail flag, and the
+/// `sources` group declares one only on `list`, `sync` and `setup`.
+fn post_subcommand_verbose_is_command_local(seen: &[String], remaining: &[&String]) -> bool {
+    let Some(command_at) = seen.iter().position(|arg| !arg.starts_with('-')) else {
+        return false;
+    };
+    let after_command = &seen[command_at + 1..];
+    match seen[command_at].to_ascii_lowercase().as_str() {
+        "diag" | "doctor" => true,
+        "pages" => !after_command
+            .iter()
+            .chain(remaining.iter().copied())
+            .any(|arg| arg.eq_ignore_ascii_case("key")),
+        "sources" => after_command.first().is_some_and(|sub| {
+            matches!(sub.to_ascii_lowercase().as_str(), "list" | "sync" | "setup")
+        }),
+        _ => false,
+    }
 }
 
 /// Build a helpful error message when a command group (e.g. `analytics`, `sources`,
@@ -6155,10 +6400,29 @@ fn format_friendly_parse_error(err: clap::Error, raw: &[String], normalized: &[S
     let intent = detect_command_intent(&raw_str);
 
     if is_robot {
+        // The documented robot error envelope: {"error": {code, kind, message,
+        // hint, retryable}}. The parse-specific guidance travels inside it so
+        // a caller branching on `.error.kind` handles exit 2 like every other
+        // failure (bead robot-parse-error-envelope-878z7).
+        let detail = err.to_string();
+        let message = detail
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.trim_start_matches("error:").trim().to_string())
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| "could not parse arguments".to_string());
+        let hints = get_contextual_hints(&intent, &raw_str);
+        let hint = hints.first().cloned().unwrap_or_else(|| {
+            "Run `cass --help` or `cass robot-docs commands` for valid syntax.".to_string()
+        });
         let mut err_map = serde_json::Map::new();
-        err_map.insert("status".into(), "error".into());
-        err_map.insert("error".into(), err.to_string().into());
-        err_map.insert("kind".into(), "argument_parsing".into());
+        err_map.insert("code".into(), 2.into());
+        err_map.insert("kind".into(), CliErrorKind::Usage.kind_str().into());
+        err_map.insert("message".into(), message.into());
+        err_map.insert("hint".into(), hint.into());
+        err_map.insert("retryable".into(), false.into());
+        err_map.insert("detail".into(), detail.into());
 
         if raw != normalized && normalized.len() > 1 {
             err_map.insert(
@@ -6171,8 +6435,7 @@ fn format_friendly_parse_error(err: clap::Error, raw: &[String], normalized: &[S
         let examples = get_contextual_examples(&intent);
         err_map.insert("examples".into(), serde_json::json!(examples));
 
-        // Context-aware hints
-        let hints = get_contextual_hints(&intent, &raw_str);
+        // Context-aware hints (the first one is also the envelope's `hint`)
         err_map.insert("hints".into(), serde_json::json!(hints));
 
         // Common mistakes for this intent
@@ -6189,7 +6452,8 @@ fn format_friendly_parse_error(err: clap::Error, raw: &[String], normalized: &[S
             }),
         );
 
-        return serde_json::to_string_pretty(&err_map).unwrap_or_else(|_| err.to_string());
+        return serde_json::to_string_pretty(&serde_json::json!({ "error": err_map }))
+            .unwrap_or_else(|_| err.to_string());
     }
 
     // Human-readable format
@@ -6220,13 +6484,38 @@ fn format_friendly_parse_error(err: clap::Error, raw: &[String], normalized: &[S
 }
 
 /// Detect the likely command intent from the raw argument string.
+///
+/// A recognized subcommand in the first non-flag position decides the intent
+/// outright. The substring heuristics below only guess for misspelled or
+/// missing subcommands: matched against the whole argv they misfired (`models`
+/// contains "ls", so `cass models install --json` was offered `cass view`
+/// examples; any `--robot` flag read as a documentation request).
 fn detect_command_intent(raw_str: &str) -> String {
-    if matches!(
-        raw_str.split_whitespace().next(),
-        Some("index" | "rebuild" | "reindex")
-    ) {
-        "rebuild or manage the search index".to_string()
-    } else if raw_str.contains("search")
+    let intent = match raw_str
+        .split_whitespace()
+        .find(|token| !token.starts_with('-'))
+    {
+        Some("index" | "rebuild" | "reindex" | "idx") => "rebuild or manage the search index",
+        Some("search" | "find" | "query" | "q" | "grep" | "lookup") => {
+            "search for sessions or messages"
+        }
+        Some("sessions" | "session" | "current") => "discover or list session files",
+        Some("robot-docs" | "docs" | "help-robot" | "robotdocs") => "get robot-mode documentation",
+        Some("stats" | "ls" | "list" | "info" | "summary") => "showing statistics",
+        Some("view" | "show" | "get" | "read" | "expand") => "view a specific session",
+        Some("capabilities" | "caps" | "cap" | "introspect" | "inspect" | "intro") => {
+            "discover tool capabilities"
+        }
+        Some("diag" | "diagnose" | "debug" | "doctor") => "run diagnostics",
+        Some("status" | "st" | "state") => "check status",
+        Some("health") => "run health check",
+        Some("models") => "manage semantic models",
+        _ => "",
+    };
+    if !intent.is_empty() {
+        return intent.to_string();
+    }
+    if raw_str.contains("search")
         || raw_str.contains("find")
         || raw_str.contains("query")
         || raw_str.contains("grep")
@@ -6237,7 +6526,7 @@ fn detect_command_intent(raw_str: &str) -> String {
     } else if raw_str.contains("doc") || raw_str.contains("help") || raw_str.contains("robot") {
         "get robot-mode documentation".to_string()
     } else if raw_str.contains("stats") || raw_str.contains("ls") || raw_str.contains("list") {
-        "view statistics or list sessions".to_string()
+        "showing statistics".to_string()
     } else if raw_str.contains("index")
         || raw_str.contains("rebuild")
         || raw_str.contains("reindex")
@@ -6297,6 +6586,12 @@ fn get_contextual_examples(intent: &str) -> Vec<&'static str> {
             "cass stats --robot",
             "cass stats --robot --source local",
             "cass stats --robot --by-source",
+        ]
+    } else if intent.contains("models") {
+        vec![
+            "cass models status --json",
+            "cass models install --yes",
+            "cass models verify --json",
         ]
     } else if intent.contains("capabilities") {
         vec!["cass capabilities --json", "cass introspect --json"]
@@ -6358,7 +6653,32 @@ fn get_contextual_hints(intent: &str, raw_str: &str) -> Vec<String> {
     }
 
     if hints.is_empty() {
-        hints.push(format!("For {intent}, try: cass --robot-help"));
+        const SUBCOMMANDS_WITH_HELP: &[&str] = &[
+            "index",
+            "search",
+            "sessions",
+            "robot-docs",
+            "stats",
+            "view",
+            "expand",
+            "capabilities",
+            "introspect",
+            "diag",
+            "doctor",
+            "status",
+            "health",
+            "models",
+        ];
+        let subcommand = raw_str
+            .split_whitespace()
+            .find(|token| !token.starts_with('-'))
+            .filter(|token| SUBCOMMANDS_WITH_HELP.contains(token));
+        hints.push(match subcommand {
+            Some(sub) => format!(
+                "Run `cass {sub} --help` for the flags `{sub}` accepts, or `cass robot-docs commands` for every command"
+            ),
+            None => format!("For {intent}, try: cass --robot-help"),
+        });
     }
 
     hints
@@ -6540,8 +6860,13 @@ mod canonical_top_level_command_tests {
             let args = ["cass", "index", "--semantic", "--approximate", format].map(str::to_string);
             let error = Cli::try_parse_from(&args).expect_err("query-only flag rejected");
             let output = format_friendly_parse_error(error, &args, &args);
-            let payload: serde_json::Value = serde_json::from_str(&output).expect("error JSON");
-            assert_eq!(payload["kind"], "argument_parsing");
+            let envelope: serde_json::Value = serde_json::from_str(&output).expect("error JSON");
+            let payload = &envelope["error"];
+            assert_eq!(payload["code"], 2);
+            assert_eq!(payload["kind"], "usage");
+            assert_eq!(payload["retryable"], false);
+            assert!(payload["message"].as_str().is_some_and(|m| !m.is_empty()));
+            assert!(payload["hint"].as_str().is_some_and(|h| !h.is_empty()));
             let examples = payload["examples"].as_array().expect("examples");
             assert!(!examples.is_empty());
             for example in examples {
@@ -6562,6 +6887,63 @@ mod canonical_top_level_command_tests {
                 let correct = mistake["correct"].as_str().expect("corrected command");
                 assert!(correct.starts_with("cass index "), "{correct}");
                 assert!(Cli::try_parse_from(correct.split_whitespace()).is_ok());
+            }
+        }
+    }
+
+    /// Bead robot-parse-error-envelope-878z7: an unknown flag on a real
+    /// subcommand gets the documented envelope, and its examples come from that
+    /// subcommand. Before the fix `models` matched the "ls" substring and
+    /// `stats` matched "view", so both were offered `cass view` examples, and
+    /// the payload had a string `error` with a top-level snake_case kind.
+    #[test]
+    fn parse_error_examples_follow_the_failing_subcommand() {
+        for (argv, prefix) in [
+            (
+                &[
+                    "cass",
+                    "models",
+                    "install",
+                    "--dry-run",
+                    "--json",
+                    "--nonexistent-flag",
+                ][..],
+                "cass models ",
+            ),
+            (
+                &["cass", "stats", "--json", "--nonexistent-flag"][..],
+                "cass stats ",
+            ),
+            (
+                &["cass", "index", "--json", "--no-such-thing"][..],
+                "cass index ",
+            ),
+        ] {
+            let args: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
+            let error = Cli::try_parse_from(&args).expect_err("unknown flag rejected");
+            let output = format_friendly_parse_error(error, &args, &args);
+            let envelope: serde_json::Value = serde_json::from_str(&output).expect("error JSON");
+            assert!(
+                envelope.get("kind").is_none(),
+                "no top-level kind: {output}"
+            );
+            let payload = &envelope["error"];
+            assert!(payload.is_object(), "error must be an object: {output}");
+            assert_eq!(payload["code"], 2);
+            assert_eq!(payload["kind"], "usage");
+            assert_eq!(payload["retryable"], false);
+            let message = payload["message"].as_str().expect("message");
+            assert!(message.contains("unexpected argument"), "{message}");
+            assert!(payload["hint"].as_str().is_some_and(|h| !h.is_empty()));
+            let examples = payload["examples"].as_array().expect("examples");
+            assert!(!examples.is_empty());
+            for example in examples {
+                let example = example.as_str().expect("example command");
+                assert!(example.starts_with(prefix), "{argv:?} offered {example}");
+                assert!(
+                    Cli::try_parse_from(example.split_whitespace()).is_ok(),
+                    "example must parse: {example}"
+                );
             }
         }
     }
@@ -6812,6 +7194,78 @@ mod canonical_top_level_command_tests {
         }
     }
 
+    /// `cass robot-docs doctor` documents the run-history surface as verbs;
+    /// every spelling it shows must parse to the matching doctor flag, the
+    /// flag spellings must keep working, and a malformed or unknown verb must
+    /// still be a usage error rather than a plain doctor run.
+    #[test]
+    fn doctor_history_verbs_parse_as_robot_docs_document_them() {
+        let doctor = |args: &[&str]| {
+            let (normalized, _) = normalize_args(args.iter().map(ToString::to_string).collect());
+            Cli::try_parse_from(normalized)
+                .ok()
+                .and_then(|cli| cli.command)
+        };
+        assert!(matches!(
+            doctor(&["cass", "doctor", "ls", "--json"]),
+            Some(Commands::Doctor { ls: true, .. })
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "undo", "latest", "--json"]),
+            Some(Commands::Doctor { undo: Some(id), .. }) if id == "latest"
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "diff", "--json"]),
+            Some(Commands::Doctor { diff: Some(reference), .. }) if reference == "current"
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "diff", "run-a..run-b", "--json"]),
+            Some(Commands::Doctor { diff: Some(reference), .. }) if reference == "run-a..run-b"
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "gc", "--before", "2026-01-01T00:00:00Z", "--yes", "--json"]),
+            Some(Commands::Doctor { gc_before: Some(before), yes: true, .. })
+                if before == "2026-01-01T00:00:00Z"
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "gc", "--before=2026-01-01T00:00:00Z", "--yes"]),
+            Some(Commands::Doctor { gc_before: Some(before), yes: true, .. })
+                if before == "2026-01-01T00:00:00Z"
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "capabilities", "--json"]),
+            Some(Commands::Doctor {
+                emit_capabilities: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "explain", "latest", "--json"]),
+            Some(Commands::Doctor { explain: Some(id), .. }) if id == "latest"
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "watch", "--watch-iterations", "1"]),
+            Some(Commands::Doctor {
+                watch: true,
+                watch_iterations: 1,
+                ..
+            })
+        ));
+        // The flag spellings keep working.
+        assert!(matches!(
+            doctor(&["cass", "doctor", "--ls", "--json"]),
+            Some(Commands::Doctor { ls: true, .. })
+        ));
+        assert!(matches!(
+            doctor(&["cass", "doctor", "--diff", "--json"]),
+            Some(Commands::Doctor { diff: Some(reference), .. }) if reference == "current"
+        ));
+        // `gc` without `--before` must not become a plain doctor run.
+        assert!(doctor(&["cass", "doctor", "gc", "--yes", "--json"]).is_none());
+        // An unknown verb is still a usage error.
+        assert!(doctor(&["cass", "doctor", "frobnicate", "--json"]).is_none());
+    }
+
     /// Behavioral pin for the #367 repro: the robot flag must not turn a
     /// recognized subcommand into a search query.
     #[test]
@@ -6837,6 +7291,138 @@ mod canonical_top_level_command_tests {
             !normalized.iter().any(|arg| arg == "search"),
             "forget must not be folded into an implicit search query (GH #367): {normalized:?}"
         );
+    }
+
+    /// GH #546: `--verbose`/`-v` after a subcommand that declares its own
+    /// detail flag must set that flag. It used to be hoisted to the global
+    /// log-level flag, so `cass doctor check --json --verbose` (the command
+    /// doctor itself prints for full details) stayed capped at 64 records.
+    /// Before the subcommand, or after one without a local flag, it stays
+    /// global.
+    #[test]
+    fn post_subcommand_verbose_reaches_command_local_detail_flags() {
+        let parse = |args: &[&str]| {
+            let (normalized, _) = normalize_args(args.iter().map(ToString::to_string).collect());
+            Cli::try_parse_from(normalized.clone())
+                .unwrap_or_else(|err| panic!("parse {normalized:?}: {err}"))
+        };
+        for flag in ["--verbose", "-v"] {
+            for args in [
+                vec!["cass", "doctor", "check", "--json", flag],
+                vec!["cass", "doctor", flag, "check", "--json"],
+                vec![
+                    "cass",
+                    "doctor",
+                    "--check",
+                    "--json",
+                    flag,
+                    "--data-dir",
+                    "/x",
+                ],
+            ] {
+                let cli = parse(&args);
+                assert!(!cli.verbose, "{args:?} must not set the global flag");
+                assert!(
+                    matches!(
+                        cli.command,
+                        Some(Commands::Doctor {
+                            check: true,
+                            verbose: true,
+                            ..
+                        })
+                    ),
+                    "{args:?} must set doctor's own verbose flag: {:?}",
+                    cli.command
+                );
+            }
+            let cli = parse(&["cass", "doctor", "repair", "--dry-run", "--json", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Doctor {
+                    repair: true,
+                    dry_run: true,
+                    verbose: true,
+                    ..
+                })
+            ));
+            for args in [
+                vec!["cass", "diag", "--json", flag],
+                vec!["cass", "check", flag],
+            ] {
+                let cli = parse(&args);
+                assert!(!cli.verbose, "{args:?}");
+                assert!(
+                    matches!(cli.command, Some(Commands::Diag { verbose: true, .. })),
+                    "{args:?}: {:?}",
+                    cli.command
+                );
+            }
+            let cli = parse(&["cass", "pages", "--verify", "/x", "--json", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Pages {
+                    subcommand: None,
+                    verbose: true,
+                    ..
+                })
+            ));
+            let cli = parse(&["cass", "sources", "list", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Sources(SourcesCommand::List {
+                    verbose: true,
+                    ..
+                }))
+            ));
+            let cli = parse(&["cass", "sources", "sync", "--source", "laptop", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Sources(SourcesCommand::Sync {
+                    verbose: true,
+                    ..
+                }))
+            ));
+            let cli = parse(&["cass", "sources", "setup", "--hosts", "a,b", flag]);
+            assert!(!cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Sources(SourcesCommand::Setup {
+                    verbose: true,
+                    ..
+                }))
+            ));
+
+            // Global placements and commands without a local flag keep the
+            // global log-level meaning.
+            let cli = parse(&["cass", flag, "doctor", "check", "--json"]);
+            assert!(cli.verbose);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Doctor {
+                    check: true,
+                    verbose: false,
+                    ..
+                })
+            ));
+            let cli = parse(&["cass", "search", "needle", "--robot", flag]);
+            assert!(cli.verbose);
+            assert!(matches!(cli.command, Some(Commands::Search { .. })));
+            let cli = parse(&["cass", "pages", "key", "list", "--archive", "/x", flag]);
+            assert!(cli.verbose, "pages key has no local detail flag");
+            let cli = parse(&["cass", "sources", "doctor", flag]);
+            assert!(cli.verbose, "sources doctor has no local detail flag");
+        }
+
+        // A repeated flag is one request, not a clap duplicate-argument error.
+        let cli = parse(&["cass", "doctor", "check", "--json", "-v", "--verbose"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Doctor { verbose: true, .. })
+        ));
     }
 }
 
@@ -7048,10 +7634,18 @@ pub fn parse_cli(raw_args: Vec<String>) -> CliResult<ParsedCli> {
         Err(err) => {
             // Let clap handle help/version natively (exit 0, print to stdout)
             use clap::error::ErrorKind;
-            if matches!(
-                err.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) {
+            let is_display = |kind: ErrorKind| {
+                matches!(kind, ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
+            };
+            // Help renders from the whole tree: the root help then lists the
+            // binary-dispatched subcommands (serve, archive), and `cass help
+            // serve`, an unknown subcommand to this CLI alone, shows its help.
+            if let Err(full) = cli_command().try_get_matches_from(&normalized_args)
+                && is_display(full.kind())
+            {
+                full.exit();
+            }
+            if is_display(err.kind()) {
                 err.exit();
             }
 
@@ -7586,8 +8180,11 @@ async fn execute_cli(
                     no_progress_events,
                     robot_trace_ingest,
                     background,
+                    rebuild_profile,
                 } => {
                     let structured_format = resolve_subcommand_structured_format(cli, json);
+                    // Before any rebuild setting is read in this process.
+                    indexer::set_lexical_rebuild_profile(rebuild_profile.into());
                     if let Some(conversation_id) = reconcile_conversation {
                         return run_lexical_reconcile_cli(
                             cli.db.clone(),
@@ -8224,14 +8821,19 @@ async fn execute_cli(
                     }
                     // Handle --verify first
                     if let Some(verify_path) = verify {
-                        let result = crate::pages::verify::verify_bundle(&verify_path, verbose)
-                            .map_err(|e| CliError {
-                                code: 9,
-                                kind: CliErrorKind::Pages.kind_str(),
-                                message: format!("Verification failed: {e}"),
-                                hint: None,
-                                retryable: false,
-                            })?;
+                        // Progress lines go to stdout; structured output carries
+                        // every check result already and must stay one document.
+                        let result = crate::pages::verify::verify_bundle(
+                            &verify_path,
+                            verbose && structured_format.is_none(),
+                        )
+                        .map_err(|e| CliError {
+                            code: 9,
+                            kind: CliErrorKind::Pages.kind_str(),
+                            message: format!("Verification failed: {e}"),
+                            hint: None,
+                            retryable: false,
+                        })?;
 
                         if let Some(fmt) = structured_format {
                             output_structured_value(
@@ -8615,11 +9217,11 @@ async fn execute_cli(
 
             match command {
                 Commands::Completions { shell } => {
-                    let mut cmd = Cli::command();
+                    let mut cmd = cli_command();
                     clap_complete::generate(shell, &mut cmd, "cass", &mut std::io::stdout());
                 }
                 Commands::Man => {
-                    let cmd = Cli::command();
+                    let cmd = cli_command();
                     let man = clap_mangen::Man::new(cmd);
                     man.render(&mut std::io::stdout())
                         .map_err(|e| CliError::unknown(format!("failed to render man: {e}")))?;
@@ -9089,7 +9691,9 @@ async fn execute_cli(
                     output,
                     clipboard,
                     include_tools,
-                    include_skills,
+                    messages_only,
+                    injections,
+                    include_secrets,
                 } => {
                     run_export(
                         &path,
@@ -9099,7 +9703,9 @@ async fn execute_cli(
                         output.as_deref(),
                         clipboard,
                         include_tools,
-                        include_skills,
+                        injections,
+                        include_secrets,
+                        messages_only,
                     )?;
                 }
                 Commands::ExportHtml {
@@ -9110,9 +9716,11 @@ async fn execute_cli(
                     encrypt,
                     password_stdin,
                     include_tools,
+                    messages_only,
                     show_timestamps,
                     no_cdns,
-                    include_skills,
+                    injections,
+                    include_secrets,
                     theme,
                     dry_run,
                     explain,
@@ -9131,12 +9739,14 @@ async fn execute_cli(
                         include_tools,
                         show_timestamps,
                         !no_cdns,
-                        include_skills,
+                        injections,
+                        include_secrets,
                         &theme,
                         dry_run,
                         explain,
                         open,
                         structured_format,
+                        messages_only,
                     )?;
                 }
                 Commands::Expand {
@@ -9188,12 +9798,36 @@ async fn execute_cli(
                 }
                 Commands::Forget {
                     source_glob,
+                    workspace_glob,
+                    older_than,
+                    list,
+                    reinclude,
+                    source_path,
+                    source_id,
+                    agent,
+                    external_id,
                     db,
                     apply,
                     json,
                 } => {
                     let structured_format = resolve_subcommand_structured_format(cli, json);
-                    run_forget_command(source_glob, db, apply, cli, structured_format)?;
+                    run_forget_command(
+                        ForgetCommandOptions {
+                            source_glob,
+                            workspace_glob,
+                            older_than,
+                            list,
+                            reinclude,
+                            source_path,
+                            source_id,
+                            agent,
+                            external_id,
+                            db,
+                            apply,
+                        },
+                        cli,
+                        structured_format,
+                    )?;
                 }
                 Commands::Mirror(subcmd) => {
                     run_mirror_command(subcmd, cli)?;
@@ -9432,12 +10066,15 @@ fn run_quarantine_retry_command(
     Ok(())
 }
 
-/// Build the deterministic per-entry JSON view used by both `list` and the
-/// `clear` plan. Each entry reports its conversation_id, schema version,
-/// attempt count, last reason, the wall-clock timestamps, and whether it is
-/// retry-eligible under the current binary (version-stale/legacy).
-fn quarantine_entries_json(data_dir: &Path) -> anyhow::Result<Vec<serde_json::Value>> {
+/// Build the deterministic `cass quarantine list` rows: the structured state
+/// merged with the poison ledgers. Each entry reports its conversation_id,
+/// schema version, attempt count, last reason, the wall-clock timestamps, and
+/// whether it is retry-eligible under the current binary (version-stale/legacy).
+fn quarantine_list_entries(
+    data_dir: &Path,
+) -> anyhow::Result<Vec<crate::search::quarantine_status::QuarantineListEntry>> {
     use crate::indexer::quarantine::QuarantineState;
+    use crate::search::quarantine_status::QuarantineListEntry;
     let state = QuarantineState::load_for_operator(data_dir)
         .map_err(|error| anyhow::anyhow!("loading quarantine state for operator list: {error}"))?;
     let current_version = env!("CARGO_PKG_VERSION");
@@ -9445,16 +10082,16 @@ fn quarantine_entries_json(data_dir: &Path) -> anyhow::Result<Vec<serde_json::Va
         .iter()
         .map(|(key, record)| {
             let identity = (key.conversation_id.clone(), i64::from(key.schema_version));
-            let entry = serde_json::json!({
-                "conversation_id": key.conversation_id,
-                "schema_version": key.schema_version,
-                "attempt_count": record.attempt_count,
-                "last_reason": record.last_reason,
-                "first_attempt_at": record.first_attempt_at.to_rfc3339(),
-                "last_attempt_at": record.last_attempt_at.to_rfc3339(),
-                "cass_version_at_quarantine": record.cass_version_at_quarantine,
-                "retry_eligible": record.is_version_stale_for_retry(current_version),
-            });
+            let entry = QuarantineListEntry {
+                conversation_id: key.conversation_id,
+                schema_version: i64::from(key.schema_version),
+                attempt_count: record.attempt_count,
+                last_reason: record.last_reason.clone(),
+                first_attempt_at: Some(record.first_attempt_at.to_rfc3339()),
+                last_attempt_at: Some(record.last_attempt_at.to_rfc3339()),
+                cass_version_at_quarantine: record.cass_version_at_quarantine.clone(),
+                retry_eligible: record.is_version_stale_for_retry(current_version),
+            };
             (identity, entry)
         })
         .collect::<BTreeMap<_, _>>();
@@ -9488,19 +10125,20 @@ fn quarantine_entries_json(data_dir: &Path) -> anyhow::Result<Vec<serde_json::Va
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(1);
         let retry_eligible = cass_version != Some(current_version);
-        let poison_entry = serde_json::json!({
-            "conversation_id": identity.0.clone(),
-            "schema_version": identity.1,
-            "attempt_count": attempt_count,
-            "last_reason": record
+        let poison_entry = QuarantineListEntry {
+            conversation_id: identity.0.clone(),
+            schema_version: identity.1,
+            attempt_count,
+            last_reason: record
                 .get("reason")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("ingest-out-of-memory"),
-            "first_attempt_at": first_attempt_at,
-            "last_attempt_at": last_attempt_at,
-            "cass_version_at_quarantine": cass_version,
-            "retry_eligible": retry_eligible,
-        });
+                .unwrap_or("ingest-out-of-memory")
+                .to_string(),
+            first_attempt_at,
+            last_attempt_at,
+            cass_version_at_quarantine: cass_version.map(str::to_string),
+            retry_eligible,
+        };
 
         match entries.entry(identity) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -9508,19 +10146,13 @@ fn quarantine_entries_json(data_dir: &Path) -> anyhow::Result<Vec<serde_json::Va
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let existing = entry.get_mut();
-                let existing_attempt_count = existing
-                    .get("attempt_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                if attempt_count > existing_attempt_count {
-                    existing["attempt_count"] = serde_json::json!(attempt_count);
-                }
+                existing.attempt_count = existing.attempt_count.max(attempt_count);
                 if !retry_eligible {
                     // Cross-surface saves are best-effort. If either surface
                     // records a retry under this binary, do not falsely offer
                     // the key as retry-eligible because the other is stale.
-                    existing["cass_version_at_quarantine"] = serde_json::json!(current_version);
-                    existing["retry_eligible"] = serde_json::json!(false);
+                    existing.cass_version_at_quarantine = Some(current_version.to_string());
+                    existing.retry_eligible = false;
                 }
             }
         }
@@ -9534,7 +10166,7 @@ fn run_quarantine_list(
     output_format: Option<RobotFormat>,
 ) -> CliResult<()> {
     let data_dir = data_dir_override.unwrap_or_else(default_data_dir);
-    let entries = quarantine_entries_json(&data_dir).map_err(|err| CliError {
+    let entries = quarantine_list_entries(&data_dir).map_err(|err| CliError {
         code: 9,
         kind: "quarantine",
         message: format!("quarantine list failed: {err:#}"),
@@ -9542,6 +10174,18 @@ fn run_quarantine_list(
         retryable: false,
     })?;
     let summary = crate::indexer::conversation_ingest_quarantine_summary(&data_dir);
+    let status = crate::search::quarantine_status::quarantine_status(
+        &entries,
+        env!("CARGO_PKG_VERSION"),
+        &crate::indexer::quarantine_source_missing_ids(&data_dir),
+    );
+    // GH#510: conversations the watcher keeps deferring after a bounded-guard
+    // NoMem are not quarantined, but they are missing from search until one
+    // ingests.
+    let deferred: Vec<_> = crate::indexer::WatchNomemDeferrals::load(&data_dir)
+        .entries
+        .into_values()
+        .collect();
     let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
         if matches!(fmt, RobotFormat::Sessions) {
             RobotFormat::Compact
@@ -9557,7 +10201,9 @@ fn run_quarantine_list(
             "quarantined_conversations": entries.len(),
             "circuit_breaker_active": summary.circuit_breaker_active,
             "recommended_action": summary.recommended_action,
+            "status": status,
             "entries": entries,
+            "deferred": deferred,
         });
         return output_structured_value(payload, fmt);
     }
@@ -9565,6 +10211,22 @@ fn run_quarantine_list(
     println!("CASS Conversation Quarantine");
     println!("============================");
     println!();
+    if !deferred.is_empty() {
+        println!(
+            "Deferred by the watcher after repeated NoMem (not quarantined): {}",
+            deferred.len()
+        );
+        for entry in &deferred {
+            println!(
+                "  {} ({}, deferrals={})",
+                entry.source_path, entry.agent, entry.deferrals
+            );
+        }
+        println!(
+            "  An FSQLITE_PAGE_BUFFER_MAX above the database size removes the common trigger."
+        );
+        println!();
+    }
     if entries.is_empty() {
         println!("No quarantined conversations.");
         return Ok(());
@@ -9573,30 +10235,21 @@ fn run_quarantine_list(
     if summary.circuit_breaker_active {
         println!("Circuit breaker: ACTIVE (a recent burst of quarantines tripped the breaker)");
     }
+    println!("{}", status.eligibility_reason);
+    for (cause, count) in &status.by_cause {
+        println!("  {count:>6}  {cause}");
+    }
     println!();
     for entry in &entries {
         println!(
             "  {} (schema v{}, attempts={}, retry_eligible={})",
-            entry
-                .get("conversation_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("<unknown>"),
-            entry
-                .get("schema_version")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            entry
-                .get("attempt_count")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            entry
-                .get("retry_eligible")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            entry.conversation_id, entry.schema_version, entry.attempt_count, entry.retry_eligible,
         );
-        if let Some(reason) = entry.get("last_reason").and_then(|v| v.as_str()) {
-            println!("      reason: {reason}");
-        }
+        println!("      reason: {}", entry.last_reason);
+    }
+    if let Some(next) = &status.next_safe_command {
+        println!();
+        println!("Next: {next}");
     }
     Ok(())
 }
@@ -9610,8 +10263,16 @@ fn run_quarantine_clear(
     use crate::indexer::quarantine::{QuarantineKey, QuarantineState};
 
     let data_dir = data_dir_override.unwrap_or_else(default_data_dir);
+    // Clearing quarantine changes only the ledgers under the data directory;
+    // unlike retrying a quarantined source, it never writes the archive.
     let _mutation_guard = apply
-        .then(|| crate::indexer::acquire_quarantine_mutation_lock(&data_dir))
+        .then(|| {
+            crate::indexer::acquire_search_asset_mutation_lock(
+                &data_dir,
+                &data_dir.join("agent_search.db"),
+                crate::search::asset_state::SearchMaintenanceJobKind::LexicalRefresh,
+            )
+        })
         .transpose()
         .map_err(|err| quarantine_apply_cli_error("clear", err))?;
     let mut state = QuarantineState::load_for_operator(&data_dir)
@@ -9746,20 +10407,257 @@ fn run_quarantine_clear(
     Ok(())
 }
 
-/// `cass forget --source-glob <pat>`: prune an already-indexed subset of
-/// conversations by source-path glob (#292 ask #2). Dry-run by default;
-/// `--apply` deletes the matching rows from the canonical DB and rebuilds the
-/// derived search/analytics assets so search coverage stays consistent.
-fn run_forget_command(
-    source_glob: String,
-    db_override: Option<PathBuf>,
+/// Resolve the entire selection before opening the archive. Invalid input
+/// must never turn a selective forget into a broader deletion or trigger a
+/// storage migration. Resolve relative age exactly once for this invocation.
+fn forget_filter<'a>(
+    source_globs: &'a [String],
+    source_paths: &'a [String],
+    workspace_glob: Option<&'a str>,
+    older_than: Option<&str>,
+    now_ms: i64,
+) -> CliResult<crate::storage::sqlite::ForgetConversationsFilter<'a>> {
+    if source_globs.is_empty()
+        && source_paths.is_empty()
+        && workspace_glob.is_none()
+        && older_than.is_none()
+    {
+        return Err(CliError::usage(
+            "cass forget requires at least one selector",
+            Some("Pass --source-path, --source-glob, --workspace-glob, or --older-than. Source selectors form a union, intersected with workspace and age; preview with --json before adding --apply.".to_string()),
+        ));
+    }
+    let workspace_glob = workspace_glob.map(str::trim);
+    for (name, pattern) in source_globs
+        .iter()
+        .map(|pattern| ("source-glob", pattern.trim()))
+        .chain(workspace_glob.map(|pattern| ("workspace-glob", pattern)))
+    {
+        if pattern.is_empty() {
+            return Err(CliError::usage(
+                format!("forget --{name} must not be empty"),
+                None,
+            ));
+        }
+        glob::Pattern::new(pattern).map_err(|error| {
+            CliError::usage(
+                format!("invalid forget --{name} glob: {error}"),
+                Some("Quote the glob so your shell passes it to cass unchanged.".to_string()),
+            )
+        })?;
+    }
+    if source_paths.iter().any(|path| path.trim().is_empty()) {
+        return Err(CliError::usage(
+            "forget --source-path must not be empty",
+            None,
+        ));
+    }
+    let before_ms = older_than
+        .map(|duration| {
+            let age_ms = parse_duration_millis(duration)?;
+            now_ms
+                .checked_sub(age_ms)
+                .ok_or_else(|| CliError::usage("forget --older-than is too large", None))
+        })
+        .transpose()?;
+    Ok(crate::storage::sqlite::ForgetConversationsFilter {
+        source_globs,
+        source_paths,
+        workspace_glob,
+        before_ms,
+    })
+}
+
+#[cfg(test)]
+mod forget_selector_tests {
+    use super::*;
+
+    #[test]
+    fn forget_requires_an_explicit_selector_even_with_apply() {
+        for args in [vec!["cass", "forget"], vec!["cass", "forget", "--apply"]] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        assert!(forget_filter(&[], &[], None, None, 0).is_err());
+    }
+
+    #[test]
+    fn forget_accepts_each_selector_and_intersections() {
+        for selectors in [
+            vec!["--source-glob", "**/rollout-*.jsonl"],
+            vec![
+                "--source-path",
+                "/logs/one[1].jsonl",
+                "--source-path",
+                "/logs/two.jsonl",
+            ],
+            vec![
+                "--source-glob",
+                "**/one.jsonl",
+                "--source-glob",
+                "**/two.jsonl",
+            ],
+            vec!["--workspace-glob", "/work/scratch/**"],
+            vec!["--older-than", "90d"],
+            vec![
+                "--source-glob",
+                "**/rollout-*.jsonl",
+                "--workspace-glob",
+                "/work/scratch/**",
+                "--older-than",
+                "90d",
+            ],
+        ] {
+            let mut args = vec!["cass", "forget"];
+            args.extend(selectors);
+            args.push("--json");
+            let cli = Cli::try_parse_from(args).expect("valid forget selectors");
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Forget { apply: false, .. })
+            ));
+        }
+        let source_globs = [" **/*.jsonl ".to_string()];
+        let source_paths = [" /logs/literal[1].jsonl ".to_string()];
+        let filter = forget_filter(
+            &source_globs,
+            &source_paths,
+            Some("/work/*"),
+            Some("2d"),
+            200_000_000,
+        )
+        .expect("valid selection");
+        assert_eq!(filter.source_globs, source_globs);
+        assert_eq!(filter.source_paths, source_paths);
+        assert_eq!(filter.workspace_glob, Some("/work/*"));
+        assert_eq!(filter.before_ms, Some(27_200_000));
+    }
+
+    #[test]
+    fn forget_rejects_invalid_selectors_before_storage() {
+        for pattern in ["", "   ", "["] {
+            assert!(forget_filter(&[pattern.to_owned()], &[], None, None, 0).is_err());
+            assert!(forget_filter(&[], &[], Some(pattern), None, 0).is_err());
+            assert!(
+                forget_filter(
+                    &["/valid.jsonl".to_owned(), pattern.to_owned()],
+                    &[],
+                    None,
+                    None,
+                    0
+                )
+                .is_err()
+            );
+        }
+        for path in ["", "   "] {
+            assert!(forget_filter(&[], &[path.to_owned()], None, None, 0).is_err());
+        }
+        assert!(forget_filter(&[], &["/literal[1]?*.jsonl".to_owned()], None, None, 0).is_ok());
+        for duration in [
+            "",
+            "yesterday",
+            "-1d",
+            "1.5d",
+            "90fortnights",
+            "9223372036854775807d",
+        ] {
+            assert!(forget_filter(&[], &[], None, Some(duration), 0).is_err());
+        }
+        assert!(forget_filter(&[], &[], None, Some("1s"), i64::MIN).is_err());
+        assert_eq!(
+            forget_filter(&[], &[], None, Some("0s"), 42)
+                .expect("explicit zero age")
+                .before_ms,
+            Some(42)
+        );
+    }
+}
+
+#[derive(Default)]
+struct ForgetCommandOptions {
+    source_glob: Vec<String>,
+    workspace_glob: Option<String>,
+    older_than: Option<String>,
+    list: bool,
+    reinclude: bool,
+    source_path: Vec<String>,
+    source_id: Option<String>,
+    agent: Option<String>,
+    external_id: Option<String>,
+    db: Option<PathBuf>,
     apply: bool,
+}
+
+impl ForgetCommandOptions {
+    fn exclusion_selector(&self) -> crate::storage::sqlite::ForgetExclusionSelector<'_> {
+        crate::storage::sqlite::ForgetExclusionSelector {
+            source_glob: self.source_glob.first().map(String::as_str),
+            source_path: self.source_path.first().map(String::as_str),
+            source_id: self.source_id.as_deref(),
+            agent_slug: self.agent.as_deref(),
+            external_id: self.external_id.as_deref(),
+        }
+    }
+}
+
+/// Long maintenance phases must be visible even when tracing is disabled.
+/// Keep diagnostics on stderr so robot stdout remains a single JSON report.
+fn forget_phase(phase: &str) {
+    tracing::info!(target: "cass::forget", phase, "forget maintenance phase");
+    eprintln!("forget: {phase}");
+}
+
+/// Prune an explicitly selected subset of archived conversations. Preview
+/// opens strictly read-only; apply holds maintenance ownership through both
+/// canonical deletion and publication of the replacement search generation.
+fn run_forget_command(
+    options: ForgetCommandOptions,
     cli: &Cli,
     output_format: Option<RobotFormat>,
 ) -> CliResult<()> {
     use crate::storage::sqlite::FrankenStorage;
 
-    let db_path = db_override
+    let apply = options.apply;
+    let older_than = &options.older_than;
+    let exclusion_action = options.list || options.reinclude;
+    let filter = if exclusion_action {
+        if options.source_glob.len() > 1 || options.source_path.len() > 1 {
+            return Err(CliError::usage(
+                "--list/--reinclude accept only one --source-glob or --source-path",
+                Some("Repeated source selectors are supported for forgetting conversations. Review and release exclusions separately.".to_string()),
+            ));
+        }
+        if (options.list && (options.reinclude || apply))
+            || options.workspace_glob.is_some()
+            || older_than.is_some()
+        {
+            return Err(CliError::usage(
+                "--list/--reinclude cannot use workspace or age selectors, and --list cannot apply changes",
+                Some("Historical exclusions record source/session identity, not workspace or message age.".to_string()),
+            ));
+        }
+        options
+            .exclusion_selector()
+            .validate(options.reinclude)
+            .map_err(|error| CliError::usage(error.to_string(), None))?;
+        None
+    } else {
+        if options.source_id.is_some() || options.agent.is_some() || options.external_id.is_some() {
+            return Err(CliError::usage(
+                "exact exclusion identity selectors require --list or --reinclude",
+                None,
+            ));
+        }
+        Some(forget_filter(
+            &options.source_glob,
+            &options.source_path,
+            options.workspace_glob.as_deref(),
+            older_than.as_deref(),
+            chrono::Utc::now().timestamp_millis(),
+        )?)
+    };
+    let db_path = options
+        .db
+        .clone()
         .or_else(|| cli.db.clone())
         .unwrap_or_else(default_db_path);
     if !db_path.is_file() {
@@ -9794,7 +10692,121 @@ fn run_forget_command(
         });
     }
 
-    let storage = FrankenStorage::open(&db_path).map_err(|e| CliError {
+    // Invalidate sync completion before canonical deletion or exclusion
+    // release. Hold this lease through mutation so a finishing sync cannot
+    // acknowledge history that forget has just removed. The lock order is
+    // always sync journal -> index/maintenance, matching sources sync.
+    let mut sync_index_guard = if apply {
+        Some(
+            crate::sources::sync::SyncIndexJournal::acquire(&data_dir)
+                .map_err(sources_sync_journal_error)?,
+        )
+    } else {
+        None
+    };
+
+    // An active-owner probe alone races a new index/daemon job. Acquire the
+    // same data-directory and archive writer leases as indexing, and keep
+    // them until all derived assets have stopped serving the deleted rows.
+    let _mutation_guard = apply
+        .then(|| {
+            crate::indexer::acquire_search_maintenance_mutation_lock(
+                &data_dir,
+                &db_path,
+                crate::search::asset_state::SearchMaintenanceJobKind::LexicalRefresh,
+            )
+            .map_err(|error| {
+                let detail = format!("{error:#}");
+                if error_chain_indicates_active_cass_index(&detail) {
+                    return active_index_run_details(&data_dir, &db_path)
+                        .map(|details| details.to_cli_error())
+                        .unwrap_or_else(|| index_storage_contention_cli_error(&detail));
+                }
+                CliError {
+                    code: 5,
+                    kind: "forget",
+                    message: format!("failed to acquire forget maintenance lock: {detail}"),
+                    hint: Some(format!("Check permissions under {}.", data_dir.display())),
+                    retryable: true,
+                }
+            })
+        })
+        .transpose()?;
+    if let Some(journal) = sync_index_guard.as_mut() {
+        journal
+            .invalidate_all_completed()
+            .map_err(sources_sync_journal_error)?;
+    }
+    // GH #565: a writable open can hydrate the entire optional FTS5 shadow
+    // before the first canonical deletion. Inspect without canonical writes
+    // first, permitting only locked WAL-index recovery after a typed
+    // BusyRecovery refusal. An interrupted forget must reach its pending
+    // repair even when every selected conversation was already deleted.
+    // Then use the indexer's deferred-FTS retirement preflight under the
+    // maintenance lease. A healthy no-op leaves derived assets alone.
+    let mut no_op_report = None;
+    if apply && !exclusion_action {
+        let inspection =
+            FrankenStorage::open_applied_forget_inspection(&db_path).map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to inspect canonical database: {error:#}"),
+                hint: None,
+                retryable: crate::storage::sqlite::retryable_franken_anyhow(&error),
+            })?;
+        let mut preview = inspection
+            .forget_conversations(
+                filter
+                    .as_ref()
+                    .ok_or_else(|| CliError::usage("missing forget selectors", None))?,
+                true,
+            )
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("forget selection failed: {error:#}"),
+                hint: Some("Preview the same selectors before adding --apply.".to_string()),
+                retryable: false,
+            })?;
+        let pending = inspection
+            .forget_derived_rebuild_pending()
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to inspect forget rebuild state: {error}"),
+                hint: Some("Retry the same forget command with --apply.".to_string()),
+                retryable: true,
+            })?;
+        inspection
+            .close_without_checkpoint()
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to close forget inspection: {error}"),
+                hint: None,
+                retryable: true,
+            })?;
+        if preview.conversations_matched > 0 || pending {
+            forget_phase("fallback-fts-preflight");
+            crate::indexer::preflight_fts_shadow_before_lexical_readers(&db_path)
+                .map_err(|error| CliError {
+                    code: 5,
+                    kind: "forget",
+                    message: format!("failed to prepare bounded-memory forget: {error:#}"),
+                    hint: Some("No new canonical deletion was applied; retry the same selectors with --apply.".to_string()),
+                    retryable: true,
+                })?;
+        } else {
+            preview.dry_run = false;
+            no_op_report = Some(preview);
+        }
+    }
+    let storage = if apply && no_op_report.is_none() {
+        FrankenStorage::open(&db_path)
+    } else {
+        FrankenStorage::open_strict_readonly(&db_path)
+    }
+    .map_err(|e| CliError {
         code: 5,
         kind: "forget",
         message: format!("failed to open canonical database: {e}"),
@@ -9802,18 +10814,46 @@ fn run_forget_command(
         retryable: false,
     })?;
 
-    let report = storage
-        .forget_conversations_by_source_glob(&source_glob, !apply)
-        .map_err(|e| CliError {
-            code: 5,
-            kind: "forget",
-            message: format!("forget failed: {e}"),
-            hint: Some(
-                "Run `cass forget --source-glob <pat> --json` (dry-run) first to inspect matches."
-                    .to_string(),
-            ),
-            retryable: false,
-        })?;
+    if exclusion_action {
+        return run_forget_exclusion_action(storage, &options, &db_path, output_format);
+    }
+
+    let filter = filter.ok_or_else(|| CliError::usage("missing forget selectors", None))?;
+
+    let report = if let Some(report) = no_op_report {
+        report
+    } else {
+        if apply {
+            forget_phase("canonical-delete");
+        }
+        storage
+            .forget_conversations(&filter, !apply)
+            .map_err(|e| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("forget failed: {e:#}"),
+                hint: Some(if apply {
+                    "Earlier deletion batches may have committed. Retry the same selectors with --apply to finish deletion and rebuild derived data.".to_string()
+                } else {
+                    "Review the selectors before adding --apply.".to_string()
+                }),
+                retryable: apply,
+            })?
+    };
+
+    // A previous attempt may have committed deletion before rebuilding failed.
+    // Its durable marker must also trigger repair when this retry matches no
+    // canonical rows. Preview must not turn into a repair operation.
+    let rebuild_pending = apply
+        && storage
+            .forget_derived_rebuild_pending()
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to read forget rebuild state: {error}"),
+                hint: Some("Retry the same forget command with --apply.".to_string()),
+                retryable: true,
+            })?;
 
     // After an actual deletion every derived surface that stores message text
     // or counts must stop serving the forgotten conversations, exactly as on
@@ -9821,7 +10861,28 @@ fn run_forget_command(
     // until the lexical generation is rebuilt a plain search kept returning
     // the forgotten text (2l1b0.50). Failures are typed errors: a warning
     // with exit 0 would report success while the text stays searchable.
-    let remaining_conversations = if apply && report.conversations_deleted > 0 {
+    let mut fallback_fts = None;
+    let mut rebuild_profile = None;
+    let remaining_conversations = if apply && (report.conversations_deleted > 0 || rebuild_pending)
+    {
+        // Older releases persisted only the SQL repair marker. A zero-match
+        // retry must install reader admission before rebuilding rollups in
+        // bounded transactions, just as a fresh deletion does.
+        if !crate::search::privacy::repair_pending(&db_path).map_err(|error| CliError {
+            code: 5,
+            kind: "forget",
+            message: format!("failed to inspect forget reader admission: {error}"),
+            hint: Some("Retry the same forget command with --apply.".to_string()),
+            retryable: true,
+        })? {
+            crate::search::privacy::begin_forget(&db_path).map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to protect readers during forget repair: {error}"),
+                hint: Some("Retry the same forget command with --apply.".to_string()),
+                retryable: true,
+            })?;
+        }
         let derived_error = |kind: CliErrorKind, surface: &str, error: anyhow::Error| {
             CliError {
             code: 5,
@@ -9831,15 +10892,21 @@ fn run_forget_command(
                 report.conversations_deleted
             ),
             hint: Some(
-                "The canonical rows are already deleted; run 'cass index --full' to rebuild derived search data."
+                "The canonical rows are already deleted; retry the same forget command with --apply to finish rebuilding derived search data, or run 'cass index --full'."
                     .to_string(),
             ),
-            retryable: false,
+            retryable: true,
         }
         };
-        storage
-            .rebuild_fts()
-            .map_err(|e| derived_error(CliErrorKind::ArchiveFtsRebuild, "the FTS fallback", e))?;
+        forget_phase("fallback-fts");
+        fallback_fts = Some(
+            storage
+                .rebuild_search_fallback_after_forget()
+                .map_err(|e| {
+                    derived_error(CliErrorKind::ArchiveFtsRebuild, "the FTS fallback", e)
+                })?,
+        );
+        forget_phase("analytics");
         storage.rebuild_analytics().map_err(|e| {
             derived_error(
                 CliErrorKind::ArchiveAnalyticsRebuild,
@@ -9847,16 +10914,20 @@ fn run_forget_command(
                 e,
             )
         })?;
+        forget_phase("daily-stats");
         storage
-            .rebuild_daily_stats()
+            .rebuild_daily_stats_after_forget()
             .map_err(|e| derived_error(CliErrorKind::ArchiveDailyStatsRebuild, "daily stats", e))?;
-        storage.rebuild_token_daily_stats().map_err(|e| {
-            derived_error(
-                CliErrorKind::ArchiveTokenDailyStatsRebuild,
-                "token daily stats",
-                e,
-            )
-        })?;
+        forget_phase("token-daily-stats");
+        storage
+            .rebuild_token_daily_stats_after_forget()
+            .map_err(|e| {
+                derived_error(
+                    CliErrorKind::ArchiveTokenDailyStatsRebuild,
+                    "token daily stats",
+                    e,
+                )
+            })?;
         Some(
             storage.total_conversation_count().map_err(|e| {
                 derived_error(CliErrorKind::ArchiveCount, "the conversation count", e)
@@ -9866,26 +10937,43 @@ fn run_forget_command(
         None
     };
 
-    // WS-B.5 (z2uon): an applied forget deletes rows and rewrites FTS,
+    // WS-B.5 (z2uon): an actual forget deletes rows and rewrites FTS,
     // analytics and daily-stats tables; close through the checkpointing path
     // so the next opener does not replay all of that from the WAL. A dry run
-    // wrote nothing and must not checkpoint anything.
-    if apply
-        && let Err(err) =
+    // and an empty apply without a pending repair wrote nothing in the
+    // forget transaction. Neither needs to checkpoint the archive.
+    if remaining_conversations.is_some() {
+        if let Err(err) =
             crate::indexer::close_storage_with_wal_checkpoint(storage, &db_path, "forget")
-    {
-        tracing::warn!(
-            error = %format!("{err:#}"),
-            db_path = %db_path.display(),
-            "forget: final WAL checkpoint did not complete"
-        );
-        eprintln!("Warning: final WAL checkpoint after forget did not complete: {err:#}");
+        {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                db_path = %db_path.display(),
+                "forget: final WAL checkpoint did not complete"
+            );
+            eprintln!("Warning: final WAL checkpoint after forget did not complete: {err:#}");
+        }
+    } else {
+        storage
+            .close_without_checkpoint()
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!("failed to close forget inspection: {error}"),
+                hint: None,
+                retryable: false,
+            })?;
     }
 
     if let Some(remaining_conversations) = remaining_conversations {
-        // Test failpoint: proves a failed purge is a typed error and that
-        // `cass index --full` finishes it. A plain incremental index does
-        // not: it never revisits documents whose rows were deleted.
+        // Forget is maintenance work, including recovery of an interrupted
+        // deletion. Use the existing bounded lexical pipeline by default;
+        // explicit per-knob environment overrides retain their normal meaning.
+        crate::indexer::set_lexical_rebuild_profile(crate::indexer::LexicalRebuildProfile::Bounded);
+        rebuild_profile = Some(crate::indexer::lexical_rebuild_profile_report());
+        forget_phase("lexical-index");
+        // The marker stays set across this failure, including a retry whose
+        // selector no longer matches any canonical rows.
         let rebuilt = if dotenvy::var("CASS_TEST_FORGET_LEXICAL_REBUILD_FAILURE")
             .is_ok_and(|value| value == "1")
         {
@@ -9909,12 +10997,38 @@ fn run_forget_command(
                 report.conversations_deleted
             ),
             hint: Some(
-                "Run 'cass index --full': it rebuilds the lexical index from the canonical \
-                 database, which no longer holds the forgotten conversations."
+                "Retry the same forget command with --apply, or run 'cass index --full', \
+                 to rebuild the lexical index from the canonical database."
                     .to_string(),
             ),
-            retryable: false,
+            retryable: true,
         })?;
+
+        // Only a successfully published lexical generation completes the
+        // operation. Keep maintenance ownership while clearing the marker.
+        let storage = FrankenStorage::open(&db_path).map_err(|error| CliError {
+            code: 5,
+            kind: "forget",
+            message: format!("rebuilt derived assets but failed to reopen forget state: {error}"),
+            hint: Some("Retry the same forget command with --apply.".to_string()),
+            retryable: true,
+        })?;
+        storage
+            .clear_forget_derived_rebuild_pending()
+            .map_err(|error| CliError {
+                code: 5,
+                kind: "forget",
+                message: format!(
+                    "rebuilt derived assets but failed to finish forget state: {error}"
+                ),
+                hint: Some("Retry the same forget command with --apply.".to_string()),
+                retryable: true,
+            })?;
+        if let Err(error) =
+            crate::indexer::close_storage_with_wal_checkpoint(storage, &db_path, "forget-complete")
+        {
+            tracing::warn!(error = %format!("{error:#}"), "forget completion checkpoint did not finish");
+        }
     }
 
     let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
@@ -9931,6 +11045,16 @@ fn run_forget_command(
             obj.insert("schema_version".to_string(), serde_json::json!(1));
             obj.insert("applied".to_string(), serde_json::json!(apply));
             obj.insert(
+                "derived_rebuilt".to_string(),
+                serde_json::json!(remaining_conversations.is_some()),
+            );
+            obj.insert("fallback_fts".to_string(), serde_json::json!(fallback_fts));
+            obj.insert(
+                "rebuild_profile".to_string(),
+                serde_json::json!(rebuild_profile),
+            );
+            obj.insert("older_than".to_string(), serde_json::json!(older_than));
+            obj.insert(
                 "db_path".to_string(),
                 serde_json::json!(db_path.display().to_string()),
             );
@@ -9938,7 +11062,7 @@ fn run_forget_command(
         return output_structured_value(payload, fmt);
     }
 
-    println!("CASS Forget (prune conversations by source glob)");
+    println!("CASS Forget (prune selected conversations)");
     println!("================================================");
     println!();
     println!(
@@ -9949,34 +11073,275 @@ fn run_forget_command(
             "dry-run (inspect only)"
         }
     );
-    println!("Pattern: {}", report.pattern);
+    for path in &report.source_paths {
+        println!("Exact source path: {path}");
+    }
+    for pattern in &report.source_globs {
+        println!("Source glob: {pattern}");
+    }
+    if let Some(pattern) = &report.workspace_glob {
+        println!("Workspace glob: {pattern}");
+    }
+    if let Some(cutoff) = report.before_ms {
+        let cutoff = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff)
+            .map(|time| time.to_rfc3339())
+            .unwrap_or_else(|| format!("{cutoff} ms since the Unix epoch"));
+        println!("Last message before: {cutoff} (unknown message times are kept)");
+    }
+    println!("Source paths/globs form a union; workspace and age must also match.");
+    if apply {
+        println!(
+            "Derived rebuild: {}",
+            if remaining_conversations.is_some() {
+                "completed"
+            } else {
+                "skipped (no deletion or pending repair)"
+            }
+        );
+    }
     println!();
     println!(
         "Matched conversations: {} ({} messages)",
         report.conversations_matched, report.messages_matched
     );
-    if !report.sample_source_paths.is_empty() {
-        println!("Sample matches:");
-        for path in &report.sample_source_paths {
-            println!("  {path}");
+    if !report.sample_sessions.is_empty() {
+        println!("Sample matching sessions:");
+        for session in &report.sample_sessions {
+            let last_message_at = session
+                .last_message_at
+                .map(|timestamp| {
+                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(timestamp)
+                        .map(|time| time.to_rfc3339())
+                        .unwrap_or_else(|| format!("{timestamp} ms since the Unix epoch"))
+                })
+                .unwrap_or_else(|| "<unknown>".to_string());
+            println!(
+                "  Source: {}",
+                session.source_path.as_deref().unwrap_or("<unknown>")
+            );
+            println!(
+                "    Session: {}",
+                session.external_id.as_deref().unwrap_or("<unknown>")
+            );
+            println!(
+                "    Workspace: {}",
+                session.workspace.as_deref().unwrap_or("<unknown>")
+            );
+            println!("    Last known message: {last_message_at}");
         }
-        if report.conversations_matched > report.sample_source_paths.len() {
+        if report.conversations_matched > report.sample_sessions.len() {
             println!(
                 "  ... and {} more",
-                report.conversations_matched - report.sample_source_paths.len()
+                report.conversations_matched - report.sample_sessions.len()
             );
         }
     }
     println!();
-    if apply {
+    if remaining_conversations.is_some() {
         println!(
             "Deleted {} conversation(s) from the canonical DB and rebuilt derived assets.",
             report.conversations_deleted
         );
+    } else if apply {
+        println!("No conversations matched and no derived repair was pending. Nothing to rebuild.");
     } else if report.conversations_matched > 0 {
         println!("Re-run with --apply to delete these conversations.");
     } else {
         println!("No conversations match. Nothing to forget.");
+    }
+    Ok(())
+}
+
+fn run_forget_exclusion_action(
+    storage: crate::storage::sqlite::FrankenStorage,
+    options: &ForgetCommandOptions,
+    db_path: &Path,
+    output_format: Option<RobotFormat>,
+) -> CliResult<()> {
+    let failure = |error: anyhow::Error| {
+        CliError {
+        code: 5,
+        kind: "forget-exclusions",
+        message: format!("exclusion operation failed: {error:#}"),
+        hint: Some(
+            "Inspect matching exclusions with --list. If a session overlaps a legacy source exclusion, preview a source-only --reinclude before applying."
+                .to_string(),
+        ),
+        retryable: false,
+    }
+    };
+    let selector = options.exclusion_selector();
+    let (mut payload, mut lines) = if options.list {
+        let report = storage.list_forget_exclusions(&selector).map_err(failure)?;
+        let mut lines = vec![
+            "CASS Exclusions (read-only)".to_string(),
+            format!("Session exclusions: {}", report.exclusions.len()),
+            format!("Legacy source exclusions: {}", report.legacy_sources.len()),
+        ];
+        for exclusion in &report.exclusions {
+            lines.push(format!(
+                "  source={} agent={} path={} session={} forgotten_at_ms={}{}",
+                exclusion.key.source_id,
+                exclusion.key.agent_slug,
+                exclusion.key.source_path,
+                exclusion.key.external_id,
+                exclusion.forgotten_at_ms,
+                if exclusion.blocked_by_source_stamp {
+                    " (also covered by a source-wide exclusion)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        for exclusion in &report.legacy_sources {
+            lines.push(format!(
+                "  legacy source={} size_bytes={:?} mtime_ms={:?} forgotten_at_ms={}",
+                exclusion.source_path,
+                exclusion.size_bytes,
+                exclusion.mtime_ms,
+                exclusion.forgotten_at_ms
+            ));
+        }
+        let mut payload = serde_json::to_value(&report).map_err(|error| failure(error.into()))?;
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "exclusions_count".to_string(),
+                report.exclusions.len().into(),
+            );
+            object.insert(
+                "legacy_sources_count".to_string(),
+                report.legacy_sources.len().into(),
+            );
+        }
+        (payload, lines)
+    } else {
+        let report = storage
+            .reinclude_forget_exclusions(&selector, !options.apply)
+            .map_err(failure)?;
+        let reindex_required =
+            options.apply && (report.exclusions_removed > 0 || report.legacy_sources_removed > 0);
+        let mut lines = vec![
+            format!(
+                "CASS Re-inclusion ({})",
+                if options.apply { "applied" } else { "dry-run" }
+            ),
+            format!("Matched session exclusions: {}", report.exclusions_matched),
+            format!(
+                "Matched legacy source exclusions: {}",
+                report.legacy_sources_matched
+            ),
+            format!(
+                "Source observations to invalidate: {}",
+                report.source_observations_matched
+            ),
+        ];
+        for exclusion in &report.sample_sessions {
+            lines.push(format!(
+                "  source={} agent={} path={} session={}",
+                exclusion.key.source_id,
+                exclusion.key.agent_slug,
+                exclusion.key.source_path,
+                exclusion.key.external_id,
+            ));
+        }
+        for path in &report.sample_source_paths {
+            lines.push(format!("  legacy source={path}"));
+        }
+        for path in &report.blocked_by_source_stamps {
+            lines.push(format!(
+                "  BLOCKED by a source-wide exclusion: {path}; preview a source-only release."
+            ));
+        }
+        if options.apply {
+            lines.push(format!(
+                "Released {} session and {} legacy source exclusions; invalidated {} source observations.",
+                report.exclusions_removed,
+                report.legacy_sources_removed,
+                report.source_observations_removed,
+            ));
+            if reindex_required {
+                lines.push(
+                    "Run `cass index` to restore eligible sessions. Current workspace/path exclusions still apply."
+                        .to_string(),
+                );
+            }
+        } else {
+            lines.push("Preview only. Add --apply to release the reviewed exclusions.".to_string());
+        }
+        let mut payload = serde_json::to_value(&report).map_err(|error| failure(error.into()))?;
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("recommended_next_command".to_string(), "cass index".into());
+            object.insert("reindex_required".to_string(), reindex_required.into());
+            object.insert("conversations_restored".to_string(), 0.into());
+            let data_dir = db_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(default_data_dir);
+            object.insert(
+                "next_command_argv".to_string(),
+                if reindex_required {
+                    serde_json::json!([
+                        "cass",
+                        "index",
+                        "--db",
+                        db_path,
+                        "--data-dir",
+                        data_dir,
+                        "--json"
+                    ])
+                } else {
+                    serde_json::Value::Null
+                },
+            );
+        }
+        (payload, lines)
+    };
+
+    // Re-inclusion changes only exclusions and ingest replay state. It must
+    // leave outstanding forget repair markers and derived assets alone.
+    if options.apply {
+        if let Err(error) =
+            crate::indexer::close_storage_with_wal_checkpoint(storage, db_path, "forget-reinclude")
+        {
+            tracing::warn!(error = %format!("{error:#}"), "re-inclusion checkpoint did not finish");
+        }
+    } else {
+        storage.close_without_checkpoint().map_err(failure)?;
+    }
+
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("schema_version".to_string(), 1.into());
+        object.insert(
+            "mode".to_string(),
+            if options.list { "list" } else { "reinclude" }.into(),
+        );
+        object.insert("applied".to_string(), options.apply.into());
+        object.insert("db_path".to_string(), db_path.display().to_string().into());
+        object.insert(
+            "selector".to_string(),
+            serde_json::json!({
+                "source_glob": options.source_glob.first(),
+                "source_path": options.source_path.first(),
+                "source_id": options.source_id,
+                "agent_slug": options.agent,
+                "external_id": options.external_id,
+            }),
+        );
+    }
+    if let Some(format) = output_format.or_else(robot_format_from_env) {
+        return output_structured_value(
+            payload,
+            if matches!(format, RobotFormat::Sessions) {
+                RobotFormat::Compact
+            } else {
+                format
+            },
+        );
+    }
+    lines
+        .push("Historical exclusions do not record workspace or message-age metadata.".to_string());
+    for line in lines {
+        println!("{line}");
     }
     Ok(())
 }
@@ -9989,14 +11354,15 @@ fn run_mirror_prune(command: MirrorCommand, output_format: Option<RobotFormat>) 
         providers,
         source_path,
         keep_tag: keep_tags,
+        keep_latest,
         safety_hold_down,
         apply,
         ..
     } = command;
-    if older_than.is_none() && max_size.is_none() {
+    if older_than.is_none() && max_size.is_none() && keep_latest.is_none() {
         return Err(CliError::usage(
             "cass mirror prune needs at least one retention predicate",
-            Some("Pass --older-than 90d and/or --max-size 100GB. Dry-run is the default; add --apply to prune.".to_string()),
+            Some("Pass --older-than 90d, --max-size 100GB and/or --keep-latest 1. Dry-run is the default; add --apply to prune.".to_string()),
         ));
     }
     if providers.iter().any(|provider| provider.trim().is_empty()) {
@@ -10055,6 +11421,7 @@ fn run_mirror_prune(command: MirrorCommand, output_format: Option<RobotFormat>) 
             providers,
             source_path,
             keep_tags,
+            keep_latest: keep_latest.map(|count| usize::try_from(count).unwrap_or(usize::MAX)),
             safety_hold_down_ms,
             apply,
         },
@@ -10106,14 +11473,25 @@ fn run_mirror_prune(command: MirrorCommand, output_format: Option<RobotFormat>) 
     }
     println!("  Orphan blobs: {}", report.orphan_blob_count);
     println!("  Orphan blob bytes: {}", report.orphan_blob_bytes);
+    if let Some(count) = report.keep_latest {
+        println!("  Kept per source file: newest {count}");
+    }
     println!("  Pinned manifests: {}", report.pinned_manifest_count);
     println!("  Pinned blobs: {}", report.pinned_blob_count);
     println!("  Planned manifests: {}", report.planned_manifest_count);
     println!("  Planned blobs: {}", report.planned_blob_count);
+    println!(
+        "  Planned abandoned capture staging dirs: {}",
+        report.planned_staging_count
+    );
     println!("  Planned reclaim bytes: {}", report.planned_reclaim_bytes);
     if apply {
         println!("  Applied manifests: {}", report.applied_manifest_count);
         println!("  Applied blobs: {}", report.applied_blob_count);
+        println!(
+            "  Applied abandoned capture staging dirs: {}",
+            report.applied_staging_count
+        );
         println!("  Applied reclaim bytes: {}", report.applied_reclaim_bytes);
     }
     if let Some(path) = report.audit_log_path {
@@ -11468,7 +12846,7 @@ fn run_swarm_lint(
         let collection = set.collect_required();
         render_swarm_lint_fixture(set.input(), &collection, privacy_probe.as_ref(), bead)
     } else {
-        render_swarm_lint_live_partial(bead)
+        render_swarm_lint_live_partial(cli, bead)
     };
 
     if let Some(fmt) = structured_format {
@@ -11525,7 +12903,7 @@ fn run_swarm_evidence(
         let collection = set.collect_required();
         render_swarm_evidence_fixture(set.input(), &collection, privacy_probe.as_ref(), bead)
     } else {
-        render_swarm_evidence_live_partial(bead)
+        render_swarm_evidence_live_partial(cli, bead)
     };
 
     if let Some(fmt) = structured_format {
@@ -11581,7 +12959,7 @@ fn run_swarm_proof_debt(
         let collection = set.collect_required();
         render_swarm_proof_debt_fixture(set.input(), &collection, privacy_probe.as_ref(), bead)
     } else {
-        render_swarm_proof_debt_live_partial(bead)
+        render_swarm_proof_debt_live_partial(cli, bead)
     };
 
     if let Some(fmt) = structured_format {
@@ -11643,7 +13021,7 @@ fn run_swarm_failure_patterns(
             bead,
         )
     } else {
-        render_swarm_failure_patterns_live_partial(bead)
+        render_swarm_failure_patterns_live_partial(cli, bead)
     };
 
     if let Some(fmt) = structured_format {
@@ -12262,11 +13640,10 @@ fn swarm_fixture_privacy_probe(path: &Path) -> CliResult<Option<serde_json::Valu
         .cloned())
 }
 
-/// Produce a swarm-status payload reflecting the current "no live providers
-/// are wired yet" reality. Pure-function, allocation-only — no I/O — so it
-/// is safe to call from the TUI surface-entry path. Used by the TUI's
-/// `CassMsg::SwarmEntered` handler to seed the cockpit on first entry
-/// when no cached snapshot has been supplied yet.
+/// The swarm-status placeholder the TUI cockpit shows on first entry, before
+/// its background live read ([`render_swarm_status_live_at`]) lands: every
+/// provider unread and every measurement unknown. Pure-function,
+/// allocation-only — no I/O — so it is safe on the surface-entry path.
 pub fn render_swarm_status_live_partial() -> serde_json::Value {
     use crate::swarm_status::{
         REQUIRED_SWARM_SOURCE_PROVIDERS, SwarmSourceCollection, SwarmSourceSnapshot,
@@ -12280,70 +13657,31 @@ pub fn render_swarm_status_live_partial() -> serde_json::Value {
                 SwarmSourceSnapshot::unavailable(
                     provider,
                     format!("live:{}", provider.fixture_key()),
-                    "live-provider-unimplemented",
-                    format!(
-                        "live provider {provider} is not wired yet; fixture-backed status is available"
-                    ),
+                    "live-provider-not-read",
+                    format!("live provider {provider} has not been read yet"),
                 )
             })
             .collect(),
     };
 
-    render_swarm_status_payload(
-        "live",
-        "Live swarm status with unavailable providers",
-        &collection,
-        None,
-        true,
-    )
-}
-
-/// CLI-only collection; the TUI's initial model must remain allocation-only.
-fn render_swarm_status_live(cli: &Cli) -> serde_json::Value {
-    use crate::swarm_status::{
-        REQUIRED_SWARM_SOURCE_PROVIDERS, SwarmProviderName, SwarmProviderStatus,
-        SwarmSourceCollection, SwarmSourceSnapshot,
-    };
-    let started = std::time::Instant::now();
-    let data_dir = resolve_data_dir(&None, cli.db.as_ref());
-    let db_path = cli
-        .db
-        .clone()
-        .unwrap_or_else(|| data_dir.join("agent_search.db"));
-    let collection = match std::env::current_dir() {
-        Ok(repo) => {
-            crate::swarm_status::collect_live_swarm_sources(&repo, Some((&data_dir, &db_path)))
-        }
-        Err(_) => SwarmSourceCollection {
-            snapshots: REQUIRED_SWARM_SOURCE_PROVIDERS
-                .iter()
-                .copied()
-                .map(|name| {
-                    SwarmSourceSnapshot::unavailable(
-                        name,
-                        format!("live:{name}"),
-                        "working-directory-unavailable",
-                        "Cannot identify the current repository",
-                    )
-                })
-                .collect(),
-        },
-    };
     let mut payload = render_swarm_status_payload(
         "live",
-        "Bounded live source collection",
+        "Live swarm status before the first provider read",
         &collection,
         None,
         true,
     );
-    payload["_meta"]["generated_at_ms"] = serde_json::json!(
-        std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    );
-    payload["_meta"]["elapsed_ms"] = serde_json::json!(started.elapsed().as_millis());
-    // Empty arrays remain iterable, but unknown measurements are never zero.
+    null_unavailable_swarm_summary_fields(&mut payload, &collection);
+    payload
+}
+
+/// Empty arrays remain iterable, but unknown measurements are never zero:
+/// blank the summary fields an unavailable provider would have measured.
+fn null_unavailable_swarm_summary_fields(
+    payload: &mut serde_json::Value,
+    collection: &crate::swarm_status::SwarmSourceCollection,
+) {
+    use crate::swarm_status::{SwarmProviderName, SwarmProviderStatus};
     for (provider, fields) in [
         (
             SwarmProviderName::Beads,
@@ -12372,6 +13710,88 @@ fn render_swarm_status_live(cli: &Cli) -> serde_json::Value {
             }
         }
     }
+}
+
+/// The bounded live provider collection every `swarm` read surface shares:
+/// the current repository's git and Beads state, Agent Mail metadata,
+/// process pressure, proof evidence and passive CASS health. The TUI's
+/// initial model must remain allocation-only; its cockpit runs this from a
+/// background task ([`render_swarm_status_live_at`]).
+fn collect_swarm_sources_live(cli: &Cli) -> crate::swarm_status::SwarmSourceCollection {
+    let (data_dir, db_path) = swarm_live_archive_paths(cli);
+    collect_swarm_sources_live_at(std::env::current_dir().ok().as_deref(), &data_dir, &db_path)
+}
+
+fn swarm_live_archive_paths(cli: &Cli) -> (PathBuf, PathBuf) {
+    let data_dir = resolve_data_dir(&None, cli.db.as_ref());
+    let db_path = cli
+        .db
+        .clone()
+        .unwrap_or_else(|| data_dir.join("agent_search.db"));
+    (data_dir, db_path)
+}
+
+fn collect_swarm_sources_live_at(
+    repo: Option<&Path>,
+    data_dir: &Path,
+    db_path: &Path,
+) -> crate::swarm_status::SwarmSourceCollection {
+    use crate::swarm_status::{
+        REQUIRED_SWARM_SOURCE_PROVIDERS, SwarmSourceCollection, SwarmSourceSnapshot,
+    };
+    match repo {
+        Some(repo) => {
+            crate::swarm_status::collect_live_swarm_sources(repo, Some((data_dir, db_path)))
+        }
+        None => SwarmSourceCollection {
+            snapshots: REQUIRED_SWARM_SOURCE_PROVIDERS
+                .iter()
+                .copied()
+                .map(|name| {
+                    SwarmSourceSnapshot::unavailable(
+                        name,
+                        format!("live:{name}"),
+                        "working-directory-unavailable",
+                        "Cannot identify the current repository",
+                    )
+                })
+                .collect(),
+        },
+    }
+}
+
+fn render_swarm_status_live(cli: &Cli) -> serde_json::Value {
+    let (data_dir, db_path) = swarm_live_archive_paths(cli);
+    render_swarm_status_live_at(std::env::current_dir().ok().as_deref(), &data_dir, &db_path)
+}
+
+/// `cass swarm status --json`'s live payload for the repository at `repo`
+/// (`None`: unknown, every repository provider is unavailable) and the CASS
+/// archive at `data_dir`/`db_path`. Read-only and bounded; the TUI cockpit
+/// runs it from a background task, never on render.
+pub fn render_swarm_status_live_at(
+    repo: Option<&Path>,
+    data_dir: &Path,
+    db_path: &Path,
+) -> serde_json::Value {
+    use crate::swarm_status::{SwarmProviderName, SwarmProviderStatus};
+    let started = std::time::Instant::now();
+    let collection = collect_swarm_sources_live_at(repo, data_dir, db_path);
+    let mut payload = render_swarm_status_payload(
+        "live",
+        "Bounded live source collection",
+        &collection,
+        None,
+        true,
+    );
+    payload["_meta"]["generated_at_ms"] = serde_json::json!(
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    );
+    payload["_meta"]["elapsed_ms"] = serde_json::json!(started.elapsed().as_millis());
+    null_unavailable_swarm_summary_fields(&mut payload, &collection);
     payload["beads"]["graph"] = serde_json::Value::Null;
     // Exported tracker state and missing coordination cannot authorize a claim
     // or classify an owner's work as stale.
@@ -12502,29 +13922,9 @@ fn render_swarm_work_packet_fixture(
     render_swarm_work_packet_from_status(&status, bead_filter)
 }
 
-fn render_swarm_lint_live_partial(bead_filter: Option<&str>) -> serde_json::Value {
-    use crate::swarm_status::{REQUIRED_SWARM_SOURCE_PROVIDERS, SwarmSourceCollection};
-
-    let collection = SwarmSourceCollection {
-        snapshots: REQUIRED_SWARM_SOURCE_PROVIDERS
-            .iter()
-            .copied()
-            .map(swarm_lint_live_unavailable_snapshot)
-            .collect(),
-    };
-
+fn render_swarm_lint_live_partial(cli: &Cli, bead_filter: Option<&str>) -> serde_json::Value {
+    let collection = collect_swarm_sources_live(cli);
     render_swarm_lint_payload("live", &collection, None, bead_filter, true)
-}
-
-fn swarm_lint_live_unavailable_snapshot(
-    provider: crate::swarm_status::SwarmProviderName,
-) -> crate::swarm_status::SwarmSourceSnapshot {
-    crate::swarm_status::SwarmSourceSnapshot::unavailable(
-        provider,
-        format!("live:{}", provider.fixture_key()),
-        "live-provider-unimplemented",
-        format!("live provider {provider} is not wired yet; fixture-backed lint is available"),
-    )
 }
 
 fn render_swarm_lint_fixture(
@@ -12542,31 +13942,11 @@ fn render_swarm_lint_fixture(
     )
 }
 
-fn render_swarm_evidence_live_partial(bead_filter: Option<&str>) -> serde_json::Value {
-    use crate::swarm_status::{
-        REQUIRED_SWARM_SOURCE_PROVIDERS, SwarmSourceCollection, SwarmSourceSnapshot,
-    };
-
-    let collection = SwarmSourceCollection {
-        snapshots: REQUIRED_SWARM_SOURCE_PROVIDERS
-            .iter()
-            .copied()
-            .map(|provider| {
-                SwarmSourceSnapshot::unavailable(
-                    provider,
-                    format!("live:{}", provider.fixture_key()),
-                    "live-provider-unimplemented",
-                    format!(
-                        "live provider {provider} is not wired yet; fixture-backed evidence is available"
-                    ),
-                )
-            })
-            .collect(),
-    };
-
+fn render_swarm_evidence_live_partial(cli: &Cli, bead_filter: Option<&str>) -> serde_json::Value {
+    let collection = collect_swarm_sources_live(cli);
     render_swarm_evidence_payload(
         "live",
-        "Live swarm evidence with unavailable providers",
+        "Bounded live source collection",
         &collection,
         None,
         bead_filter,
@@ -12590,8 +13970,8 @@ fn render_swarm_evidence_fixture(
     )
 }
 
-fn render_swarm_proof_debt_live_partial(bead_filter: Option<&str>) -> serde_json::Value {
-    render_swarm_proof_debt_from_evidence(render_swarm_evidence_live_partial(bead_filter))
+fn render_swarm_proof_debt_live_partial(cli: &Cli, bead_filter: Option<&str>) -> serde_json::Value {
+    render_swarm_proof_debt_from_evidence(render_swarm_evidence_live_partial(cli, bead_filter))
 }
 
 fn render_swarm_proof_debt_fixture(
@@ -12611,8 +13991,11 @@ fn render_swarm_proof_debt_fixture(
     render_swarm_proof_debt_from_evidence(evidence)
 }
 
-fn render_swarm_failure_patterns_live_partial(bead_filter: Option<&str>) -> serde_json::Value {
-    let evidence = render_swarm_evidence_live_partial(bead_filter);
+fn render_swarm_failure_patterns_live_partial(
+    cli: &Cli,
+    bead_filter: Option<&str>,
+) -> serde_json::Value {
+    let evidence = render_swarm_evidence_live_partial(cli, bead_filter);
     render_swarm_failure_patterns_from_evidence(evidence, Vec::new())
 }
 
@@ -19107,7 +20490,8 @@ fn run_analytics_incidents(
     }
 
     let effective_db_path = analytics_db_path(&common.data_dir, db_path_override);
-    let pointer_db_path = std::fs::canonicalize(&effective_db_path).unwrap_or(effective_db_path);
+    // dunce: the report's suggested `--db` must not carry Windows' \\?\ form.
+    let pointer_db_path = dunce::canonicalize(&effective_db_path).unwrap_or(effective_db_path);
     let caps = crate::incident_discovery::DiscoveryCaps {
         max_files: max_sessions,
         max_lines: max_messages,
@@ -19422,6 +20806,26 @@ fn run_analytics_rebuild(
             result.elapsed_ms,
             result.messages_per_sec
         );
+        // Routine indexing defers this materialization too. Only an explicit
+        // full message-level rebuild may add its complete canonical scan;
+        // windowed Track A and Track-B-only work retain their existing scope.
+        // The legacy all-track repair above already completed this phase.
+        if since_ms.is_none() && legacy_omp_rebuild.is_none() {
+            eprintln!("Rebuilding daily session statistics...");
+            let daily_stats = storage.rebuild_daily_stats().map_err(|error| CliError {
+                code: 9,
+                kind: CliErrorKind::ArchiveDailyStatsRebuild.kind_str(),
+                message: format!("Daily statistics rebuild failed: {error:#}"),
+                hint: Some(
+                    "Inspect the archive and retry the same full analytics rebuild command.".into(),
+                ),
+                retryable: true,
+            })?;
+            eprintln!(
+                "Daily statistics complete: {} rows for {} sessions",
+                daily_stats.rows_created, daily_stats.total_sessions
+            );
+        }
         tracks_rebuilt.push("a");
         payload.insert(
             "track_a".into(),
@@ -19730,6 +21134,65 @@ mod analytics_filter_validation_tests {
             wal_len <= 32,
             "analytics rebuild must not leave WAL frames behind (wal_len={wal_len})"
         );
+    }
+
+    #[test]
+    fn analytics_rebuild_repairs_daily_cache_only_for_full_track_a() -> anyhow::Result<()> {
+        use crate::storage::sqlite::FrankenStorage;
+
+        let dir = tempfile::Builder::new().disable_cleanup(true).tempdir()?;
+        let db_path = dir.path().join("agent_search.db");
+        let seed_stale_cache = || -> anyhow::Result<()> {
+            let storage = FrankenStorage::open(&db_path)?;
+            storage.raw().execute(
+                "INSERT INTO daily_stats (
+                    day_id, agent_slug, source_id, session_count, message_count, total_chars, last_updated
+                 ) VALUES (42, 'all', 'all', 7, 13, 17, 19)",
+            )?;
+            Ok(())
+        };
+        let snapshot = || -> anyhow::Result<Vec<String>> {
+            let storage = FrankenStorage::open_readonly(&db_path)?;
+            Ok(storage
+                .raw()
+                .query("SELECT * FROM daily_stats ORDER BY day_id, agent_slug, source_id")?
+                .into_iter()
+                .map(|row| format!("{:?}", row.values()))
+                .collect())
+        };
+        seed_stale_cache()?;
+        let before = snapshot()?;
+        assert_eq!(before.len(), 1);
+
+        // Windowed maintenance must not grow into an unrequested full scan;
+        // Track B owns the token ledger, not this conversation-count cache.
+        for (track, days) in [
+            (AnalyticsTrack::A, Some(2)),
+            (AnalyticsTrack::All, Some(2)),
+            (AnalyticsTrack::B, None),
+        ] {
+            let mut options = common();
+            options.days = days;
+            run_analytics_rebuild(&options, track, Some(&db_path))
+                .unwrap_or_else(|error| panic!("{track:?}: {}", error.message));
+            assert_eq!(snapshot()?, before, "{track:?}, days={days:?}");
+        }
+
+        // The canonical archive is empty: a full message-level rebuild must
+        // replace the stale cache with no rows, rather than report success
+        // while its cached counts still describe seven absent sessions.
+        for track in [AnalyticsTrack::A, AnalyticsTrack::All] {
+            run_analytics_rebuild(&common(), track, Some(&db_path))
+                .unwrap_or_else(|error| panic!("{track:?}: {}", error.message));
+            assert!(
+                snapshot()?.is_empty(),
+                "{track:?}: stale daily cache survived"
+            );
+            if track == AnalyticsTrack::A {
+                seed_stale_cache()?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -20208,8 +21671,6 @@ async fn import_chatgpt_export(
     output_dir: Option<&Path>,
     output_format: Option<RobotFormat>,
 ) -> CliResult<()> {
-    use std::io::Write;
-
     // Validate export file exists
     if !export_path.exists() {
         return Err(CliError {
@@ -20277,41 +21738,53 @@ async fn import_chatgpt_export(
 
     let total = conversations.len();
     let mut imported = 0u64;
+    let mut updated = 0u64;
     let mut skipped = 0u64;
+
+    // Serialize read/merge/publish across importers. Atomic rename protects
+    // readers, but two importers must not both merge against the same old file.
+    let import_lock_path = base_dir.join(".chatgpt-import.lock");
+    let import_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&import_lock_path)
+        .map_err(|e| CliError {
+            code: 1,
+            kind: CliErrorKind::Io.kind_str(),
+            message: format!("Failed to open {}: {e}", import_lock_path.display()),
+            hint: None,
+            retryable: false,
+        })?;
+    fs2::FileExt::try_lock_exclusive(&import_lock).map_err(|e| CliError {
+        code: 7,
+        kind: CliErrorKind::Io.kind_str(),
+        message: format!("Cannot acquire ChatGPT import lock: {e}"),
+        hint: Some("Wait for the other import into this directory to finish, then retry".into()),
+        retryable: true,
+    })?;
 
     for conv in &conversations {
         let filepath = conv_dir.join(format!("{}.json", chatgpt_import_file_stem(conv)));
-
-        // Idempotent: skip if already exists
-        if filepath.exists() {
-            skipped += 1;
-            continue;
+        let change = store_chatgpt_import_conversation(&filepath, conv).map_err(|e| CliError {
+            code: 1,
+            kind: if e.kind() == io::ErrorKind::InvalidData {
+                CliErrorKind::ParseError.kind_str()
+            } else {
+                CliErrorKind::Io.kind_str()
+            },
+            message: format!("Failed to import {}: {e}", filepath.display()),
+            hint: Some(
+                "The existing conversation is preserved on validation or staging failure".into(),
+            ),
+            retryable: false,
+        })?;
+        match change {
+            ChatGptImportChange::Imported => imported += 1,
+            ChatGptImportChange::Updated => updated += 1,
+            ChatGptImportChange::Unchanged => skipped += 1,
         }
-
-        // Write individual conversation file
-        let mut file = std::fs::File::create(&filepath).map_err(|e| CliError {
-            code: 1,
-            kind: CliErrorKind::Io.kind_str(),
-            message: format!("Failed to write {}: {e}", filepath.display()),
-            hint: None,
-            retryable: false,
-        })?;
-        serde_json::to_writer(&mut file, conv).map_err(|e| CliError {
-            code: 1,
-            kind: CliErrorKind::Io.kind_str(),
-            message: format!("Failed to serialize conversation: {e}"),
-            hint: None,
-            retryable: false,
-        })?;
-        file.flush().map_err(|e| CliError {
-            code: 1,
-            kind: CliErrorKind::Io.kind_str(),
-            message: format!("Failed to flush: {e}"),
-            hint: None,
-            retryable: false,
-        })?;
-
-        imported += 1;
     }
 
     // GH #378: the indexer only scans a connector's *default* roots when
@@ -20357,6 +21830,7 @@ async fn import_chatgpt_export(
             "success": true,
             "total": total,
             "imported": imported,
+            "updated": updated,
             "skipped": skipped,
             "output_dir": conv_dir.display().to_string(),
             "scan_root": registered_scan_root.as_ref().map(|state| serde_json::json!({
@@ -20373,7 +21847,8 @@ async fn import_chatgpt_export(
         println!("Import complete!");
         println!("  Total conversations: {total}");
         println!("  Newly imported:      {imported}");
-        println!("  Skipped (existing):  {skipped}");
+        println!("  Updated existing:    {updated}");
+        println!("  Skipped (unchanged): {skipped}");
         println!("  Output directory:    {}", conv_dir.display());
         if let Some(state) = registered_scan_root {
             println!(
@@ -20387,6 +21862,219 @@ async fn import_chatgpt_export(
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatGptImportChange {
+    Imported,
+    Updated,
+    Unchanged,
+}
+
+/// Refresh an imported snapshot without discarding nodes omitted by a partial
+/// export. The caller holds the directory's import lock until publication.
+fn store_chatgpt_import_conversation(
+    path: &Path,
+    incoming: &serde_json::Value,
+) -> io::Result<ChatGptImportChange> {
+    if !incoming.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a conversation object",
+        ));
+    }
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refusing to replace a non-regular conversation file",
+            ));
+        }
+        Ok(_) => {
+            let bytes = std::fs::read(path)?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Some(value)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let (snapshot, change) = if let Some(existing) = existing {
+        if existing == *incoming {
+            return Ok(ChatGptImportChange::Unchanged);
+        }
+        let merged = merge_chatgpt_import_snapshots(&existing, incoming)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if merged == existing {
+            return Ok(ChatGptImportChange::Unchanged);
+        }
+        (merged, ChatGptImportChange::Updated)
+    } else {
+        (incoming.clone(), ChatGptImportChange::Imported)
+    };
+    publish_chatgpt_import_snapshot(path, change == ChatGptImportChange::Updated, |file| {
+        serde_json::to_writer(file, &snapshot).map_err(io::Error::other)
+    })?;
+    Ok(change)
+}
+
+/// Changed web-export mappings are merged by their stable node keys. Unknown
+/// shapes or conflicting identities are refused instead of guessing a merge.
+fn merge_chatgpt_import_snapshots(
+    existing: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    use serde_json::Value;
+
+    let conversation_id = |value: &Value| {
+        value
+            .get("id")
+            .or_else(|| value.get("conversation_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let existing_id = conversation_id(existing);
+    if existing_id.is_none() || existing_id != conversation_id(incoming) {
+        return Err("existing and incoming conversation identities do not match");
+    }
+    let existing_mapping = existing
+        .get("mapping")
+        .and_then(Value::as_object)
+        .ok_or("cannot safely refresh an existing conversation without a mapping object")?;
+    let incoming_mapping = incoming
+        .get("mapping")
+        .and_then(Value::as_object)
+        .ok_or("cannot safely refresh from a conversation without a mapping object")?;
+    let update_time = |value: &Value| value.get("update_time").and_then(Value::as_f64);
+    let incoming_is_older = matches!(
+        (update_time(existing), update_time(incoming)),
+        (Some(old), Some(new)) if new < old
+    );
+
+    let mut merged = existing.clone();
+    let merged_object = merged
+        .as_object_mut()
+        .ok_or("existing conversation is not an object")?;
+    // Preserve absent metadata; a dated older export cannot roll metadata back.
+    if !incoming_is_older {
+        for (key, value) in incoming
+            .as_object()
+            .ok_or("incoming conversation is not an object")?
+        {
+            if key != "mapping"
+                && !(key == "update_time"
+                    && value.as_f64().is_none()
+                    && update_time(existing).is_some())
+            {
+                merged_object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let mut mapping = existing_mapping.clone();
+    for node in existing_mapping.values().chain(incoming_mapping.values()) {
+        if !node.is_object()
+            || node
+                .get("message")
+                .is_some_and(|message| !message.is_null() && !message.is_object())
+        {
+            return Err("mapping contains a malformed node or message");
+        }
+    }
+    for (key, node) in incoming_mapping {
+        let Some(previous) = mapping.get(key) else {
+            mapping.insert(key.clone(), node.clone());
+            continue;
+        };
+        let old_message = previous.get("message").filter(|value| !value.is_null());
+        let new_message = node.get("message").filter(|value| !value.is_null());
+        let mut node_is_older = incoming_is_older;
+        if let (Some(old), Some(new)) = (old_message, new_message) {
+            if let (Some(old_id), Some(new_id)) = (
+                old.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty()),
+                new.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty()),
+            ) && old_id != new_id
+            {
+                return Err("a mapping node changed its native message identity");
+            }
+            // Message-level revision times are more precise than conversation
+            // metadata when only one of the messages was edited.
+            if let (Some(old), Some(new)) = (update_time(old), update_time(new))
+                && old != new
+            {
+                node_is_older = new < old;
+            }
+        }
+        // Missing/null messages and stale snapshots are not deletion requests.
+        if (old_message.is_some() && new_message.is_none())
+            || (node_is_older && !(old_message.is_none() && new_message.is_some()))
+        {
+            continue;
+        }
+        let mut merged_node = previous.clone();
+        merge_chatgpt_import_node(&mut merged_node, node);
+        mapping.insert(key.clone(), merged_node);
+    }
+    merged_object.insert("mapping".into(), Value::Object(mapping));
+    Ok(merged)
+}
+
+// A partial node may omit message/content fields as well as entire nodes. Keep
+// omitted fields; arrays (including ordered content parts) remain indivisible.
+fn merge_chatgpt_import_node(existing: &mut serde_json::Value, incoming: &serde_json::Value) {
+    if let (Some(old), Some(new)) = (existing.as_object_mut(), incoming.as_object()) {
+        for (key, value) in new {
+            if let Some(previous) = old.get_mut(key) {
+                // An absent native ID is not permission to replace an existing
+                // stable identity with the mapping-node fallback.
+                if key == "id"
+                    && previous.as_str().is_some_and(|id| !id.trim().is_empty())
+                    && !value.as_str().is_some_and(|id| !id.trim().is_empty())
+                {
+                    continue;
+                }
+                if key != "update_time" || value.as_f64().is_some() || previous.as_f64().is_none() {
+                    merge_chatgpt_import_node(previous, value);
+                }
+            } else {
+                old.insert(key.clone(), value.clone());
+            }
+        }
+    } else {
+        *existing = incoming.clone();
+    }
+}
+
+/// Stage a complete file beside its destination. Readers see the complete old
+/// or new snapshot, never a truncated in-place rewrite.
+fn publish_chatgpt_import_snapshot(
+    path: &Path,
+    replace: bool,
+    write_staged: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "conversation path has no parent",
+        )
+    })?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".cass-chatgpt-import-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    write_staged(staged.as_file_mut())?;
+    staged.as_file_mut().flush()?;
+    staged.as_file().sync_all()?;
+    if replace {
+        staged.persist(path).map_err(|e| e.error)?;
+    } else {
+        staged.persist_noclobber(path).map_err(|e| e.error)?;
+    }
+    sync_export_parent_directory(path)
 }
 
 /// File stem for one imported ChatGPT conversation.
@@ -20453,6 +22141,385 @@ mod chatgpt_import_file_stem_tests {
         let b = serde_json::json!({ "title": "second" });
         assert_ne!(chatgpt_import_file_stem(&a), chatgpt_import_file_stem(&b));
         assert_eq!(chatgpt_import_file_stem(&a), chatgpt_import_file_stem(&a));
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_import_refresh_tests {
+    use super::{
+        ChatGptImportChange, publish_chatgpt_import_snapshot, store_chatgpt_import_conversation,
+    };
+    use serde_json::{Value, json};
+    use std::io::{self, Write};
+    use std::path::Path;
+
+    fn snapshot() -> Value {
+        json!({
+            "id": "growing-chat",
+            "title": "Current title",
+            "update_time": 20,
+            "mapping": {
+                "early": {
+                    "message": {
+                        "id": "native-early",
+                        "author": {"role": "user"},
+                        "create_time": 1,
+                        "update_time": 20,
+                        "content": {"content_type": "text", "parts": ["Existing prompt"]}
+                    }
+                },
+                "later": {
+                    "parent": "early",
+                    "message": {
+                        "id": "native-later",
+                        "author": {"role": "assistant"},
+                        "create_time": 3,
+                        "content": {"content_type": "text", "parts": ["Existing reply"]}
+                    }
+                }
+            }
+        })
+    }
+
+    fn read_snapshot(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn gh552_semantically_identical_import_preserves_bytes_and_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("growing-chat.json");
+        let original = snapshot();
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &original).unwrap(),
+            ChatGptImportChange::Imported
+        );
+        let pretty = serde_json::to_vec_pretty(&original).unwrap();
+        std::fs::write(&path, &pretty).unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &original).unwrap(),
+            ChatGptImportChange::Unchanged
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), pretty);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    #[test]
+    fn gh552_refresh_retains_history_and_admits_interleaved_voice_nodes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("growing-chat.json");
+        let original = snapshot();
+        store_chatgpt_import_conversation(&path, &original).unwrap();
+        let mut incoming = json!({
+            "id": "growing-chat",
+            "title": "Updated title",
+            "update_time": 30,
+            "mapping": {
+                "voice": {
+                    "parent": "early",
+                    "message": {
+                        "id": "native-voice",
+                        "author": {"role": "user"},
+                        "create_time": 2,
+                        "content": {
+                            "content_type": "multimodal_text",
+                            "parts": [
+                                {"content_type": "audio_transcription", "text": "Recovered voice"},
+                                {"content_type": "audio_asset_pointer", "asset_pointer": "file://audio"}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &incoming).unwrap(),
+            ChatGptImportChange::Updated
+        );
+        let refreshed = read_snapshot(&path);
+        assert_eq!(refreshed["mapping"].as_object().unwrap().len(), 3);
+        assert_eq!(refreshed["title"], "Updated title");
+        assert_eq!(refreshed["mapping"]["early"], original["mapping"]["early"]);
+        assert_eq!(refreshed["mapping"]["later"], original["mapping"]["later"]);
+        assert_eq!(refreshed["mapping"]["voice"], incoming["mapping"]["voice"]);
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &incoming).unwrap(),
+            ChatGptImportChange::Unchanged
+        );
+
+        // Ordered content arrays are indivisible; do not concatenate revisions.
+        incoming["update_time"] = json!(40);
+        incoming["mapping"]["voice"]["message"]["content"]["parts"] = json!(["Replacement preface", {
+            "content_type": "audio_transcription", "text": "Replacement voice"
+        }]);
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &incoming).unwrap(),
+            ChatGptImportChange::Updated
+        );
+        let replaced = read_snapshot(&path);
+        assert_eq!(
+            replaced["mapping"]["voice"]["message"]["content"]["parts"],
+            incoming["mapping"]["voice"]["message"]["content"]["parts"]
+        );
+        assert_eq!(replaced["mapping"]["early"], original["mapping"]["early"]);
+        assert_eq!(replaced["mapping"]["later"], original["mapping"]["later"]);
+    }
+
+    #[test]
+    fn gh552_older_partial_import_adds_missing_nodes_without_rolling_back_messages() {
+        // Equal message revisions must not override an older conversation date.
+        for message_revision in [10, 20] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("growing-chat.json");
+            let original = snapshot();
+            store_chatgpt_import_conversation(&path, &original).unwrap();
+            let incoming = json!({
+                "id": "growing-chat",
+                "title": "Stale title",
+                "update_time": 10,
+                "mapping": {
+                    "early": {
+                        "message": {
+                            "id": "native-early",
+                            "update_time": message_revision,
+                            "content": {"content_type": "text", "parts": ["Stale prompt"]}
+                        }
+                    },
+                    "recovered": {
+                        "message": {
+                            "id": "native-recovered",
+                            "author": {"role": "user"},
+                            "create_time": 0.5,
+                            "content": {
+                                "content_type": "multimodal_text",
+                                "parts": [{"content_type": "audio_transcription", "text": "Old voice"}]
+                            }
+                        }
+                    }
+                }
+            });
+            assert_eq!(
+                store_chatgpt_import_conversation(&path, &incoming).unwrap(),
+                ChatGptImportChange::Updated
+            );
+            let refreshed = read_snapshot(&path);
+            assert_eq!(refreshed["title"], original["title"]);
+            assert_eq!(refreshed["update_time"], original["update_time"]);
+            assert_eq!(refreshed["mapping"].as_object().unwrap().len(), 3);
+            assert_eq!(refreshed["mapping"]["early"], original["mapping"]["early"]);
+            assert_eq!(refreshed["mapping"]["later"], original["mapping"]["later"]);
+            assert_eq!(
+                refreshed["mapping"]["recovered"],
+                incoming["mapping"]["recovered"]
+            );
+            assert_eq!(
+                store_chatgpt_import_conversation(&path, &incoming).unwrap(),
+                ChatGptImportChange::Unchanged
+            );
+        }
+    }
+
+    #[test]
+    fn gh552_partial_nodes_and_message_revision_times_preserve_current_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("growing-chat.json");
+        let original = snapshot();
+        store_chatgpt_import_conversation(&path, &original).unwrap();
+        let incoming = json!({
+            "id": "growing-chat",
+            "update_time": 30,
+            "mapping": {
+                "early": {
+                    "message": {
+                        "id": "native-early",
+                        "update_time": 19,
+                        "content": {"content_type": "text", "parts": ["Stale prompt"]}
+                    }
+                },
+                "later": {
+                    "message": {
+                        "id": "native-later",
+                        "metadata": {"model_slug": "test-model"}
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &incoming).unwrap(),
+            ChatGptImportChange::Updated
+        );
+        let refreshed = read_snapshot(&path);
+        assert_eq!(refreshed["mapping"]["early"], original["mapping"]["early"]);
+        assert_eq!(
+            refreshed["mapping"]["later"]["message"]["content"],
+            original["mapping"]["later"]["message"]["content"]
+        );
+        assert_eq!(
+            refreshed["mapping"]["later"]["message"]["metadata"]["model_slug"],
+            "test-model"
+        );
+        let omitted = json!({
+            "id": "growing-chat",
+            "update_time": 30,
+            "mapping": {"early": {"message": null}, "later": {}}
+        });
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &omitted).unwrap(),
+            ChatGptImportChange::Unchanged
+        );
+        assert_eq!(read_snapshot(&path), refreshed);
+    }
+
+    #[test]
+    fn gh552_missing_native_ids_and_older_null_node_recovery_keep_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("growing-chat.json");
+        let mut original = snapshot();
+        original["mapping"]["pending"] = json!({"message": null});
+        store_chatgpt_import_conversation(&path, &original).unwrap();
+        let older = json!({
+            "id": "growing-chat",
+            "update_time": 10,
+            "mapping": {
+                "pending": {
+                    "message": {
+                        "id": "native-pending",
+                        "author": {"role": "user"},
+                        "create_time": 2,
+                        "content": {"content_type": "text", "parts": ["Recovered placeholder"]}
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &older).unwrap(),
+            ChatGptImportChange::Updated
+        );
+        let refreshed = read_snapshot(&path);
+        assert_eq!(refreshed["update_time"], 20);
+        assert_eq!(refreshed["mapping"]["pending"], older["mapping"]["pending"]);
+        assert_eq!(refreshed["mapping"]["early"], original["mapping"]["early"]);
+        for absent_id in [Value::Null, json!("  ")] {
+            let partial = json!({
+                "id": "growing-chat",
+                "update_time": null,
+                "mapping": {
+                    "early": {"message": {"id": absent_id, "update_time": null}}
+                }
+            });
+            assert_eq!(
+                store_chatgpt_import_conversation(&path, &partial).unwrap(),
+                ChatGptImportChange::Unchanged
+            );
+            assert_eq!(read_snapshot(&path), refreshed);
+        }
+    }
+
+    #[test]
+    fn gh552_malformed_existing_json_and_ambiguous_refreshes_preserve_original_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("growing-chat.json");
+        let malformed = b"{not valid json";
+        std::fs::write(&path, malformed).unwrap();
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &snapshot())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), malformed.to_vec());
+
+        let original = snapshot();
+        let bytes = serde_json::to_vec_pretty(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut wrong_conversation = original.clone();
+        wrong_conversation["id"] = json!("different-conversation");
+        let wrong_shape = json!({"id": "growing-chat", "messages": []});
+        let mut wrong_message = original.clone();
+        wrong_message["mapping"]["early"]["message"]["id"] = json!("different-message");
+        let mut malformed_message = original.clone();
+        malformed_message["mapping"]["early"]["message"] = json!(["invalid message"]);
+        for incoming in [
+            wrong_conversation,
+            wrong_shape,
+            wrong_message,
+            malformed_message,
+        ] {
+            assert_eq!(
+                store_chatgpt_import_conversation(&path, &incoming)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        let unsupported = json!({"id": "growing-chat", "messages": [{"content": "Legacy"}]});
+        let bytes = serde_json::to_vec(&unsupported).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            store_chatgpt_import_conversation(&path, &unsupported).unwrap(),
+            ChatGptImportChange::Unchanged
+        );
+        let changed = json!({"id": "growing-chat", "messages": [{"content": "Changed"}]});
+        assert!(store_chatgpt_import_conversation(&path, &changed).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn gh552_staging_failure_and_new_file_collision_never_truncate_published_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("growing-chat.json");
+        let original = serde_json::to_vec(&snapshot()).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let failure = publish_chatgpt_import_snapshot(&path, true, |file| {
+            file.write_all(b"partial replacement")?;
+            Err(io::Error::other("injected staging failure"))
+        });
+        assert!(failure.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        let collision = publish_chatgpt_import_snapshot(&path, false, |file| {
+            file.write_all(b"new file must not replace existing")
+        });
+        assert!(collision.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh552_import_refuses_symlink_without_mutating_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.json");
+        let link = tmp.path().join("growing-chat.json");
+        let original = serde_json::to_vec(&snapshot()).unwrap();
+        std::fs::write(&target, &original).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            store_chatgpt_import_conversation(&link, &snapshot())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }
 
@@ -20622,6 +22689,11 @@ struct StateDbSnapshot {
     /// the last reason. `None` streak when the last run did not defer.
     lexical_repair_deferred_runs: Option<i64>,
     lexical_repair_deferred_reason: Option<String>,
+    /// GH #538: a durable watch retry can outlive the process that created
+    /// it, even when last_indexed_at is recent and the live watcher holds a
+    /// healthy lease. This is source-root debt, not a known session count.
+    /// None means the bounded metadata probe could not establish its absence.
+    watch_lexical_replay_pending: Option<bool>,
     /// i6upe: result of the bounded real-column integrity probe. `None` when
     /// the probe did not run (watermarks-only health path, unopened DB) or
     /// could not classify (busy/transient error). A probe, not a proof:
@@ -20795,15 +22867,21 @@ pub(crate) fn bounded_canonical_db_corruption_probe(
         return None;
     }
 
-    match open_franken_cli_read_db(db_path.to_path_buf(), reason, STATE_DB_OPEN_TIMEOUT) {
-        Ok(conn) => {
+    // This observation also runs before a read-only force rebuild has archive
+    // writer admission. It must never repair WAL or schema state on open.
+    match crate::storage::sqlite::FrankenStorage::open_strict_readonly_with_timeout(
+        db_path,
+        STATE_DB_OPEN_TIMEOUT,
+    ) {
+        Ok(storage) => {
+            let conn = storage.into_raw();
             let (integrity, detail) = probe_state_db_integrity(|sql| {
                 use crate::franken_sync::compat::RowExt;
                 franken_query_row_map_retry(&conn, sql, &[], |row| {
                     row.get_typed::<i64>(0).map(|_| ())
                 })
             });
-            let _ = close_franken_cli_read_db(conn, db_path, reason);
+            let _ = close_franken_cli_read_db_without_checkpoint(conn, db_path, reason);
             match integrity {
                 Some(StateDbIntegrity::Corrupt) => {
                     Some(detail.unwrap_or_else(|| "corruption-class read failure".to_owned()))
@@ -20811,12 +22889,22 @@ pub(crate) fn bounded_canonical_db_corruption_probe(
                 _ => None,
             }
         }
-        Err(err) if !err.retryable => {
-            let lower = err.message.to_ascii_lowercase();
+        Err(err) if !crate::storage::sqlite::retryable_franken_anyhow(&err) => {
+            let message = format!("{err:#}");
+            let lower = message.to_ascii_lowercase();
+            // Duplicate `fts_messages` rows in sqlite_master make the strict
+            // open report a malformed image, but they describe the derived
+            // FTS catalog, not the archive's data. The writable open that
+            // follows deduplicates them (dedupe_conflicting_fts_schema_rows_
+            // via_sqlite3), so refusing here would block the repair.
+            if lower.contains("conflicting virtual-table entries") && lower.contains("fts_messages")
+            {
+                return None;
+            }
             (lower.contains("malformed")
                 || lower.contains("disk image")
                 || lower.contains("not a database"))
-            .then_some(err.message)
+            .then_some(message)
         }
         Err(_) => None,
     }
@@ -21197,6 +23285,29 @@ fn probe_state_db_strict_worker(
     snapshot.lexical_repair_deferred_reason =
         meta_value("lexical_repair_deferred_reason").filter(|detail| !detail.is_empty());
 
+    // The primary-key range and LIMIT keep this independent of archive size
+    // and of the number/size of debt payloads. Even malformed debt is pending:
+    // a readiness probe must not silently turn unreadable recovery work into
+    // success. The existing owner-thread hard deadline bounds this query too.
+    set_phase("watch_lexical_replay");
+    snapshot.watch_lexical_replay_pending = match owner_query_row_map_retry(
+        &conn,
+        "SELECT 1 FROM meta WHERE key >= 'watch_lexical_replay_v1:' \
+         AND key < 'watch_lexical_replay_v1;' LIMIT 1",
+        |row| row.get_typed::<i64>(0),
+    ) {
+        Ok(_) => Some(true),
+        Err(crate::franken_sync::FrankenError::QueryReturnedNoRows) => Some(false),
+        Err(error) => {
+            tracing::warn!(
+                db_path = %db_path.display(),
+                %error,
+                "could not determine whether durable watch replay is pending"
+            );
+            None
+        }
+    };
+
     // i6upe: real-column corruption probe on the status surface, gated by the
     // physical bundle ceiling (GH #413) — the exact configuration in which
     // corruption previously had NO fast signal is still covered below it.
@@ -21420,9 +23531,9 @@ pub(crate) fn normalize_path_identity(path: &Path) -> PathBuf {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let lexical = {
+    let lexical = |path: &Path| {
         let mut normalized = PathBuf::new();
-        for component in absolute.components() {
+        for component in path.components() {
             match component {
                 std::path::Component::CurDir => {}
                 std::path::Component::ParentDir => {
@@ -21444,31 +23555,41 @@ pub(crate) fn normalize_path_identity(path: &Path) -> PathBuf {
         }
         normalized
     };
-    std::fs::canonicalize(&lexical).unwrap_or_else(|_| {
-        let mut suffix = Vec::new();
-        let mut cursor = lexical.as_path();
-        loop {
-            match std::fs::canonicalize(cursor) {
-                Ok(prefix) => {
-                    let mut resolved = prefix;
-                    for component in suffix.iter().rev() {
-                        resolved.push(component);
-                    }
-                    return resolved;
+    // dunce: on Windows this identity also reaches error text, lock files and
+    // checkpoints, so keep it out of the \\?\ verbatim form (txc9h). Readers
+    // that compare a saved value re-normalize it (path_identities_match, watch
+    // replay debt), so values saved by an older build still match.
+    // Resolve the original spelling first: `link/..` names the parent of
+    // the link's TARGET, not the directory containing the link. A missing
+    // leaf must retain that same identity before and after it is created.
+    let mut suffix = Vec::new();
+    let mut cursor = absolute.as_path();
+    loop {
+        match dunce::canonicalize(cursor) {
+            Ok(mut resolved) => {
+                for component in suffix.iter().rev() {
+                    resolved.push(component);
                 }
-                Err(_) => {
-                    let Some(name) = cursor.file_name() else {
-                        return lexical.clone();
-                    };
-                    suffix.push(name.to_os_string());
-                    let Some(parent) = cursor.parent() else {
-                        return lexical.clone();
-                    };
-                    cursor = parent;
+                return lexical(&resolved);
+            }
+            Err(_) => {
+                let Some(component) = cursor.components().next_back() else {
+                    return lexical(&absolute);
+                };
+                if !matches!(
+                    component,
+                    std::path::Component::Normal(_) | std::path::Component::ParentDir
+                ) {
+                    return lexical(&absolute);
                 }
+                suffix.push(component.as_os_str().to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return lexical(&absolute);
+                };
+                cursor = parent;
             }
         }
-    })
+    }
 }
 
 pub(crate) fn path_identities_match(lhs: &Path, rhs: &Path) -> bool {
@@ -21531,6 +23652,10 @@ fn error_chain_indicates_index_disk_headroom_blocked(chain: &str) -> bool {
     chain.contains("canonical archive disk headroom check failed")
 }
 
+fn error_chain_indicates_lexical_rebuild_disk_stop(chain: &str) -> bool {
+    chain.contains(crate::indexer::LEXICAL_REBUILD_DISK_STOP_MARKER)
+}
+
 fn error_chain_indicates_orphan_fk_cleanup_blocked(chain: &str) -> bool {
     chain.contains("orphan FK self-heal failed for canonical cass archive")
 }
@@ -21582,6 +23707,22 @@ fn index_disk_headroom_cli_error(chain: &str) -> CliError {
     }
 }
 
+/// nw61n: a lexical rebuild that started and then stopped at the free-space
+/// floor. Same exit and kind as the start refusal, its own wording: the
+/// rebuild ran, kept what it committed, and the rerun resumes it.
+fn lexical_rebuild_disk_stop_cli_error(chain: &str) -> CliError {
+    CliError {
+        code: 14,
+        kind: CliErrorKind::Storage.kind_str(),
+        message: format!("index stopped the lexical rebuild because free disk space ran low: {chain}"),
+        hint: Some(
+            "Free space on the filesystem that holds the cass data directory, then rerun the same cass index command; it resumes from what this run committed. Run 'cass doctor check --json' for the headroom a rebuild needs."
+                .to_string(),
+        ),
+        retryable: true,
+    }
+}
+
 fn index_orphan_fk_cleanup_cli_error(chain: &str) -> CliError {
     CliError {
         code: 5,
@@ -21613,6 +23754,149 @@ fn index_unsupported_quill_writer_admission_cli_error(chain: &str) -> CliError {
 #[cfg(test)]
 mod index_error_mapping_tests {
     use super::*;
+
+    fn idempotency_test_bundle_bytes(db_path: &Path) -> Vec<Option<Vec<u8>>> {
+        ["", "-wal", "-shm"]
+            .into_iter()
+            .map(|suffix| {
+                let mut path = db_path.as_os_str().to_owned();
+                path.push(suffix);
+                match std::fs::read(Path::new(&path)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("reading cache fixture {path:?}: {error}"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gh515_idempotency_lookup_never_creates_or_expires_archive_state() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let db_path = temp.path().join("archive-parent/archive.db");
+        assert_eq!(read_index_idempotency_cache(&db_path, "missing", 0), None);
+        assert!(!db_path.parent().unwrap().exists());
+
+        std::fs::create_dir_all(db_path.parent().unwrap())?;
+        let conn = crate::franken_sync::Connection::open(db_path.to_string_lossy())?;
+        conn.execute("CREATE TABLE archive_identity (content TEXT)")?;
+        conn.execute("INSERT INTO archive_identity VALUES ('keep this archive')")?;
+        conn.close()?;
+        let before = idempotency_test_bundle_bytes(&db_path);
+        assert_eq!(read_index_idempotency_cache(&db_path, "missing", 0), None);
+        assert_eq!(idempotency_test_bundle_bytes(&db_path), before);
+        assert!(!data_dir.exists());
+        assert!(!db_path.parent().unwrap().join("doctor").exists());
+
+        let payload = serde_json::json!({"success": true, "messages": 1});
+        store_index_idempotency_result(&data_dir, &db_path, "expired", 7, &payload, 0)?;
+        store_index_idempotency_result(&data_dir, &db_path, "live", 7, &payload, 100)?;
+        let before = idempotency_test_bundle_bytes(&db_path);
+        let now_ms = 24 * 60 * 60 * 1000;
+        assert_eq!(
+            read_index_idempotency_cache(&db_path, "expired", now_ms),
+            None
+        );
+        assert_eq!(
+            read_index_idempotency_cache(&db_path, "unknown", now_ms),
+            None
+        );
+        assert_eq!(
+            read_index_idempotency_cache(&db_path, "live", now_ms),
+            Some(("7".to_string(), payload.to_string()))
+        );
+        assert_eq!(idempotency_test_bundle_bytes(&db_path), before);
+        let storage = crate::storage::sqlite::FrankenStorage::open_strict_readonly(&db_path)?;
+        assert_eq!(
+            storage
+                .raw()
+                .query_row("SELECT COUNT(*) FROM idempotency_keys")?
+                .get_typed::<i64>(0)?,
+            2,
+            "TTL lookup must leave expired rows for an admitted cache writer"
+        );
+        assert_eq!(
+            storage
+                .raw()
+                .query_row("SELECT content FROM archive_identity")?
+                .get_typed::<String>(0)?,
+            "keep this archive"
+        );
+        storage.close_without_checkpoint()?;
+        Ok(())
+    }
+
+    #[test]
+    fn gh515_idempotency_persistence_obeys_archive_owner_and_recovers() -> Result<()> {
+        use crate::search::asset_state::SearchMaintenanceJobKind;
+
+        let temp = tempfile::tempdir()?;
+        let owner_data = temp.path().join("owner-data");
+        let cache_data = temp.path().join("cache-data");
+        let db_path = temp.path().join("archive.db");
+        let conn = crate::franken_sync::Connection::open(db_path.to_string_lossy())?;
+        conn.execute("CREATE TABLE archive_identity (content TEXT)")?;
+        conn.execute("INSERT INTO archive_identity VALUES ('keep this archive')")?;
+        conn.close()?;
+        let payload = serde_json::json!({"success": true, "messages": 1});
+        let owner = crate::indexer::acquire_search_maintenance_mutation_lock(
+            &owner_data,
+            &db_path,
+            SearchMaintenanceJobKind::SemanticRebuild,
+        )?;
+        let before = idempotency_test_bundle_bytes(&db_path);
+        assert!(
+            store_index_idempotency_result(&cache_data, &db_path, "expired", 7, &payload, 0)
+                .is_err()
+        );
+        assert_eq!(read_index_idempotency_cache(&db_path, "expired", 0), None);
+        assert_eq!(idempotency_test_bundle_bytes(&db_path), before);
+        assert!(std::fs::read(cache_data.join("index-run.lock"))?.is_empty());
+        drop(owner);
+
+        store_index_idempotency_result(&cache_data, &db_path, "expired", 7, &payload, 0)?;
+        store_index_idempotency_result(&cache_data, &db_path, "live", 7, &payload, 100)?;
+        let owner = crate::indexer::acquire_search_maintenance_mutation_lock(
+            &owner_data,
+            &db_path,
+            SearchMaintenanceJobKind::SemanticRebuild,
+        )?;
+        let now_ms = 24 * 60 * 60 * 1000;
+        let before = idempotency_test_bundle_bytes(&db_path);
+        assert!(
+            store_index_idempotency_result(&cache_data, &db_path, "retry", 7, &payload, now_ms)
+                .is_err()
+        );
+        assert_eq!(idempotency_test_bundle_bytes(&db_path), before);
+        drop(owner);
+
+        store_index_idempotency_result(&cache_data, &db_path, "retry", 7, &payload, now_ms)?;
+        assert_eq!(
+            read_index_idempotency_cache(&db_path, "retry", now_ms),
+            Some(("7".to_string(), payload.to_string()))
+        );
+        assert!(std::fs::read(cache_data.join("index-run.lock"))?.is_empty());
+        let storage = crate::storage::sqlite::FrankenStorage::open_strict_readonly(&db_path)?;
+        let keys = storage.raw().query_map_collect(
+            "SELECT key FROM idempotency_keys ORDER BY key",
+            &[],
+            |row| row.get_typed::<String>(0),
+        )?;
+        assert_eq!(keys, ["live", "retry"]);
+        assert_eq!(
+            storage
+                .raw()
+                .query_row("SELECT content FROM archive_identity")?
+                .get_typed::<String>(0)?,
+            "keep this archive"
+        );
+        for row in storage.raw().query("PRAGMA integrity_check")? {
+            assert_eq!(row.get_typed::<String>(0)?, "ok");
+        }
+        storage.close_without_checkpoint()?;
+        Ok(())
+    }
 
     #[test]
     fn index_idempotency_cache_rejects_non_objects_and_preserves_valid_results() {
@@ -21682,6 +23966,36 @@ mod index_error_mapping_tests {
         assert_eq!(err.code, 14);
         assert_eq!(err.kind, CliErrorKind::Storage.kind_str());
         assert!(err.retryable);
+    }
+
+    /// nw61n: the indexer's own mid-rebuild stop maps to the same retryable
+    /// exit 14 / `storage` as the start refusal, with resume wording, and is
+    /// not mistaken for the start refusal (or the reverse).
+    #[test]
+    fn lexical_rebuild_disk_stop_is_retryable_and_names_the_resume() {
+        let stop = crate::indexer::lexical_rebuild_free_space_verdict(
+            1,
+            512 * 1024 * 1024,
+            Path::new("/data/cass/index"),
+        )
+        .expect_err("below the floor");
+        let chain = format!("lexical rebuild failed | {stop:#}");
+        assert!(error_chain_indicates_lexical_rebuild_disk_stop(&chain));
+        assert!(!error_chain_indicates_index_disk_headroom_blocked(&chain));
+        assert!(!error_chain_indicates_lexical_rebuild_disk_stop(
+            "canonical archive disk headroom check failed for /data: available=1 bytes, required=2 bytes"
+        ));
+        let err = lexical_rebuild_disk_stop_cli_error(&chain);
+        assert_eq!(err.code, 14);
+        assert_eq!(err.kind, CliErrorKind::Storage.kind_str());
+        assert!(err.retryable);
+        assert!(err.message.contains("/data/cass/index"), "{err:?}");
+        assert!(
+            err.hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("resumes")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -22177,6 +24491,7 @@ fn state_meta_json_inner(
     let message_count = db_snapshot.message_count;
     let last_scan_ts = db_snapshot.last_scan_ts;
     let mut last_indexed_at = db_snapshot.last_indexed_at;
+    let watch_lexical_replay_pending = db_snapshot.watch_lexical_replay_pending;
     let db_opened = db_snapshot.opened;
     let db_open_error = db_snapshot.open_error;
     let db_open_retryable = db_snapshot.open_retryable;
@@ -22277,6 +24592,7 @@ fn state_meta_json_inner(
                 indexed_docs: None,
                 hollow: false,
                 live_docs: None,
+                manifest_source: None,
                 status_reason: Some(format!("asset inspection failed: {summary}")),
                 fingerprint: crate::search::asset_state::LexicalFingerprintState {
                     current_db_fingerprint: None,
@@ -22329,13 +24645,41 @@ fn state_meta_json_inner(
                 .unwrap_or(true)
         })
     {
-        assets.lexical.status = "stale";
         assets.lexical.fresh = false;
         assets.lexical.stale = true;
-        assets.lexical.status_reason = Some(
-            "last_scan_ts is newer than last_indexed_at; a prior scan advanced without a completed projection into the searchable index"
+        if matches!(assets.lexical.status, "ready" | "stale" | "unverified") {
+            assets.lexical.status = "stale";
+            assets.lexical.status_reason = Some(
+                "last_scan_ts is newer than last_indexed_at; a prior scan advanced without a completed projection into the searchable index"
+                    .to_string(),
+            );
+        }
+    }
+    // A lease heartbeat and a recent timestamp cannot certify publication
+    // while source replay remains durable. An unsuccessful requested probe
+    // also cannot certify its absence. Passive no-maintenance reads retain
+    // their existing contract and expose null instead of pretending to probe.
+    let watch_replay_unverified = watch_lexical_replay_pending.is_none()
+        && db_exists
+        && !passive_db_probe
+        && (allow_db_open || skip_db_open);
+    if assets.lexical.exists
+        && (watch_lexical_replay_pending == Some(true) || watch_replay_unverified)
+    {
+        assets.lexical.fresh = false;
+        assets.lexical.stale = true;
+        // Do not replace stronger missing/corrupt/hollow/rebuilding verdicts.
+        if matches!(assets.lexical.status, "ready" | "stale" | "unverified") {
+            assets.lexical.status = "stale";
+            assets.lexical.status_reason = Some(
+                if watch_lexical_replay_pending == Some(true) {
+                    "durable watch ingestion or lexical publication is pending; watcher activity and last_indexed_at do not establish that new content is searchable"
+                } else {
+                    "durable watch replay could not be checked; searchable publication is not verified"
+                }
                 .to_string(),
-        );
+            );
+        }
     }
     let not_initialized = cass_not_initialized(
         db_exists,
@@ -22406,6 +24750,17 @@ fn state_meta_json_inner(
             controller_loadavg_low_watermark_1m
                 .map(serde_json::Value::from)
                 .unwrap_or(serde_json::Value::Null),
+        );
+        // GH #496: the per-page byte budget page prep fetches against.
+        let (startup_page_bytes, steady_page_bytes) =
+            crate::indexer::lexical_rebuild_page_fetch_message_bytes(&lexical_rebuild_pipeline);
+        pipeline.insert(
+            "startup_page_fetch_message_bytes".to_string(),
+            serde_json::json!(startup_page_bytes),
+        );
+        pipeline.insert(
+            "steady_page_fetch_message_bytes".to_string(),
+            serde_json::json!(steady_page_bytes),
         );
         let runtime_value = lexical_rebuild_pipeline_runtime
             .map(|runtime| {
@@ -22540,6 +24895,7 @@ fn state_meta_json_inner(
     let index_partial = lexical.exists
         && !lexical.rebuilding
         && ((lexical.checkpoint.present && lexical.checkpoint.completed == Some(false))
+            || watch_lexical_replay_pending == Some(true)
             || last_scan_ts.is_some_and(|scan_ts| {
                 last_indexed_at
                     .map(|indexed_at| scan_ts > indexed_at.saturating_add(1_000))
@@ -22549,6 +24905,10 @@ fn state_meta_json_inner(
         if lexical.checkpoint.present && lexical.checkpoint.completed == Some(false) {
             Some(
                 "lexical index is PARTIAL: a prior `cass index --full` was aborted or interrupted before its checkpoint completed; search results omit conversations indexed after the abort. Re-run `cass index --full` to complete it.",
+            )
+        } else if watch_lexical_replay_pending == Some(true) {
+            Some(
+                "lexical index is PARTIAL: durable watch ingestion or publication remains pending for one or more source roots; new content may not yet be searchable. The watcher will retry; restart `cass index --watch` if no watcher is running.",
             )
         } else {
             Some(
@@ -22592,6 +24952,11 @@ fn state_meta_json_inner(
             // checkpoint. `reason` carries the operator-facing verdict.
             "live_documents": lexical.live_docs,
             "hollow": lexical.hollow,
+            // mknmt: which MANIFEST slot readers serve; anything but
+            // "current" is an older generation than the newest publish.
+            "manifest_source": lexical
+                .manifest_source
+                .map(crate::search::quill_bridge::QuillManifestSource::as_str),
             // #441: upper bound on published Quill segments, metadata only.
             "segment_files": lexical_segment_files,
             "empty_with_messages": index_empty_with_messages,
@@ -22629,6 +24994,7 @@ fn state_meta_json_inner(
         },
         "pending": {
             "sessions": lexical.pending_sessions,
+            "lexical_replay": watch_lexical_replay_pending,
             "watch_active": lexical.watch_active,
             "orphaned": index_run.orphaned
         },
@@ -22667,7 +25033,19 @@ fn state_meta_json_inner(
             "processed_conversations": lexical.processed_conversations,
             "total_conversations": lexical.total_conversations,
             "indexed_docs": lexical.indexed_docs,
-            "pipeline": lexical_rebuild_pipeline_json
+            "pipeline": lexical_rebuild_pipeline_json,
+            // GH #381 (ntxs1): where a running or interrupted full
+            // expected-docs scan stands; the next index run resumes it
+            // when the archive is unchanged or only grew. Null otherwise.
+            "expected_docs_scan": crate::indexer::expected_lexical_docs_scan_position(&index_path, db_path)
+                .map(|position| serde_json::json!({
+                    "last_conversation_id": position.last_conversation_id,
+                    "max_conversation_id": position.max_conversation_id,
+                    "expected_docs_so_far": position.expected_docs_so_far,
+                    "saved_at": position.saved_at_ms
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .map(|saved| saved.to_rfc3339()),
+                }))
         },
         "semantic": {
             "status": semantic.status,
@@ -22758,6 +25136,11 @@ fn state_meta_json_inner(
                     .and_then(format_timestamp_millis_rfc3339),
             },
         },
+        "source_scan": crate::indexer::background_refresh::source_scan_currency_at(
+            last_scan_ts,
+            chrono::Utc::now().timestamp_millis(),
+            crate::indexer::background_refresh::source_scan_interval_from_env(),
+        ),
         "ingest_quarantine": ingest_quarantine_json,
         "policy_registry": policy_registry,
         "_meta": {
@@ -22766,6 +25149,14 @@ fn state_meta_json_inner(
             "db_path": db_path.display().to_string()
         }
     });
+    for (name, tier) in [
+        ("fast_tier", &semantic.fast_tier),
+        ("quality_tier", &semantic.quality_tier),
+    ] {
+        if let Some(coverage) = &tier.coverage {
+            state["semantic"][name]["coverage"] = serde_json::json!(coverage);
+        }
+    }
     // zn1xn: emit the "canonical FTS shadow may be half-rebuilt" signal
     // additively — present only when the last full index run left the shadow
     // unrepaired — so existing status/index JSON is byte-identical otherwise.
@@ -22848,7 +25239,7 @@ fn maybe_auto_refresh_index_after_read(
         return None;
     }
     let owned;
-    let freshness = match precomputed {
+    let base_freshness = match precomputed {
         Some(value) => value,
         None => {
             let meta = state_meta_json_for_health(data_dir, db_path, DEFAULT_STALE_THRESHOLD_SECS);
@@ -22856,7 +25247,18 @@ fn maybe_auto_refresh_index_after_read(
             &owned
         }
     };
-    let trigger = background_refresh::catch_up_reason(freshness)?;
+    let mut trigger = background_refresh::catch_up_reason(base_freshness)?;
+    let enriched;
+    let freshness = if trigger == "source-scan-overdue"
+        && let Some(with_scan) =
+            background_refresh::enrich_freshness_with_source_scan_watermark(base_freshness, db_path)
+    {
+        enriched = with_scan;
+        trigger = background_refresh::catch_up_reason(&enriched)?;
+        &enriched
+    } else {
+        base_freshness
+    };
     let outcome = background_refresh::maybe_spawn_background_index_refresh(
         data_dir,
         db_path,
@@ -22877,9 +25279,11 @@ fn maybe_auto_refresh_index_after_read(
 /// explicitly points at one). Auto-refresh never fires there, and neither
 /// does the TUI's first-run index.
 pub(crate) fn auto_refresh_is_scratch_data_dir(data_dir: &Path) -> bool {
-    let temp = std::env::temp_dir();
-    let canon_temp = std::fs::canonicalize(&temp).unwrap_or(temp);
-    let canon_dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    // Both sides resolve through their nearest existing ancestor, so a data
+    // dir that does not exist yet shares the temp dir's canonical spelling
+    // (`\\?\C:\...` on Windows, `/private/var/folders/...` on macOS).
+    let canon_temp = normalize_path_identity(&std::env::temp_dir());
+    let canon_dir = normalize_path_identity(data_dir);
     // `/tmp` is a symlink to `/private/tmp` on macOS, so a canonicalized
     // Linux-style `/tmp/...` data dir lands under `/private/tmp` there.
     canon_dir.starts_with(&canon_temp)
@@ -22903,6 +25307,8 @@ fn state_index_freshness(state: &serde_json::Value) -> Option<serde_json::Value>
         "stale_threshold_seconds": index.get("stale_threshold_seconds"),
         // b4uax: legacy Tantivy generation the current engine cannot read.
         "engine_incompatible": index.get("engine_incompatible"),
+        // mknmt: readers serving MANIFEST.prev, not the newest publish.
+        "manifest_source": index.get("manifest_source"),
         "rebuilding": index.get("rebuilding"),
         // [coding_agent_session_search #301] propagate the incomplete-index
         // markers so `cass search --robot-meta` can warn that the index is
@@ -23246,8 +25652,14 @@ pub(crate) fn build_truth_table_from_state(
 fn print_human_readiness_section(
     state: &serde_json::Value,
     surface: crate::search::readiness_projection::SurfaceKind,
+    canonical_archive_corrupt: bool,
 ) {
-    let table = build_truth_table_from_state(state);
+    let mut table = build_truth_table_from_state(state);
+    if canonical_archive_corrupt {
+        // A matching structural failure can coexist with a successful bounded
+        // live probe. Gate advice without rewriting that probe's provenance.
+        table.db = crate::search::readiness::CanonicalDbAvailability::Corrupt;
+    }
     let summary = crate::search::human_readiness_summary::project_human_summary(&table, surface);
     if !summary.is_safe(table.archive_risk) {
         return;
@@ -23310,10 +25722,9 @@ fn lexical_readiness_from_state(
     if status == "error" {
         return LexicalReadinessState::CorruptQuarantined;
     }
-    // b4uax (gh#382): a legacy Tantivy generation exists on disk but no
-    // reader can open it. Search is unavailable until the rebuild runs, so it
-    // is the Missing class (repair now), never "stale but searchable".
-    if status == "legacy_engine"
+    // An engine or archive/projection incompatibility requires a rebuild;
+    // a foreign archive's readable generation is not searchable for this DB.
+    if matches!(status, "legacy_engine" | "incompatible")
         || index
             .and_then(|idx| idx.get("engine_incompatible"))
             .and_then(|value| value.as_bool())
@@ -23478,6 +25889,10 @@ fn readiness_command_recommendation(
     })
 }
 
+const SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION: &str =
+    "Run 'cass index' to scan sources for new or changed sessions";
+const CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION: &str = "The canonical archive is malformed; do NOT run 'cass index'. Run 'cass doctor check --json', then recover the database (sqlite3 agent_search.db '.recover') before reindexing";
+
 fn readiness_recommended_commands(
     data_dir: &Path,
     db_path: &Path,
@@ -23595,10 +26010,60 @@ fn readiness_recommended_commands(
         return commands;
     }
 
+    if status == "degraded"
+        || (db_exists && !db_opened && !db_open_retryable)
+        // The caller also selects this action for a fingerprint-matched failed
+        // structural attestation, even when the bounded live probe succeeds.
+        || recommended_action == Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION)
+        || state
+            .pointer("/database/integrity")
+            .and_then(serde_json::Value::as_str)
+            == Some("corrupt")
+    {
+        commands.push(readiness_command_recommendation(
+            ReadinessCommandRecommendation {
+                id: "inspect-archive-health",
+                command: cass_dataset_command(data_dir, db_path, &["doctor", "--json"]),
+                purpose: "Inspect database/index health before choosing a repair path.",
+                safety: "read-only",
+                run_when: "Run when the database is unreadable or its integrity probe reports corruption.",
+                success_signal: "doctor JSON identifies repair-safe next actions",
+                parse_fields: &[
+                    "status",
+                    "health_class",
+                    "recommended_action",
+                    "checks",
+                    "operation_state",
+                ],
+                retry_after_ms: None,
+            },
+        ));
+        return commands;
+    }
+
+    if state
+        .pointer("/ingest_quarantine/circuit_breaker_active")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        commands.push(readiness_command_recommendation(
+            ReadinessCommandRecommendation {
+                id: "inspect-ingest-quarantine",
+                command: cass_dataset_command(data_dir, db_path, &["quarantine", "list", "--json"]),
+                purpose: "Inspect excluded conversations and retry eligibility before indexing again.",
+                safety: "read-only",
+                run_when: "Run when ingest_quarantine.circuit_breaker_active=true.",
+                success_signal: "quarantine JSON identifies excluded conversations and their retry eligibility",
+                parse_fields: &["circuit_breaker_active", "quarantined_conversations", "entries", "status"],
+                retry_after_ms: None,
+            },
+        ));
+        return commands;
+    }
+
     if index_engine_incompatible && !not_initialized && db_exists {
-        // Deterministic, known fix: no doctor inspection needed first, and an
-        // incremental `cass index` cannot help (it would refresh an index the
-        // engine cannot open).
+        // Repair derived assets only after the canonical-archive health guards.
+        // Incremental indexing cannot repair an unreadable legacy index.
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
                 id: "rebuild-lexical-index-for-current-engine",
@@ -23630,29 +26095,10 @@ fn readiness_recommended_commands(
         return commands;
     }
 
-    if status == "degraded" || (db_exists && !db_opened && !db_open_retryable) {
-        commands.push(readiness_command_recommendation(
-            ReadinessCommandRecommendation {
-                id: "inspect-archive-health",
-                command: cass_dataset_command(data_dir, db_path, &["doctor", "--json"]),
-                purpose: "Inspect database/index health before choosing a repair path.",
-                safety: "read-only",
-                run_when: "Run when the database exists but health/status cannot open it.",
-                success_signal: "doctor JSON identifies repair-safe next actions",
-                parse_fields: &[
-                    "status",
-                    "health_class",
-                    "recommended_action",
-                    "checks",
-                    "operation_state",
-                ],
-                retry_after_ms: None,
-            },
-        ));
-        return commands;
-    }
-
-    if !index_exists || index_empty_with_messages {
+    if !index_exists
+        || index_empty_with_messages
+        || state_index_status(state) == Some("incompatible")
+    {
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
                 id: "rebuild-lexical-index",
@@ -23663,7 +26109,7 @@ fn readiness_recommended_commands(
                 ),
                 purpose: "Rebuild the lexical search index from the cass archive.",
                 safety: "writes-derived-index",
-                run_when: "Run when the archive exists but the lexical index is missing or empty.",
+                run_when: "Run when the archive exists but the lexical index is missing, empty, or belongs to an incompatible archive or projection configuration.",
                 success_signal: "success=true, then health/status report index.exists=true",
                 parse_fields: &["success", "indexing_stats", "error"],
                 retry_after_ms: None,
@@ -23684,32 +26130,87 @@ fn readiness_recommended_commands(
         return commands;
     }
 
-    if !index_fresh || pending_sessions > 0 {
+    // Only project the source-scan advice actually selected by the caller.
+    // Quarantine and corruption advice must keep priority even when a scan is old.
+    let source_scan_overdue = healthy
+        && recommended_action == Some(SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION)
+        && state
+            .pointer("/source_scan/overdue")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    if (!index_fresh && state_index_status(state) != Some("unverified"))
+        || pending_sessions > 0
+        || source_scan_overdue
+    {
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
-                id: "refresh-lexical-index",
+                id: if source_scan_overdue {
+                    "scan-sources"
+                } else {
+                    "refresh-lexical-index"
+                },
                 command: cass_dataset_command(
                     data_dir,
                     db_path,
                     &["index", "--json", "--no-progress-events"],
                 ),
-                purpose: "Index newly discovered sessions without a full rebuild.",
+                purpose: if source_scan_overdue {
+                    "Scan sources for new or changed sessions without a full rebuild."
+                } else {
+                    "Index newly discovered sessions without a full rebuild."
+                },
                 safety: "writes-cass-archive-and-derived-index",
-                run_when: "Run when the index is stale or pending.sessions is nonzero.",
-                success_signal: "success=true, then pending.sessions=0 and index.fresh=true",
+                run_when: if source_scan_overdue {
+                    "Run when source_scan.overdue=true and the archive is otherwise healthy."
+                } else {
+                    "Run when the index is stale or pending.sessions is nonzero."
+                },
+                success_signal: if source_scan_overdue {
+                    "success=true, then status reports source_scan.overdue=false"
+                } else {
+                    "success=true, then pending.sessions=0 and index.fresh=true"
+                },
                 parse_fields: &["success", "conversations", "messages", "error"],
                 retry_after_ms: None,
             },
         ));
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
-                id: "verify-refresh",
-                command: cass_dataset_command(data_dir, db_path, &["health", "--json"]),
-                purpose: "Confirm the refresh cleared the readiness blocker.",
+                id: if source_scan_overdue {
+                    "verify-source-scan"
+                } else {
+                    "verify-refresh"
+                },
+                command: cass_dataset_command(
+                    data_dir,
+                    db_path,
+                    if source_scan_overdue {
+                        &["status", "--json"]
+                    } else {
+                        &["health", "--json"]
+                    },
+                ),
+                purpose: if source_scan_overdue {
+                    "Read the completed source-scan watermark after the incremental index run."
+                } else {
+                    "Confirm the refresh cleared the readiness blocker."
+                },
                 safety: "read-only",
-                run_when: "Run after refresh-lexical-index finishes.",
-                success_signal: "healthy=true or recommended_commands changes to the next blocker",
-                parse_fields: &["status", "healthy", "state.index", "recommended_commands"],
+                run_when: if source_scan_overdue {
+                    "Run after scan-sources finishes."
+                } else {
+                    "Run after refresh-lexical-index finishes."
+                },
+                success_signal: if source_scan_overdue {
+                    "source_scan.overdue=false with a recorded last_completed_at_ms"
+                } else {
+                    "healthy=true or recommended_commands changes to the next blocker"
+                },
+                parse_fields: if source_scan_overdue {
+                    &["healthy", "source_scan", "index", "recommended_commands"]
+                } else {
+                    &["status", "healthy", "state.index", "recommended_commands"]
+                },
                 retry_after_ms: None,
             },
         ));
@@ -23935,6 +26436,238 @@ mod readiness_projection_tests {
             LexicalReadinessState::Ready
         );
     }
+
+    #[test]
+    fn source_scan_currency_commands_preserve_higher_priority_advice() {
+        let data_dir = std::path::Path::new("/archive with spaces");
+        let db_path = data_dir.join("agent_search.db");
+        let mut state = json!({
+            "index": { "exists": true, "status": "ready", "fresh": true },
+            "database": { "exists": true, "opened": true },
+            "pending": { "sessions": 0 },
+            "source_scan": { "overdue": true },
+            "rebuild": { "active": false }
+        });
+        let advice = Some(super::SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION);
+        let commands = super::readiness_recommended_commands(
+            data_dir, &db_path, &state, "healthy", true, false, advice,
+        );
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["id"], "scan-sources");
+        assert_eq!(
+            commands[0]["command"],
+            "cass index --json --no-progress-events --data-dir '/archive with spaces'"
+        );
+        assert_eq!(commands[1]["id"], "verify-source-scan");
+        assert_eq!(
+            commands[1]["command"],
+            "cass status --json --data-dir '/archive with spaces'"
+        );
+        for other_advice in [
+            None,
+            Some("Inspect quarantined conversations before indexing"),
+        ] {
+            let commands = super::readiness_recommended_commands(
+                data_dir,
+                &db_path,
+                &state,
+                "healthy",
+                true,
+                false,
+                other_advice,
+            );
+            assert!(
+                commands
+                    .iter()
+                    .all(|command| command["id"] != "scan-sources")
+            );
+        }
+        state["rebuild"]["active"] = json!(true);
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "rebuilding",
+            false,
+            false,
+            advice,
+        );
+        assert_eq!(commands[0]["id"], "poll-active-rebuild");
+        state["rebuild"]["active"] = json!(false);
+        state["database"]["opened"] = json!(false);
+        let commands = super::readiness_recommended_commands(
+            data_dir, &db_path, &state, "degraded", false, false, advice,
+        );
+        assert_eq!(commands[0]["id"], "inspect-archive-health");
+
+        state["index"]["engine_incompatible"] = json!(true);
+        let commands = super::readiness_recommended_commands(
+            data_dir, &db_path, &state, "degraded", false, false, advice,
+        );
+        assert_eq!(commands[0]["id"], "inspect-archive-health");
+
+        // An open connection can still discover corrupt table pages. Known
+        // corruption must beat both stale-index and legacy-engine repairs.
+        state["database"]["opened"] = json!(true);
+        state["database"]["integrity"] = json!("corrupt");
+        state["index"]["fresh"] = json!(false);
+        state["pending"]["sessions"] = json!(3);
+        for legacy in [false, true] {
+            state["index"]["engine_incompatible"] = json!(legacy);
+            let commands = super::readiness_recommended_commands(
+                data_dir,
+                &db_path,
+                &state,
+                "unhealthy",
+                false,
+                false,
+                Some("Recover the malformed archive before indexing"),
+            );
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0]["id"], "inspect-archive-health");
+            assert_eq!(commands[0]["safety"], "read-only");
+        }
+
+        // A cached structural failure is stronger evidence than the bounded
+        // live projection. It must also win when no lexical index exists.
+        for live_integrity in ["ok", "unknown"] {
+            state["database"]["integrity"] = json!(live_integrity);
+            for (exists, legacy) in [(true, false), (true, true), (false, false)] {
+                state["index"]["exists"] = json!(exists);
+                state["index"]["engine_incompatible"] = json!(legacy);
+                let commands = super::readiness_recommended_commands(
+                    data_dir,
+                    &db_path,
+                    &state,
+                    "unhealthy",
+                    false,
+                    false,
+                    Some(super::CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION),
+                );
+                assert_eq!(commands.len(), 1, "{state}");
+                assert_eq!(commands[0]["id"], "inspect-archive-health", "{state}");
+                assert_eq!(commands[0]["safety"], "read-only");
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_quarantine_commands_preserve_archive_and_rebuild_priorities() {
+        let data_dir = std::path::Path::new("/archive with spaces");
+        let db_path = data_dir.join("custom.sqlite");
+        let mut state = json!({
+            "database": { "exists": true, "opened": true },
+            "ingest_quarantine": { "circuit_breaker_active": true },
+            "rebuild": { "active": false },
+            "pending": { "sessions": 3 },
+        });
+        for (exists, legacy, fresh) in [
+            (true, false, true),
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            state["index"] =
+                json!({ "exists": exists, "engine_incompatible": legacy, "fresh": fresh });
+            let commands = super::readiness_recommended_commands(
+                data_dir,
+                &db_path,
+                &state,
+                "unhealthy",
+                false,
+                false,
+                Some("Inspect quarantine before indexing"),
+            );
+            assert_eq!(commands.len(), 1, "{state}");
+            assert_eq!(commands[0]["id"], "inspect-ingest-quarantine", "{state}");
+            assert_eq!(commands[0]["safety"], "read-only");
+            assert_eq!(
+                commands[0]["command"],
+                "cass --db '/archive with spaces/custom.sqlite' quarantine list --json --data-dir '/archive with spaces'"
+            );
+        }
+        state["database"]["integrity"] = json!("corrupt");
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "unhealthy",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(commands[0]["id"], "inspect-archive-health");
+        state["rebuild"]["active"] = json!(true);
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "rebuilding",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(commands[0]["id"], "poll-active-rebuild");
+        state["rebuild"]["active"] = json!(false);
+        state["database"]["integrity"] = json!("ok");
+        state["ingest_quarantine"]["circuit_breaker_active"] = json!(false);
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "unhealthy",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(commands[0]["id"], "rebuild-lexical-index");
+    }
+
+    #[test]
+    fn gh496_readiness_distinguishes_unverified_and_incompatible_sources() {
+        use crate::search::readiness::LexicalReadinessState;
+        let mut state = json!({
+            "index": { "exists": true, "status": "unverified", "fresh": false, "stale": false },
+            "database": { "exists": true, "opened": true },
+            "pending": { "sessions": 0 },
+            "rebuild": { "active": false }
+        });
+        assert!(super::lexical_readiness_from_state(&state, false).is_searchable());
+        let data_dir = std::path::Path::new("/archive");
+        let db_path = data_dir.join("agent_search.db");
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "unhealthy",
+            false,
+            false,
+            None,
+        );
+        assert!(
+            commands
+                .iter()
+                .all(|command| command["id"] != "refresh-lexical-index")
+        );
+
+        state["index"]["status"] = json!("incompatible");
+        state["index"]["stale"] = json!(true);
+        assert_eq!(
+            super::lexical_readiness_from_state(&state, false),
+            LexicalReadinessState::Missing
+        );
+        let commands = super::readiness_recommended_commands(
+            data_dir,
+            &db_path,
+            &state,
+            "unhealthy",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(commands[0]["id"], "rebuild-lexical-index");
+        assert!(commands[0]["command"].as_str().unwrap().contains("--full"));
+    }
 }
 
 fn warn_tui_terminal_profile(stderr_is_tty: bool) {
@@ -24151,17 +26884,20 @@ mod watch_once_resolution_tests {
         assert!(resolved.is_none());
     }
 
+    // Absolute on every platform: on Windows `/tmp/x` has no drive, so the
+    // resolver correctly absolutizes it to `C:/tmp/x` and an equality check on
+    // the input would fail for the wrong reason.
     #[test]
     fn unit_test_watch_mode_can_consume_test_watch_once_env_paths() {
-        let env_paths = Some(vec![PathBuf::from("/tmp/watch-path.jsonl")]);
+        let env_paths = Some(vec![std::env::temp_dir().join("watch-path.jsonl")]);
         let resolved = resolve_watch_once_paths_from_sources(true, None, env_paths.clone());
         assert_eq!(resolved, env_paths);
     }
 
     #[test]
     fn explicit_watch_once_paths_win_even_without_watch_flag() {
-        let explicit = Some(vec![PathBuf::from("/tmp/session.jsonl")]);
-        let env_paths = Some(vec![PathBuf::from("/tmp/leaked-watch-path.jsonl")]);
+        let explicit = Some(vec![std::env::temp_dir().join("session.jsonl")]);
+        let env_paths = Some(vec![std::env::temp_dir().join("leaked-watch-path.jsonl")]);
         let resolved = resolve_watch_once_paths_from_sources(false, explicit.clone(), env_paths);
         assert_eq!(resolved, explicit);
     }
@@ -24286,11 +27022,12 @@ fn analytics_requests_structured_output(cmd: &AnalyticsCommand, cli: &Cli) -> bo
 /// dot-separated targets (`fsqlite.statement_reuse`, `fsqlite.compat`, etc.) are
 /// NOT matched by the hierarchical prefix, so each must be listed explicitly.
 ///
-/// This list is only consulted in interactive human mode (and only when
-/// `RUST_LOG` is unset). Robot/quiet mode never reaches it — those modes pin the
-/// filter to `error` via [`robot_aware_log_directive`], which is the actual
-/// stdout/stderr hygiene guarantee. A missing entry here can therefore only make
-/// human-mode stderr noisier, never corrupt a robot JSON stream.
+/// Interactive human mode uses this fallback when `RUST_LOG` is unset.
+/// Verbose mode retains the same dependency limits while raising the global
+/// level to DEBUG: enabling statement telemetry also disables FrankenSQLite's
+/// fast DML lane and can stall watch startup. Nonverbose robot/quiet mode pins
+/// the entire filter to ERROR via [`robot_aware_log_directive`]. Explicit
+/// trace-file filters can still request dependency instrumentation.
 const DEFAULT_DEP_LOG_SUPPRESSION: &str = concat!(
     "info",
     // Hierarchical (::) targets
@@ -24306,6 +27043,15 @@ const DEFAULT_DEP_LOG_SUPPRESSION: &str = concat!(
     ",fsqlite_planner=warn",
     ",fsqlite_types=warn",
     ",fsqlite_observability=warn",
+    ",fsqlite_ast=warn",
+    ",fsqlite_btree=warn",
+    ",fsqlite_error=warn",
+    ",fsqlite_ext_fts5=warn",
+    ",fsqlite_ext_icu=warn",
+    ",fsqlite_ext_json=warn",
+    ",fsqlite_ext_misc=warn",
+    ",fsqlite_ext_rtree=warn",
+    ",fsqlite_parser=warn",
     // Dot-separated custom targets
     ",fsqlite.compat=warn",
     ",fsqlite.compat_trace=warn",
@@ -24366,6 +27112,8 @@ fn robot_aware_log_directive(robot_mode: bool, verbose: bool, quiet: bool) -> Op
 /// robot/quiet hygiene policy from [`robot_aware_log_directive`].
 fn build_robot_aware_log_filter(robot_mode: bool, verbose: bool, quiet: bool) -> EnvFilter {
     match robot_aware_log_directive(robot_mode, verbose, quiet) {
+        Some("debug") => EnvFilter::new(DEFAULT_DEP_LOG_SUPPRESSION)
+            .add_directive(tracing_subscriber::filter::LevelFilter::DEBUG.into()),
         Some(directive) => EnvFilter::new(directive),
         None => EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(DEFAULT_DEP_LOG_SUPPRESSION)),
@@ -25317,9 +28065,9 @@ fn init_cli_tracing(
 mod log_hygiene_tests {
     use super::{
         BoundedTraceMakeWriter, DEFAULT_DEP_LOG_SUPPRESSION, DEFAULT_TRACE_FILE_LOG_DIRECTIVE,
-        MIN_TRACE_FILE_MAX_BYTES, TraceSuppressionReason, default_trace_metadata_enabled,
-        enrich_trace_json, redact_bounded_trace_text, redact_trace_args, redact_trace_json,
-        robot_aware_log_directive,
+        MIN_TRACE_FILE_MAX_BYTES, TraceSuppressionReason, build_robot_aware_log_filter,
+        default_trace_metadata_enabled, enrich_trace_json, redact_bounded_trace_text,
+        redact_trace_args, redact_trace_json, robot_aware_log_directive,
     };
     use std::sync::{
         Arc,
@@ -25400,6 +28148,64 @@ mod log_hygiene_tests {
         assert!(DEFAULT_DEP_LOG_SUPPRESSION.starts_with("info"));
         assert!(DEFAULT_DEP_LOG_SUPPRESSION.contains("fsqlite=warn"));
         assert!(DEFAULT_DEP_LOG_SUPPRESSION.contains("fsqlite_core=warn"));
+    }
+
+    #[test]
+    fn verbose_filter_keeps_debug_and_dependency_warnings_without_sql_telemetry() -> TraceTestResult
+    {
+        let temp = tempfile::tempdir()?;
+        for (index, (robot, quiet)) in [(false, false), (true, false), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let path = temp.path().join(format!("verbose-{index}.log"));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)?;
+            let subscriber = tracing_subscriber::registry()
+                .with(build_robot_aware_log_filter(robot, true, quiet))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .without_time()
+                        .with_writer(std::sync::Mutex::new(file)),
+                );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!(target: "coding_agent_search::indexer", "cass_debug_retained");
+                tracing::debug!(target: "cass::redact", "cass_custom_debug_retained");
+                tracing::debug!(target: "reqwest", "other_dependency_debug_retained");
+                tracing::warn!(target: "fsqlite.statement", "sqlite_warning_retained");
+                tracing::error!(target: "fsqlite_core", "sqlite_error_retained");
+                tracing::debug!(target: "fsqlite.statement", "sqlite_debug_excluded");
+                tracing::info!(target: "fsqlite.statement_reuse", "sqlite_reuse_excluded");
+                tracing::debug!(target: "fsqlite_core::connection", "sqlite_internal_excluded");
+                tracing::debug!(target: "fsqlite_parser::lexer", "sqlite_parser_excluded");
+                tracing::info!(target: "fsqlite_ext_icu", "sqlite_extension_excluded");
+                tracing::debug!(target: "fsqlite_btree::cursor", "sqlite_btree_excluded");
+            });
+            let output = std::fs::read_to_string(&path)?;
+            for marker in [
+                "cass_debug_retained",
+                "cass_custom_debug_retained",
+                "other_dependency_debug_retained",
+                "sqlite_warning_retained",
+                "sqlite_error_retained",
+            ] {
+                trace_test_require!(output.contains(marker), "missing {marker}: {output}");
+            }
+            for marker in [
+                "sqlite_debug_excluded",
+                "sqlite_reuse_excluded",
+                "sqlite_internal_excluded",
+                "sqlite_parser_excluded",
+                "sqlite_extension_excluded",
+                "sqlite_btree_excluded",
+            ] {
+                trace_test_require!(!output.contains(marker), "unexpected {marker}: {output}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -26153,6 +28959,10 @@ fn is_robot_mode(command: &Commands, cli: &Cli) -> bool {
         Commands::Sources(SourcesCommand::List { json, .. }) => {
             resolve_subcommand_structured_format(cli, *json).is_some()
         }
+        Commands::Sources(SourcesCommand::Add { json, .. })
+        | Commands::Sources(SourcesCommand::Schedule { json, .. }) => {
+            resolve_subcommand_structured_format(cli, *json).is_some()
+        }
         Commands::Sources(SourcesCommand::Doctor { json, .. }) => {
             resolve_subcommand_structured_format(cli, *json).is_some()
         }
@@ -26219,7 +29029,8 @@ fn is_robot_mode(command: &Commands, cli: &Cli) -> bool {
         Commands::Swarm(SwarmCommand::Dashboard { json, .. }) => {
             resolve_subcommand_structured_format(cli, *json).is_some()
         }
-        Commands::Models(ModelsCommand::Status { json }) => {
+        Commands::Models(ModelsCommand::Install { json, .. })
+        | Commands::Models(ModelsCommand::Status { json }) => {
             resolve_subcommand_structured_format(cli, *json).is_some()
         }
         Commands::Models(ModelsCommand::Verify { json, .. }) => {
@@ -26626,6 +29437,10 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "    One-shot agent preflight: readiness, next_command, recommended_commands, docs, schemas, workflows, and recoveries.".to_string(),
             "    Aliases: ready, preflight.".to_string(),
             "  cass status [--json] [--stale-threshold N] [--data-dir DIR]".to_string(),
+            "    healthy and index.fresh describe archive/index readiness, not source currency.".to_string(),
+            "    source_scan reports last_completed_at_ms, age_seconds, interval_seconds and overdue (null when unknown).".to_string(),
+            "    last_completed_at_ms is the start watermark of the last successfully completed scan; age is measured from that start.".to_string(),
+            "    An overdue scan recommends cass index on an otherwise healthy archive; CASS_AUTO_REFRESH_SOURCE_SCAN_SECS defaults to 300, and 0 disables the age check.".to_string(),
             "  cass diag [--json] [--verbose] [--data-dir DIR]".to_string(),
             "  cass sessions [--workspace DIR] [--current] [--limit N] [--since WHEN] [--json]"
                 .to_string(),
@@ -26637,6 +29452,9 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "                    Tune with --progress-interval-ms N (250..60000, default 2000),".to_string(),
             "                    disable with --no-progress-events or CASS_INDEX_NO_PROGRESS_EVENTS=1.".to_string(),
             "                    Add --robot-trace-ingest for per-batch wall_ms, batch_msgs, and duplicate-lookup counters on stderr.".to_string(),
+            "                    Add --rebuild-profile bounded for a single-core, low-memory lexical rebuild of a wedged or".to_string(),
+            "                    memory-starved archive; explicit CASS_TANTIVY_REBUILD_* values still win, and --json".to_string(),
+            "                    reports the values used under rebuild_profile.".to_string(),
             "                    From another shell: `cass status --json` shows live progress.".to_string(),
             "  cass tui [--once] [--data-dir DIR] [--reset-state] [--asciicast FILE]"
                 .to_string(),
@@ -26650,6 +29468,12 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  cass health [--json]             Minimal readiness probe (<50ms, exit 0=healthy, 1=unhealthy).".to_string(),
             "    --binary-only     Report the same archive-readiness verdict but exit 0 unless the executable itself fails; use selftest to avoid archive access.".to_string(),
             "  cass selftest [--json]           Archive-independent executable probe for package and binary-promotion gates.".to_string(),
+            "  cass serve --stdio (--index DIR | --data-dir DIR) [--mcp]".to_string(),
+            "                    Keep read-only search readers open for a stream of JSON requests: repeated queries skip".to_string(),
+            "                    reopening and re-verifying the index (docs/SEARCH_SERVICE.md). Semantic search is opt-in.".to_string(),
+            "  cass archive export|verify|search|view|import [--json]".to_string(),
+            "                    Logical canonical backup as private JSONL: export a snapshot, verify it without a DB,".to_string(),
+            "                    search or view its bodies, or restore into a NEW database (docs/LOGICAL_ARCHIVE.md).".to_string(),
             "  cass doctor [--json] [--fix]     Legacy spelling: --json realizes read-only check; --fix realizes safe-auto-run.".to_string(),
             "                    doctor JSON includes source_inventory; missing upstream provider files are".to_string(),
             "                    source coverage/prune-risk warnings, not proof that archived cass rows are lost.".to_string(),
@@ -26696,7 +29520,10 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  cass expand <path> --message-index N [--source ID] [--conversation-id ID] [-C CONTEXT] [--json]  Follow search line_number; --line is for raw JSONL.".to_string(),
             "  cass resume <path> [--shell]     Resolve a session path into its native-harness resume command.".to_string(),
             "  cass timeline [--since DATE] [--until DATE] [--json]  Activity timeline over a time range.".to_string(),
-            "  cass mirror prune [--older-than 90d] [--max-size 100GB] [--keep-tag important] [--apply] [--json]  Plan or apply raw-mirror retention with an audit log.".to_string(),
+            "  cass forget [--source-path PATH]... [--source-glob '<glob>']... [--workspace-glob '<glob>'] [--older-than 90d] [--apply] [--json]  Require at least one selector. Source paths/globs form a union, intersected with workspace and age. Apply validates the selection, commits bounded deletion batches and rebuilds once with the bounded lexical profile; no-match skips rebuilding unless a repair is pending. Retry the same selectors after interruption. Shared-session tombstones persist until explicitly released.".to_string(),
+            "  cass forget --list [--source-glob '<glob>' | --source-path PATH] [--source-id ID] [--agent SLUG] [--external-id ID] --json  Inspect recorded exclusions; historical records have no workspace or message-age metadata.".to_string(),
+            "  cass forget --reinclude [identity selectors] [--apply] --json  Preview explicit exclusion release; at least one selector is required. After apply, run cass index; current indexing policies still apply.".to_string(),
+            "  cass mirror prune [--older-than 90d] [--max-size 100GB] [--keep-latest 1] [--keep-tag important] [--apply] [--json]  Plan or apply raw-mirror retention with an audit log.".to_string(),
             "  cass context <path> [--json]     Find related sessions for a given source path.".to_string(),
             "  cass export <path> [--format markdown] [--output FILE]  Export a conversation to markdown / other formats.".to_string(),
             "  cass export-html <path> [--output-dir DIR] [--json]  Self-contained HTML export (optional encryption).".to_string(),
@@ -26745,7 +29572,8 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  CASS_DEFER_ANALYTICS_UPDATES=1             defer derived analytics writes during indexing; a pending legacy OMP rebuild resumes on a later run with this unset".to_string(),
             "  CASS_STORAGE_PROBE_TIMEOUT_MS=<N>        budget for the dedicated typed storage probes on status/search/doctor (default 100; clamped 10..10000) — widen on slow hosts where schema/contention classification times out to `unchecked`".to_string(),
             "  CASS_RAW_MIRROR=0                        stop copying session files into the raw mirror (default on); indexing continues, doctor reports raw_mirror_capture_disabled".to_string(),
-            "  CASS_AUTO_REFRESH=0                      disable stale-on-read catch-up (detached `cass index --background` after a stale search/pack/TUI launch)".to_string(),
+            "  CASS_AUTO_REFRESH=0                      disable all read-triggered catch-up (stale/partial/behind index or overdue source scan)".to_string(),
+            "  CASS_AUTO_REFRESH_SOURCE_SCAN_SECS=<N>   source-scan age before an eligible read requests catch-up (default 300; 0 disables only this cadence; cooldown still applies)".to_string(),
             "  CASS_AUTO_REFRESH_COOLDOWN_SECS=<N>      min seconds between auto-spawned catch-up runs (default 300)".to_string(),
             "  CASS_BACKGROUND_NICE=<N>                 nice value for `cass index --background` (default 15)".to_string(),
             "  CASS_BACKGROUND_IONICE_CLASS=<N>         ionice class for `cass index --background` on Linux (default 3 = idle)".to_string(),
@@ -26779,6 +29607,73 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  CASS_STREAMING_COMBINE_MAX=<N>           max messages per combined drain (clamped 1..1024, default 64)".to_string(),
             "  CASS_STREAMING_COMBINE_MAX_BYTES=<N>     byte cap per combined drain (clamped 1MiB..STREAMING_MAX, default half)".to_string(),
             "  CASS_INDEXER_PARALLEL_WAL=off            DISABLE Card 1 parallel-WAL shadow observer (DEFAULT: shadow). Observer records per-chunk wall-clock; does NOT change commit semantics. `on`/`commit` are reserved for a future revision.".to_string(),
+            "  CASS_AIDER_DATA_ROOT=<path>              Aider history location (default ~/.aider.chat.history.md)".to_string(),
+            "  CASS_ALLOW_DUMB_TERM=1                   allow TUI startup even when TERM=dumb".to_string(),
+            "  CASS_AUTOMATIC_WILDCARD_FALLBACK_MAX_DOCS=<N>  max index documents for automatic wildcard fallback on sparse results (default 10000)".to_string(),
+            "  CASS_CACHE_BYTE_CAP=<N>                  search-hit cache byte limit (default available memory / 128, clamped 64 MiB..2 GiB; 0 disables)".to_string(),
+            "  CASS_CACHE_EVICTION_POLICY=lru|s3-fifo   search-hit cache eviction policy (default lru)".to_string(),
+            "  CASS_CACHE_SHARD_CAP=<N>                 per-shard LRU cache entries (default 256)".to_string(),
+            "  CASS_CACHE_TOTAL_CAP=<N>                 total cached search hits (default 2048)".to_string(),
+            "  CASS_DEBUG_CACHE_METRICS=1               enable cache hit/miss logging".to_string(),
+            "  CASS_DISABLE_ANIMATIONS=1                disable UI animations".to_string(),
+            "  CASS_DOCTOR_RAW_MIRROR_FULL_VERIFY=1     hash every raw-mirror descriptor/chunk during read-only doctor runs".to_string(),
+            "  CASS_DOCTOR_RAW_MIRROR_FULL_VERIFY_BYTE_LIMIT=<N>  defer full raw-mirror hashing above this byte count (default 536870912)".to_string(),
+            "  CASS_DOCTOR_RAW_MIRROR_FULL_VERIFY_MANIFEST_LIMIT=<N>  defer full raw-mirror hashing above this manifest count (default 256)".to_string(),
+            "  CASS_DOCTOR_WAL_CHECKPOINT_TIMEOUT_SECS=<N>  wall-clock budget in seconds for `cass doctor --fix` WAL checkpoint (default 120; 0 keeps default)".to_string(),
+            "  CASS_EXCLUDE_PATHS=p1,p2                 comma/newline-delimited files or directory prefixes to skip without advancing scan/watch watermarks".to_string(),
+            "  CASS_EXCLUDE_WORKSPACES=g1,g2            comma/newline-delimited workspace globs to exclude from future ingestion; scan watermarks advance, policy changes revisit sources".to_string(),
+            "  CASS_EXTERNAL_EMBEDDINGS=0|1            consent to sending text to an explicitly selected external embedder (default 0)".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_API_KEY=<secret> optional bearer credential; never printed by discovery or provider diagnostics".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_BATCH_SIZE=<N>   inputs per external request (1..128; default 64)".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_DIMENSION=<N>    required provider output dimension (1..16384)".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES=<N>  encoded JSON request cap (1024..4194304; default 262144)".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_MAX_RETRIES=<N>  explicit transient-request retries (0..5; default 0)".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_MODEL=<name>     required provider model; response must identify the same model".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_REVISION=<id>    operator model revision separating vector spaces (default 1)".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_TIMEOUT_MS=<N>   external request deadline (1..120000; default 30000)".to_string(),
+            "  CASS_EXTERNAL_EMBEDDING_URL=<url>        required /v1/embeddings endpoint; HTTPS or loopback HTTP, no credentials/query/fragment".to_string(),
+            "  CASS_FTS_INLINE_BUDGET_SECS=<N>          wall-clock budget in seconds per index run for inline fts_messages shadow writes (default 300; 0 disables)".to_string(),
+            "  CASS_FTS_REPAIR_PAGE_BUDGET_SECS=<N>     per-page budget in seconds for paged fts_messages shadow repair/rebuild (default 120; 0 disables)".to_string(),
+            "  CASS_FTS_SHADOW_MAX_MESSAGES=<N>         max indexable message count for retaining the fts_messages SQL-fallback shadow (default 100000; 0 disables)".to_string(),
+            "  CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES=<N>  max archive bytes for inline authoritative lexical repair during search/index (default 1073741824 = 1 GiB)".to_string(),
+            "  CASS_INDEX_FINALIZE_ABORT_SECS=<N>       abort grace in seconds during finalize WAL-checkpoint / rebuild-tail windows (default 1800; 0 report-only)".to_string(),
+            "  CASS_INDEX_FINAL_WAL_CHECKPOINT_TIMEOUT_SECS=<N>  wall-clock budget in seconds for final wal_checkpoint(TRUNCATE) during index (default 900; 0 keeps default)".to_string(),
+            "  CASS_INDEX_REDACTION=full|off            index-time secret redaction mode (default full)".to_string(),
+            "  CASS_INDEX_SKIP_DISK_HEADROOM_CHECK=1    skip the free-space preflight before `cass index --full` / `--force-rebuild` and the rebuild's free-space floor".to_string(),
+            "  CASS_INDEX_STALL_ABORT_ALL_PHASES=1      promote stall watchdog warnings to hard abort (exit 70) in all phases".to_string(),
+            "  CASS_INDEX_STALL_ABORT_SECS=<N>          seconds without progress before abort-eligible lexical stall exits 70 (default 300; 0 report-only)".to_string(),
+            "  CASS_INDEX_STALL_DETECT_SECS=<N>         seconds without phase progress before emitting stall diagnostics (default 120; 0 disables)".to_string(),
+            "  CASS_LEXICAL_MAX_MESSAGE_CONTENT_BYTES=<N>  max bytes of any single message indexed into the lexical index (default 8388608 = 8 MiB)".to_string(),
+            "  CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES=<N>  max estimated output bytes per lexical merge run (default 1073741824 = 1 GiB)".to_string(),
+            "  CASS_MUSE_DATA_ROOT=<path>               Muse Code data root (default ~/.local/share/muse)".to_string(),
+            "  CASS_OMP_DATA_ROOT=<path>                OMP-only archive/store root override".to_string(),
+            "  ZCODE_SESSION_DB_PATH=<path>            ZCode SQLite session database (highest-priority override)".to_string(),
+            "  ZCODE_SESSION_DB=<path>                 fallback ZCode session database override".to_string(),
+            "  ZCODE_STORAGE_DIR=<path>                ZCode storage base (default ~/.zcode); cli/config.json storage.sessionDbPath precedes cli/db/db.sqlite".to_string(),
+            "  CASS_QUILL_QUERY_FUEL_BUDGET=<N>         deterministic per-query work ceiling for Quill lexical queries (default 10000000)".to_string(),
+            "  CASS_REDACT_MEMO_CAPACITY=<N>            per-worker redaction memo cache entry cap during batched persist (default 4096)".to_string(),
+            "  CASS_REDACT_SECRETS=0|1                  legacy redaction toggle (default 1; CASS_INDEX_REDACTION takes precedence)".to_string(),
+            "  CASS_RESPONSIVENESS_MAX_INFLIGHT_BYTES=<N>  governor ceiling on in-flight message bytes across indexing (default RAM/32 clamped 512 MiB..16 GiB)".to_string(),
+            "  CASS_RESPONSIVENESS_MAX_WORKERS=<N>      hard ceiling the load/PSI governor applies to indexing worker pools".to_string(),
+            "  CASS_SEARCH_ACTIVE_REBUILD_WAIT_MS=<N>   max ms search waits for an active lexical rebuild before returning index-busy (default 30000)".to_string(),
+            "  CASS_SEARCH_EXACT_TOTAL_COUNT_MAX_DOCS=<N>  max index documents for computing exact total_matches on a full page (default 5000000; 0 disables)".to_string(),
+            "  CASS_SEMANTIC_EMBEDDER=hash|minilm|multilingual-minilm|external  select backend (default auto); external also requires explicit consent".to_string(),
+            "  CASS_SEMANTIC_PROGRESS_JSONL=<path>      append semantic backfill phase transition events as JSONL to <path>".to_string(),
+            "  CASS_SSH_CONFIG=<path>                   SSH config file passed as `ssh -F <path>` for remote sources".to_string(),
+            "  CASS_TANTIVY_REBUILD_BATCH_FETCH_CONVERSATIONS=<N>  conversations per SQL message-fetch chunk during lexical rebuild".to_string(),
+            "  CASS_TANTIVY_REBUILD_COMMIT_EVERY_CONVERSATIONS=<N>  steady-state durable-commit interval in conversations (default 10000)".to_string(),
+            "  CASS_TANTIVY_REBUILD_COMMIT_EVERY_MESSAGES=<N>       steady-state durable-commit interval in messages (default 800000)".to_string(),
+            "  CASS_TANTIVY_REBUILD_COMMIT_EVERY_MESSAGE_BYTES=<N>  steady-state durable-commit interval in message bytes (default 536870912)".to_string(),
+            "  CASS_TANTIVY_REBUILD_INITIAL_BATCH_FETCH_CONVERSATIONS=<N>  chunk size for the first durable rebuild slice (default 32)".to_string(),
+            "  CASS_TANTIVY_REBUILD_INITIAL_COMMIT_EVERY_CONVERSATIONS=<N>  initial durable-commit interval in conversations (default 2048)".to_string(),
+            "  CASS_TANTIVY_REBUILD_INITIAL_COMMIT_EVERY_MESSAGES=<N>       initial durable-commit interval in messages (default 800000)".to_string(),
+            "  CASS_TANTIVY_REBUILD_INITIAL_COMMIT_EVERY_MESSAGE_BYTES=<N>  initial durable-commit interval in message bytes (default 134217728)".to_string(),
+            "  CASS_TANTIVY_REBUILD_PAGE_PREP_WORKERS=<N>  threads fetching and preparing conversation pages ahead of lexical writers".to_string(),
+            "  CASS_TANTIVY_REBUILD_PIPELINE_CHANNEL_SIZE=<N>  prepared pages queued between page prep and lexical writers (default 4)".to_string(),
+            "  CASS_TANTIVY_REBUILD_PIPELINE_MAX_MESSAGE_BYTES_IN_FLIGHT=<N>  cap on message bytes held in flight across the rebuild pipeline".to_string(),
+            "  CASS_TANTIVY_REBUILD_RESERVED_CORES=<N>  CPU cores reserved outside the lexical rebuild worker pool".to_string(),
+            "  CASS_TANTIVY_REBUILD_WORKERS=<N>         writer/shard-builder threads for lexical rebuild (default cores - reserved, clamped 1..64)".to_string(),
+            "  CASS_WARM_DEBOUNCE_MS=<N>                warm-up search debounce in ms (default 120)".to_string(),
         ],
         RobotTopic::Paths => {
             let mut lines: Vec<String> = vec!["paths:".to_string()];
@@ -26808,7 +29703,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  Pack vs search: use search to explore/paginate/aggregate candidates; use pack once you need a bounded handoff artifact.".to_string(),
             "  Pack vs export-html: export-html creates a complete browsable session archive; pack creates a token-budgeted evidence bundle.".to_string(),
             "  Pack vs doctor/status: status/health report readiness before a handoff; doctor diagnoses or repairs derived assets and is not a summarizer.".to_string(),
-            "  Pack warnings: inspect health, freshness, privacy, and warnings for semantic_fallback_lexical (realized.fallback_reason names the cause; pack_enrichment_unavailable means pack itself selects evidence lexically), privacy_redactions_applied, and no_evidence_found before copying output; stale evidence is structural via freshness.stale_evidence_count.".to_string(),
+            "  Pack warnings: inspect health, freshness, privacy, and warnings for semantic_fallback_lexical (realized.fallback_reason names the cause), privacy_redactions_applied, and no_evidence_found before copying output; stale evidence is structural via freshness.stale_evidence_count.".to_string(),
             "  Pack budgets: tune --max-tokens, --max-evidence, --max-sessions, --max-excerpt-chars, and --fields summary/minimal to fit the recipient context.".to_string(),
             "  Default search: hybrid-preferred. With --robot-meta, inspect requested_search_mode, search_mode, semantic_refinement, fallback_tier, and fallback_reason.".to_string(),
             "  Quick history: use --workspace PATH --days 7 --mode lexical --no-maintenance --robot --robot-meta --fields source_path,line_number,agent,source_id,conversation_id --limit 5 --max-tokens 2000 --timeout 2000.".to_string(),
@@ -26816,6 +29711,8 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  Retrieval refusal: maintenance-required ends this attempt; do not rebuild, install models, or run broad aggregates to answer a quick history question. Check older-version help; never silently drop --no-maintenance.".to_string(),
             "  Evidence: expand useful source_path/line_number hits with `cass view PATH --message-index LINE_NUMBER --source SOURCE_ID --conversation-id CONVERSATION_ID -C 3 --json --timeout 2000`; preserve citations. Broaden scope or choose semantic refinement deliberately.".to_string(),
             "  Readiness: use `cass triage --json` for diagnosis, not as a prerequisite to every query. Review recommended mutations separately; cass health/status JSON remains the narrower readiness truth surface.".to_string(),
+            "  Source currency: check source_scan.overdue separately from healthy/index.fresh before concluding that recent sessions were scanned.".to_string(),
+            "  Source currency unknown: source_scan.overdue=null means unknown; interval_seconds=0 disables the age check. Status itself scans no sources.".to_string(),
             "  Doctor outcomes: branch on doctor.operation_outcome.kind (kebab-case) before prose; exit_code_kind says whether the outcome is success, health-failure, usage-error, lock-busy, or repair-failure.".to_string(),
             "  Doctor v2 schemas: use introspect.response_schemas doctor-* keys. First branch on err.kind/status/operation_outcome.kind/outcome_kind/asset_class/risk_level/fallback_mode; never scrape diagnostic prose.".to_string(),
             "  Doctor repairs: start with `cass doctor check --json`; use repair dry-run fingerprints for apply; support bundles and failure contexts report artifact_manifest_path/event_log_path instead of putting logs in stdout.".to_string(),
@@ -26971,6 +29868,13 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
         RobotTopic::Sources => vec![
             "sources:".to_string(),
             String::new(),
+            "# Selecting the local archive".to_string(),
+            "Use cass --db <path> sources ... (or CASS_DB_PATH) to select the archive.".to_string(),
+            "A database outside the default data dir moves mirrors, assets, and locks alongside it.".to_string(),
+            "For sync, reingest, and setup, --data-dir explicitly selects those local assets.".to_string(),
+            "Source configuration remains shared in sources.toml.".to_string(),
+            "  cass --db /archive/custom.db sources reingest --data-dir /mirrors --json".to_string(),
+            String::new(),
             "# Persisted agent indexing exclusions".to_string(),
             "Use this when you want cass to ignore a connector entirely even if".to_string(),
             "the backing session files still exist on disk.".to_string(),
@@ -27018,6 +29922,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  --skip-install       Don't install cass on remotes".to_string(),
             "  --skip-index         Don't run remote indexing".to_string(),
             "  --skip-sync          Don't sync after setup".to_string(),
+            "  --data-dir <path>    Local mirrors, search assets, and locks for the final sync".to_string(),
             "  --json               Output progress as JSON for scripting".to_string(),
             "  --timeout <secs>     SSH connection timeout (default: 10)".to_string(),
             "  --verbose            Show detailed progress".to_string(),
@@ -27067,6 +29972,8 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  cass sources artifact-manifest  Write/verify lexical artifact proof".to_string(),
             "  cass sources discover     Just discover hosts (no setup)".to_string(),
             "  cass sources add          Manually add a source".to_string(),
+            "  cass sources schedule     Set a remote source's sync_schedule (manual|hourly|daily)"
+                .to_string(),
         ],
         RobotTopic::Analytics => render_analytics_docs(),
         RobotTopic::Doctor => crate::doctor_robot_docs::doctor_robot_docs_body()
@@ -27437,6 +30344,7 @@ const fn semantic_daemon_policy(daemon: bool, no_daemon: bool) -> SemanticDaemon
     }
 }
 
+#[cfg(any(unix, test))]
 fn compose_verified_daemon_embedder_or_local(
     daemon: Arc<dyn crate::search::daemon_client::DaemonClient>,
     embedder: Arc<dyn crate::search::embedder::Embedder>,
@@ -28105,18 +31013,54 @@ fn search_lexical_self_heal_diagnosis(
     index_path: &Path,
     db_path: &Path,
 ) -> CliResult<Option<SearchLexicalSelfHealDiagnosis>> {
+    search_lexical_self_heal_diagnosis_admitting(index_path, db_path)
+        .map(|(diagnosis, _)| diagnosis)
+}
+
+/// [`search_lexical_self_heal_diagnosis`], keeping the reader its contract
+/// check opened. Every Quill open hashes every live segment, so a default
+/// search that dropped this reader and let the client open another hashed
+/// the whole index twice: about 9 s of a 20 s search on a 41 GB index
+/// (coding_agent_session_search-o9ixv). The reader is `None` when the
+/// contract check failed.
+fn search_lexical_self_heal_diagnosis_admitting(
+    index_path: &Path,
+    db_path: &Path,
+) -> CliResult<(
+    Option<SearchLexicalSelfHealDiagnosis>,
+    Option<crate::search::tantivy::OpenedLexicalIndex>,
+)> {
     if !crate::search::tantivy::searchable_index_exists(index_path) {
-        return Ok(Some(SearchLexicalSelfHealDiagnosis::rebuild(
-            "searchable lexical metadata missing",
-        )));
+        return Ok((
+            Some(SearchLexicalSelfHealDiagnosis::rebuild(
+                "searchable lexical metadata missing",
+            )),
+            None,
+        ));
     }
 
-    if let Err(err) = crate::search::tantivy::validate_searchable_index_contract(index_path) {
-        return Ok(Some(SearchLexicalSelfHealDiagnosis::rebuild(format!(
-            "lexical artifact contract is unusable: {err:#}"
-        ))));
-    }
+    let opened = match crate::search::tantivy::open_validated_lexical_index(index_path) {
+        Ok(opened) => opened,
+        Err(err) => {
+            return Ok((
+                Some(SearchLexicalSelfHealDiagnosis::rebuild(format!(
+                    "lexical artifact contract is unusable: {err:#}"
+                ))),
+                None,
+            ));
+        }
+    };
+    let diagnosis = search_lexical_checkpoint_diagnosis(index_path, db_path)?;
+    Ok((diagnosis, Some(opened)))
+}
 
+/// The part of [`search_lexical_self_heal_diagnosis`] after the index
+/// contract check: the rebuild checkpoint against the active database. It
+/// never opens the index.
+fn search_lexical_checkpoint_diagnosis(
+    index_path: &Path,
+    db_path: &Path,
+) -> CliResult<Option<SearchLexicalSelfHealDiagnosis>> {
     let checkpoint =
         crate::indexer::load_lexical_rebuild_checkpoint(index_path).map_err(|e| CliError {
             code: 5,
@@ -28169,6 +31113,24 @@ fn search_lexical_self_heal_diagnosis(
             "lexical checkpoint does not carry a completed canonical storage fingerprint",
         )));
     }
+    let completion_freshness = crate::indexer::completed_lexical_checkpoint_freshness(
+        index_path,
+        db_path,
+        &checkpoint,
+    )
+    .unwrap_or_else(|error| {
+        tracing::debug!(%error, "lexical completion freshness could not be passively verified");
+        crate::indexer::LexicalCheckpointFreshness::Unverified(
+            "lexical completion evidence is unavailable; content verification is required",
+        )
+    });
+    match completion_freshness {
+        crate::indexer::LexicalCheckpointFreshness::Current => return Ok(None),
+        crate::indexer::LexicalCheckpointFreshness::Incompatible(reason) => {
+            return Ok(Some(SearchLexicalSelfHealDiagnosis::rebuild(reason)));
+        }
+        _ => {}
+    }
     // Memoized on the archive's physical identity: the uncached variant opens
     // a synchronous storage handle that replays the whole WAL on a large
     // archive, which cost every default `cass search` ~4 s before the engine
@@ -28177,6 +31139,11 @@ fn search_lexical_self_heal_diagnosis(
         crate::indexer::lexical_storage_fingerprint_for_db_cached(db_path, index_path);
     let current_storage_fingerprint = match cached_fingerprint {
         Ok(fingerprint) => fingerprint,
+        Err(err) if crate::indexer::lexical_fingerprint_observation_changed(&err) => {
+            return Ok(Some(SearchLexicalSelfHealDiagnosis::existing_index(
+                "canonical archive changed during freshness observation; content verification is deferred",
+            )));
+        }
         Err(err) => {
             // Historical duplicate rows for the derived FTS table can stop
             // the strict reader before it reaches canonical conversations.
@@ -28228,7 +31195,14 @@ fn search_lexical_self_heal_diagnosis(
         )));
     }
 
-    Ok(None)
+    // A count/ID fingerprint can still match after an in-place content edit.
+    // It must not erase the source/native evidence verdict. Epoch drift alone
+    // is unverified, not proof of missing content: serve the readable index
+    // without an inline audit; ordinary age/count/source cadence still drive
+    // background maintenance.
+    Ok(completion_freshness
+        .reason()
+        .map(SearchLexicalSelfHealDiagnosis::existing_index))
 }
 
 fn search_active_rebuild_wait_duration(timeout_ms: Option<u64>, started_at: Instant) -> Duration {
@@ -28526,7 +31500,21 @@ fn search_lexical_read_only_diagnosis(
     // checkpoint a dirty WAL or repair duplicate schema rows. A strict read is
     // allowed to serve the last published generation and truthfully report its
     // passive metadata; freshness repair belongs to a mutating invocation.
-    Ok(None)
+    let freshness =
+        crate::indexer::completed_lexical_checkpoint_freshness(index_path, db_path, &checkpoint)
+            .unwrap_or(crate::indexer::LexicalCheckpointFreshness::Unverified(
+                "lexical completion evidence is unavailable; content verification is required",
+            ));
+    Ok(match freshness {
+        crate::indexer::LexicalCheckpointFreshness::Current => None,
+        crate::indexer::LexicalCheckpointFreshness::Incompatible(reason) => {
+            Some(SearchLexicalSelfHealDiagnosis::rebuild(reason))
+        }
+        crate::indexer::LexicalCheckpointFreshness::Unverified(reason)
+        | crate::indexer::LexicalCheckpointFreshness::Stale(reason) => {
+            Some(SearchLexicalSelfHealDiagnosis::existing_index(reason))
+        }
+    })
 }
 
 fn inspect_lexical_assets_for_search_read_only(
@@ -28585,7 +31573,7 @@ fn inspect_lexical_assets_for_search_read_only(
         tracing::warn!(
             reason = %diagnosis.reason,
             data_dir = %data_dir.display(),
-            "--no-maintenance is using the readable lexical index without changing its stale checkpoint metadata"
+            "--no-maintenance is using the readable lexical index without changing its checkpoint evidence"
         );
         return Ok((
             SearchLexicalSelfHeal {
@@ -28735,6 +31723,7 @@ fn verify_search_lexical_repair_publication(
     )
 }
 
+#[cfg(test)]
 fn ensure_lexical_assets_for_search(
     data_dir: &Path,
     db_path: &Path,
@@ -28744,25 +31733,66 @@ fn ensure_lexical_assets_for_search(
     dry_run: bool,
     robot_bounded_degraded: bool,
 ) -> CliResult<SearchLexicalSelfHeal> {
+    // Only the self-heal tests need the verdict without the reader; the CLI
+    // takes both from ensure_lexical_assets_for_search_admitting.
+    ensure_lexical_assets_for_search_admitting(
+        data_dir,
+        db_path,
+        index_path,
+        timeout_ms,
+        started_at,
+        dry_run,
+        robot_bounded_degraded,
+    )
+    .map(|(self_heal, _)| self_heal)
+}
+
+/// The search's lexical self-heal verdict, plus the reader its contract check
+/// opened whenever the search will use that same generation, so the search
+/// client does not open and hash the index a second time
+/// (coding_agent_session_search-o9ixv). It returns `None` after a repair or a
+/// wait for another process's rebuild, and drops the reader before either:
+/// on Windows an open reader blocks the rename that publishes a generation
+/// (coding_agent_session_search-lndgg). Tests that need only the verdict call
+/// `ensure_lexical_assets_for_search`.
+fn ensure_lexical_assets_for_search_admitting(
+    data_dir: &Path,
+    db_path: &Path,
+    index_path: &Path,
+    timeout_ms: Option<u64>,
+    started_at: Instant,
+    dry_run: bool,
+    robot_bounded_degraded: bool,
+) -> CliResult<(
+    SearchLexicalSelfHeal,
+    Option<crate::search::tantivy::OpenedLexicalIndex>,
+)> {
     if dry_run || !db_path.exists() {
-        return Ok(SearchLexicalSelfHeal::skipped());
+        return Ok((SearchLexicalSelfHeal::skipped(), None));
     }
 
     let initial_index_exists = crate::search::tantivy::searchable_index_exists(index_path);
     let initial_rebuild_active = probe_index_run_lock(data_dir, db_path, true).active;
     if initial_rebuild_active {
         if initial_index_exists {
-            let diagnosis = search_lexical_self_heal_diagnosis(index_path, db_path)?;
+            let (diagnosis, opened) =
+                search_lexical_self_heal_diagnosis_admitting(index_path, db_path)?;
             if diagnosis
                 .as_ref()
                 .is_none_or(|diagnosis| diagnosis.permits_existing_index_during_active_rebuild())
             {
-                return Ok(SearchLexicalSelfHeal {
-                    action: "active-rebuild-searching-existing-index",
-                    reason: Some("lexical repair is already running".to_string()),
-                    indexed_docs: None,
-                });
+                return Ok((
+                    SearchLexicalSelfHeal {
+                        action: "active-rebuild-searching-existing-index",
+                        reason: Some("lexical repair is already running".to_string()),
+                        indexed_docs: None,
+                    },
+                    opened,
+                ));
             }
+            // Not searchable as it is: release it before waiting for the
+            // rebuild that will replace it.
+            drop(opened);
         }
 
         // With no searchable generation, the active run is a first build or a
@@ -28784,17 +31814,23 @@ fn ensure_lexical_assets_for_search(
             return Err(search_lock_busy_error_with_progress(data_dir, index_path));
         }
 
-        if search_lexical_self_heal_diagnosis(index_path, db_path)?.is_none() {
-            return Ok(SearchLexicalSelfHeal {
-                action: "waited-for-active-rebuild",
-                reason: Some("foreground search waited for active lexical repair".to_string()),
-                indexed_docs: None,
-            });
+        let (diagnosis, opened) =
+            search_lexical_self_heal_diagnosis_admitting(index_path, db_path)?;
+        if diagnosis.is_none() {
+            return Ok((
+                SearchLexicalSelfHeal {
+                    action: "waited-for-active-rebuild",
+                    reason: Some("foreground search waited for active lexical repair".to_string()),
+                    indexed_docs: None,
+                },
+                opened,
+            ));
         }
     }
 
-    let Some(diagnosis) = search_lexical_self_heal_diagnosis(index_path, db_path)? else {
-        return Ok(SearchLexicalSelfHeal::skipped());
+    let (diagnosis, opened) = search_lexical_self_heal_diagnosis_admitting(index_path, db_path)?;
+    let Some(diagnosis) = diagnosis else {
+        return Ok((SearchLexicalSelfHeal::skipped(), opened));
     };
     let reason = diagnosis.reason;
 
@@ -28822,12 +31858,23 @@ fn ensure_lexical_assets_for_search(
             db_path, data_dir,
         ) {
             Ok(()) => {
-                if search_lexical_self_heal_diagnosis(index_path, db_path)?.is_none() {
-                    return Ok(SearchLexicalSelfHeal {
-                        action: "refreshed-checkpoint",
-                        reason: Some(reason),
-                        indexed_docs: None,
-                    });
+                // The refresh rewrote checkpoint metadata, not the index, so
+                // a reader that passed the contract check still stands and
+                // only the checkpoint needs a second look.
+                let refreshed = if opened.is_some() {
+                    search_lexical_checkpoint_diagnosis(index_path, db_path)?
+                } else {
+                    search_lexical_self_heal_diagnosis(index_path, db_path)?
+                };
+                if refreshed.is_none() {
+                    return Ok((
+                        SearchLexicalSelfHeal {
+                            action: "refreshed-checkpoint",
+                            reason: Some(reason),
+                            indexed_docs: None,
+                        },
+                        opened,
+                    ));
                 }
             }
             Err(err) => {
@@ -28854,14 +31901,20 @@ fn ensure_lexical_assets_for_search(
             data_dir = %data_dir.display(),
             db_path = %db_path.display(),
             next_step,
-            "search detected stale lexical checkpoint metadata; using existing readable lexical index and deferring heavyweight repair"
+            "lexical freshness could not be confirmed; using existing readable lexical index and deferring heavyweight repair"
         );
-        return Ok(SearchLexicalSelfHeal {
-            action: "deferred-repair-searching-existing-index",
-            reason: Some(reason),
-            indexed_docs: None,
-        });
+        return Ok((
+            SearchLexicalSelfHeal {
+                action: "deferred-repair-searching-existing-index",
+                reason: Some(reason),
+                indexed_docs: None,
+            },
+            opened,
+        ));
     }
+    // Everything below waits for or performs a rebuild that replaces this
+    // generation: release it first.
+    drop(opened);
 
     // #287: everything below launches a heavyweight inline lexical rebuild
     // that can run for minutes (and, behind an active ingest-quarantine
@@ -28927,11 +31980,14 @@ fn ensure_lexical_assets_for_search(
                 ));
             }
             if search_existing_lexical_generation_is_usable(index_path, db_path)? {
-                return Ok(SearchLexicalSelfHeal {
-                    action: "concurrent-repair-searching-existing-index",
-                    reason: Some(reason),
-                    indexed_docs: None,
-                });
+                return Ok((
+                    SearchLexicalSelfHeal {
+                        action: "concurrent-repair-searching-existing-index",
+                        reason: Some(reason),
+                        indexed_docs: None,
+                    },
+                    None,
+                ));
             }
 
             let waited = wait_for_searchable_index_after_active_rebuild(
@@ -28944,11 +32000,14 @@ fn ensure_lexical_assets_for_search(
                 return Err(search_lock_busy_error(data_dir));
             }
             if search_existing_lexical_generation_is_usable(index_path, db_path)? {
-                return Ok(SearchLexicalSelfHeal {
-                    action: "waited-for-concurrent-lexical-repair",
-                    reason: Some(reason),
-                    indexed_docs: None,
-                });
+                return Ok((
+                    SearchLexicalSelfHeal {
+                        action: "waited-for-concurrent-lexical-repair",
+                        reason: Some(reason),
+                        indexed_docs: None,
+                    },
+                    None,
+                ));
             }
 
             // The database or WAL can grow while the other indexer holds the
@@ -28962,11 +32021,14 @@ fn ensure_lexical_assets_for_search(
     verify_search_lexical_repair_publication(index_path, db_path, repair.indexed_docs)
         .map_err(|error| search_lexical_repair_failed_error(&reason, error))?;
 
-    Ok(SearchLexicalSelfHeal {
-        action: "rebuilt-from-canonical-db",
-        reason: Some(reason),
-        indexed_docs: Some(repair.indexed_docs),
-    })
+    Ok((
+        SearchLexicalSelfHeal {
+            action: "rebuilt-from-canonical-db",
+            reason: Some(reason),
+            indexed_docs: Some(repair.indexed_docs),
+        },
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -29128,6 +32190,88 @@ mod search_lexical_self_heal_tests {
     }
 
     #[test]
+    fn retained_lexical_cli_queries_preserve_privacy_refusals() {
+        use crate::search::query::{SearchClientOptions, SearchMode, SemanticTierMode};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path();
+        let db_path = seed_canonical_search_db(data_dir);
+        build_standalone_lexical_index_without_checkpoint(data_dir, "privacyneedle");
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        let client = std::sync::Arc::new(
+            SearchClient::open_with_options(
+                &index_path,
+                None,
+                SearchClientOptions {
+                    enable_reload: false,
+                    enable_warm: false,
+                    strict_read_only: true,
+                },
+            )
+            .expect("open pinned lexical client")
+            .expect("lexical generation"),
+        );
+        let search = || {
+            execute_search_operation(
+                std::sync::Arc::clone(&client),
+                "privacyneedle".to_string(),
+                SearchFilters::default(),
+                10,
+                0,
+                0,
+                FieldMask::new(false, false, true, false),
+                false,
+                SemanticTierMode::Single,
+                SearchModeMeta::new(SearchMode::Lexical, false),
+            )
+        };
+        assert_eq!(search().expect("positive control").0.hits.len(), 1);
+
+        crate::search::privacy::begin_forget(&db_path).expect("start privacy fence");
+        let pending = search().expect_err("pending repair must refuse queries");
+        assert_eq!((pending.code, pending.kind), (9, "forget-repair-pending"));
+        assert!(!pending.retryable);
+        assert!(pending.hint.is_none());
+
+        crate::search::privacy::complete_forget(&db_path).expect("complete fence transition");
+        let invalidated = search().expect_err("completing repair must not renew a pinned reader");
+        assert_eq!(
+            (invalidated.code, invalidated.kind),
+            (9, "privacy-snapshot-invalidated")
+        );
+        assert!(invalidated.retryable);
+        assert!(invalidated.hint.is_none());
+    }
+
+    #[test]
+    fn semantic_cli_setup_preserves_pending_privacy_refusal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path();
+        let db_path = seed_canonical_search_db(data_dir);
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        let open = || {
+            open_cli_search_setup(
+                data_dir,
+                &db_path,
+                &index_path,
+                Some(crate::search::query::SearchMode::Semantic),
+                None,
+                Instant::now(),
+                true,
+                true,
+            )
+        };
+        assert!(open().is_ok(), "positive control before forget");
+        crate::search::privacy::begin_forget(&db_path).expect("start privacy fence");
+        let error = open()
+            .err()
+            .expect("semantic-only setup must respect pending privacy repair");
+        assert_eq!((error.code, error.kind), (9, "forget-repair-pending"));
+        assert!(!error.retryable);
+        assert!(error.hint.is_none());
+    }
+
+    #[test]
     fn gh452_strict_search_setup_opens_the_admitted_reader_once() {
         let temp = tempfile::tempdir().expect("tempdir");
         let data_dir = temp.path();
@@ -29184,7 +32328,67 @@ mod search_lexical_self_heal_tests {
         assert_eq!(before, data_tree_snapshot(data_dir));
     }
 
+    /// coding_agent_session_search-o9ixv: a default (maintaining) search over
+    /// a healthy checkpointed index opens it once. The self-heal contract
+    /// check used to drop its reader and the client opened another, and every
+    /// Quill open hashes every live segment: about 9 s of a 20 s search on a
+    /// 41 GB index.
     #[test]
+    fn default_search_setup_opens_a_healthy_index_once() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path();
+        let db_path = seed_canonical_search_db(data_dir);
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        ensure_lexical_assets_for_search(
+            data_dir,
+            &db_path,
+            &index_path,
+            None,
+            Instant::now(),
+            false,
+            false,
+        )
+        .expect("build checkpointed lexical generation");
+        let fields = FieldMask::new(false, false, true, false);
+        for mode in [
+            None,
+            Some(crate::search::query::SearchMode::Lexical),
+            Some(crate::search::query::SearchMode::Hybrid),
+        ] {
+            let opens = crate::search::quill_bridge::reader_open_count();
+            let setup = open_cli_search_setup(
+                data_dir,
+                &db_path,
+                &index_path,
+                mode,
+                None,
+                Instant::now(),
+                false,
+                false,
+            )
+            .unwrap_or_else(|err| panic!("open default search ({mode:?}): {err:?}"));
+            assert_eq!(setup.self_heal.action, "skipped", "mode={mode:?}");
+            assert_eq!(
+                crate::search::quill_bridge::reader_open_count() - opens,
+                1,
+                "mode={mode:?}: the contract check's reader must serve the search"
+            );
+            let hits = setup
+                .client
+                .search("autohealneedle", SearchFilters::default(), 10, 0, fields)
+                .expect("search the admitted generation");
+            assert_eq!(hits.len(), 1, "mode={mode:?}");
+            assert_eq!(crate::search::quill_bridge::reader_open_count() - opens, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows refuses to rename a directory while the admitted reader holds files in \
+                  it, so this replacement cannot happen there; a publish fails instead \
+                  (coding_agent_session_search-lndgg)"
+    )]
     fn gh452_admitted_reader_survives_replacement_before_client_construction() {
         let temp = tempfile::tempdir().expect("tempdir");
         let data_dir = temp.path();
@@ -29599,7 +32803,7 @@ mod search_lexical_self_heal_tests {
     }
 
     #[test]
-    fn search_self_heal_refreshes_stale_checkpoint_when_live_index_matches_db() {
+    fn search_self_heal_revalidates_stale_checkpoint_before_certifying_live_index() {
         let temp = tempfile::tempdir().expect("tempdir");
         let data_dir = temp.path();
         let db_path = seed_canonical_search_db(data_dir);
@@ -29635,14 +32839,138 @@ mod search_lexical_self_heal_tests {
             false,
             false,
         )
-        .expect("search self-heal should refresh checkpoint");
-        assert_eq!(repair.action, "refreshed-checkpoint");
+        .expect("search self-heal should verify canonical content before restoring proof");
+        assert_eq!(repair.action, "rebuilt-from-canonical-db");
 
         let checkpoint = crate::indexer::load_lexical_rebuild_checkpoint(&index_path)
             .expect("load repaired checkpoint")
             .expect("checkpoint present");
         assert_eq!(checkpoint.schema_hash, crate::search::tantivy::SCHEMA_HASH);
         assert!(checkpoint.completed);
+        assert_eq!(
+            crate::indexer::completed_lexical_checkpoint_freshness(
+                &index_path,
+                &db_path,
+                &checkpoint,
+            )
+            .expect("verified completion proof"),
+            crate::indexer::LexicalCheckpointFreshness::Current
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gh496_repeated_reads_defer_epoch_verification_without_rebuilding() {
+        for mutation in ["metadata", "same-count-content"] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let data_dir = temp.path();
+            let db_path = seed_canonical_search_db(data_dir);
+            let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+            ensure_lexical_assets_for_search(
+                data_dir,
+                &db_path,
+                &index_path,
+                None,
+                Instant::now(),
+                false,
+                false,
+            )
+            .expect("build completed generation");
+            let checkpoint_path = index_path.join(".lexical-rebuild-state.json");
+            let checkpoint_bytes = std::fs::read(&checkpoint_path).expect("read checkpoint");
+            let manifest_bytes = std::fs::read(index_path.join("MANIFEST")).expect("read manifest");
+            let storage = FrankenStorage::open(&db_path).expect("open ordinary writer");
+            if mutation == "metadata" {
+                storage
+                    .set_last_indexed_at(FrankenStorage::now_millis())
+                    .unwrap();
+            } else {
+                storage
+                    .raw()
+                    .execute("UPDATE messages SET content = 'samecountfreshnessrewrite'")
+                    .unwrap();
+            }
+            storage.close_without_checkpoint().unwrap();
+
+            for _ in 0..3 {
+                let diagnosis = search_lexical_self_heal_diagnosis(&index_path, &db_path)
+                    .expect("diagnose bounded freshness")
+                    .expect("an unverified epoch must not be reported as current");
+                assert!(diagnosis.existing_index_search_allowed, "{mutation}");
+                assert!(!diagnosis.checkpoint_refresh_allowed, "{mutation}");
+                assert!(
+                    diagnosis.reason.contains("source epoch"),
+                    "{mutation}: {}",
+                    diagnosis.reason
+                );
+                let repair = ensure_lexical_assets_for_search(
+                    data_dir,
+                    &db_path,
+                    &index_path,
+                    None,
+                    Instant::now(),
+                    false,
+                    false,
+                )
+                .expect("readable publication must not require an inline content audit");
+                assert_eq!(
+                    repair.action, "deferred-repair-searching-existing-index",
+                    "{mutation}"
+                );
+                assert_eq!(repair.indexed_docs, None);
+            }
+            assert_eq!(std::fs::read(&checkpoint_path).unwrap(), checkpoint_bytes);
+            assert_eq!(
+                std::fs::read(index_path.join("MANIFEST")).unwrap(),
+                manifest_bytes
+            );
+
+            let before_strict_read = data_tree_snapshot(data_dir);
+            let (strict, opened) =
+                inspect_lexical_assets_for_search_read_only(data_dir, &db_path, &index_path)
+                    .expect("strict read must serve a complete unverified generation");
+            assert_eq!(strict.action, "no-maintenance-searching-existing-index");
+            assert!(opened.is_some());
+            assert_eq!(data_tree_snapshot(data_dir), before_strict_read);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gh496_search_rejects_a_different_archive_at_the_same_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path();
+        let db_path = seed_canonical_search_db(data_dir);
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        ensure_lexical_assets_for_search(
+            data_dir,
+            &db_path,
+            &index_path,
+            None,
+            Instant::now(),
+            false,
+            false,
+        )
+        .expect("build original generation");
+        let replacement_path = data_dir.join("replacement.db");
+        seed_search_db_at(
+            &replacement_path,
+            "differentarchivefreshnessneedle",
+            "replacement-conversation",
+        );
+        std::fs::rename(&db_path, data_dir.join("retained-original.db")).unwrap();
+        std::fs::rename(replacement_path, &db_path).unwrap();
+        let before = data_tree_snapshot(data_dir);
+        let diagnosis = search_lexical_self_heal_diagnosis(&index_path, &db_path)
+            .expect("diagnose replacement")
+            .expect("replacement must require a canonical rebuild");
+        assert!(!diagnosis.existing_index_search_allowed);
+        assert!(!diagnosis.checkpoint_refresh_allowed);
+        assert!(diagnosis.reason.contains("archive identity"));
+        let error = inspect_lexical_assets_for_search_read_only(data_dir, &db_path, &index_path)
+            .expect_err("strict read must not serve a different archive's documents");
+        assert_eq!(error.kind, "maintenance-required");
+        assert_eq!(data_tree_snapshot(data_dir), before);
     }
 
     #[test]
@@ -30447,6 +33775,16 @@ where
     }
 }
 
+fn search_timeout_error(budget_ms: u64, phase: &str) -> CliError {
+    CliError {
+        code: 10,
+        kind: CliErrorKind::Timeout.kind_str(),
+        message: format!("Operation timed out after {budget_ms}ms ({phase})"),
+        hint: Some("Increase --timeout value or simplify query".to_string()),
+        retryable: true,
+    }
+}
+
 /// Deterministic slowdown for bounded-search E2E coverage. Production callers
 /// never set this test-only environment variable.
 fn maybe_test_search_delay() {
@@ -30594,6 +33932,33 @@ struct CliSearchSetup {
     rebuild_active: bool,
 }
 
+fn title_search_config_from_env() -> CliResult<crate::search::title_fusion::TitleSearchConfig> {
+    crate::search::title_fusion::TitleSearchConfig::from_env().map_err(|error| CliError {
+        code: 2,
+        kind: CliErrorKind::Usage.kind_str(),
+        message: format!("Invalid title search configuration: {error}"),
+        hint: Some("Check CASS_SEMANTIC_TITLES and CASS_TITLE_* settings".into()),
+        retryable: false,
+    })
+}
+
+/// Privacy refusals are authoritative across every search mode. In particular,
+/// `privacy-state-unavailable` must not match the ordinary semantic-unavailable
+/// fallback and silently turn into a lexical answer.
+fn privacy_search_cli_error(error: &anyhow::Error) -> Option<CliError> {
+    let privacy = error.downcast_ref::<crate::search::privacy::PrivacyError>()?;
+    Some(CliError {
+        code: 9,
+        kind: privacy.kind(),
+        message: privacy.to_string(),
+        hint: None,
+        retryable: matches!(
+            privacy,
+            crate::search::privacy::PrivacyError::SnapshotInvalidated { .. }
+        ),
+    })
+}
+
 fn empty_search_result() -> crate::search::query::SearchResult {
     crate::search::query::SearchResult {
         hits: Vec::new(),
@@ -30602,6 +33967,7 @@ fn empty_search_result() -> crate::search::query::SearchResult {
         suggestions: Vec::new(),
         ann_stats: None,
         ann_unavailable_reason: None,
+        title_search: None,
         total_count: None,
     }
 }
@@ -30620,6 +33986,38 @@ fn lexical_engine_invariant_hint(error: &anyhow::Error) -> Option<String> {
          was one such engine defect, fixed in frankensearch-quill 0.3.2)"
             .to_string()
     })
+}
+
+/// Preserve the same actionable engine failure on human, robot and fallback
+/// paths. A fuel ceiling can be retried with a smaller query or a larger
+/// budget; a posting-cursor invariant needs a repaired generation (GH #567).
+fn lexical_search_cli_error(error: &anyhow::Error, message: String) -> CliError {
+    if let Some(privacy) = privacy_search_cli_error(error) {
+        return privacy;
+    }
+    let invariant_hint = lexical_engine_invariant_hint(error);
+    let retryable = invariant_hint.is_none();
+    let hint = if crate::search::quill_bridge::is_query_fuel_exhausted(error) {
+        Some(format!(
+            "the lexical engine hit its per-query work ceiling (usually a long, \
+             stopword-heavy query on an archive with many index segments); retry \
+             with fewer or rarer terms, raise {} above {}, or run 'cass index' \
+             (its maintenance pass consolidates segments in place; 'cass index \
+             --full' rebuilds from scratch and needs the headroom doctor's \
+             full_rebuild_readiness reports)",
+            crate::search::quill_bridge::CASS_QUILL_QUERY_FUEL_BUDGET_ENV,
+            crate::search::quill_bridge::cass_quill_config().query_fuel_budget
+        ))
+    } else {
+        invariant_hint
+    };
+    CliError {
+        code: 9,
+        kind: CliErrorKind::Search.kind_str(),
+        message,
+        hint,
+        retryable,
+    }
 }
 
 #[cfg(test)]
@@ -30679,38 +34077,10 @@ fn execute_search_operation(
                 search_sparse_threshold,
                 field_mask,
             )
-            .map_err(|error| {
-                // GH #441: a lexical-only search has no semantic leg to
-                // degrade to, so name the two real remedies instead of a bare
-                // engine error.
-                let fuel_exhausted = crate::search::quill_bridge::is_query_fuel_exhausted(&error);
-                let invariant_hint = lexical_engine_invariant_hint(&error);
-                let retryable = invariant_hint.is_none();
-                let hint = if fuel_exhausted {
-                    Some(format!(
-                        "the lexical engine hit its per-query work ceiling (usually a long, \
-                         stopword-heavy query on an archive with many index segments); retry \
-                         with fewer or rarer terms, raise {} above {}, or run 'cass index' \
-                         (its maintenance pass consolidates segments in place; 'cass index \
-                         --full' rebuilds from scratch and needs the headroom doctor's \
-                         full_rebuild_readiness reports)",
-                        crate::search::quill_bridge::CASS_QUILL_QUERY_FUEL_BUDGET_ENV,
-                        crate::search::quill_bridge::cass_quill_config().query_fuel_budget
-                    ))
-                } else {
-                    invariant_hint
-                };
-                CliError {
-                    code: 9,
-                    kind: CliErrorKind::Search.kind_str(),
-                    message: format!("search failed: {error}"),
-                    hint,
-                    retryable,
-                }
-            })?,
+            .map_err(|error| lexical_search_cli_error(&error, format!("search failed: {error}")))?,
         SearchMode::Semantic => {
-            let (hits, ann_stats) = client
-                .search_semantic_with_tier(
+            let outcome = client
+                .search_semantic_with_metadata(
                     &query,
                     filters.clone(),
                     search_limit,
@@ -30720,6 +34090,9 @@ fn execute_search_operation(
                     semantic_execution_tier,
                 )
                 .map_err(|error| {
+                    if let Some(privacy) = privacy_search_cli_error(&error) {
+                        return privacy;
+                    }
                     let message = error.to_string();
                     if message.contains("HNSW index") {
                         CliError {
@@ -30757,6 +34130,7 @@ fn execute_search_operation(
                         }
                     }
                 })?;
+            mode_meta.semantic_coverage = outcome.coverage;
             let ann_unavailable_reason = if approximate {
                 client
                     .ann_unavailability_reason()
@@ -30774,16 +34148,17 @@ fn execute_search_operation(
                 None
             };
             crate::search::query::SearchResult {
-                hits,
+                hits: outcome.hits,
                 wildcard_fallback: false,
                 cache_stats: crate::search::query::CacheStats::default(),
                 suggestions: Vec::new(),
-                ann_stats,
+                ann_stats: outcome.ann_stats,
                 ann_unavailable_reason,
+                title_search: outcome.titles,
                 total_count: None,
             }
         }
-        SearchMode::Hybrid => match client.search_hybrid(
+        SearchMode::Hybrid => match client.search_hybrid_with_coverage(
             &query,
             &query,
             filters.clone(),
@@ -30793,8 +34168,14 @@ fn execute_search_operation(
             field_mask,
             approximate,
         ) {
-            Ok(result) => result,
+            Ok((result, coverage)) => {
+                mode_meta.semantic_coverage = coverage;
+                result
+            }
             Err(error) => {
+                if let Some(privacy) = privacy_search_cli_error(&error) {
+                    return Err(privacy);
+                }
                 let message = error.to_string();
                 if hybrid_fail_open
                     && (message.contains("unavailable") || message.contains("no embedder"))
@@ -30811,16 +34192,12 @@ fn execute_search_operation(
                             field_mask,
                         )
                         .map_err(|fallback_error| {
-                            let invariant_hint = lexical_engine_invariant_hint(&fallback_error);
-                            CliError {
-                                code: 9,
-                                kind: CliErrorKind::Search.kind_str(),
-                                message: format!(
+                            lexical_search_cli_error(
+                                &fallback_error,
+                                format!(
                                     "hybrid search failed ({error}); lexical fallback failed: {fallback_error}"
                                 ),
-                                retryable: invariant_hint.is_none(),
-                                hint: invariant_hint,
-                            }
+                            )
                         })?
                 } else if message.contains("unavailable") || message.contains("no embedder") {
                     return Err(CliError {
@@ -30875,6 +34252,7 @@ fn configure_bounded_search_semantics(
     use std::sync::Arc;
 
     maybe_test_search_worker_delay("CASS_TEST_SEARCH_SEMANTIC_SETUP_SLOW_MS");
+    let title_config = title_search_config_from_env()?;
 
     let registry = EmbedderRegistry::new(&data_dir);
     let env_model = dotenvy::var("CASS_SEMANTIC_EMBEDDER")
@@ -30882,13 +34260,16 @@ fn configure_bounded_search_semantics(
         .and_then(|value| {
             if value.trim().eq_ignore_ascii_case("hash") {
                 Some("hash")
+            } else if crate::search::embedder_registry::selects_external(Some(&value)) {
+                Some("external")
             } else {
                 crate::search::fastembed_embedder::FastEmbedder::canonical_name(&value)
             }
         });
     let requested_model = semantic_opts.model.as_deref().or(env_model);
     if let Some(model_name) = semantic_opts.model.as_deref()
-        && let Err(error) = registry.validate(model_name)
+        && let Err(error) =
+            crate::search::embedder_registry::validate_selection(&data_dir, model_name)
     {
         return Err(CliError {
             code: 15,
@@ -30989,6 +34370,9 @@ fn configure_bounded_search_semantics(
             filter_maps,
             roles,
         ) {
+            if let Some(privacy) = privacy_search_cli_error(&error) {
+                return Err(privacy);
+            }
             let hint = if prefer_hash {
                 "Run 'cass index --semantic --embedder hash' to rebuild the hash vector index, or omit --mode semantic when lexical evidence is acceptable"
                     .to_string()
@@ -31008,6 +34392,16 @@ fn configure_bounded_search_semantics(
                     retryable: false,
                 });
             }
+        } else {
+            client
+                .set_title_search_config(&data_dir, title_config)
+                .map_err(|error| CliError {
+                    code: 9,
+                    kind: CliErrorKind::Search.kind_str(),
+                    message: format!("Failed to configure title search: {error}"),
+                    hint: None,
+                    retryable: true,
+                })?;
         }
     } else {
         let _ = client.clear_semantic_context();
@@ -31056,23 +34450,21 @@ fn open_cli_search_setup(
                 path: index_path.to_path_buf(),
                 reader: None,
                 federated_readers: None,
+                privacy: Ok(None),
             }),
         )
     } else if no_maintenance {
         inspect_lexical_assets_for_search_read_only(data_dir, db_path, index_path)?
     } else {
-        (
-            ensure_lexical_assets_for_search(
-                data_dir,
-                db_path,
-                index_path,
-                timeout_ms,
-                started_at,
-                false,
-                robot_bounded_degraded,
-            )?,
-            None,
-        )
+        ensure_lexical_assets_for_search_admitting(
+            data_dir,
+            db_path,
+            index_path,
+            timeout_ms,
+            started_at,
+            false,
+            robot_bounded_degraded,
+        )?
     };
     let lexical_initialized = crate::search::tantivy::searchable_index_exists(index_path);
     let rebuild_active = probe_index_run_lock(
@@ -31092,12 +34484,14 @@ fn open_cli_search_setup(
         None => SearchClient::open_with_options(index_path, Some(db_path), options),
     };
     let client = std::sync::Arc::new(
-        client.map_err(|error| CliError {
-            code: 9,
-            kind: CliErrorKind::OpenIndex.kind_str(),
-            message: format!("failed to open index: {error}"),
-            hint: Some("try cass index --full".to_string()),
-            retryable: true,
+        client.map_err(|error| {
+            privacy_search_cli_error(&error).unwrap_or_else(|| CliError {
+                code: 9,
+                kind: CliErrorKind::OpenIndex.kind_str(),
+                message: format!("failed to open index: {error}"),
+                hint: Some("try cass index --full".to_string()),
+                retryable: true,
+            })
         })?
         .ok_or_else(|| {
             let (message, hint) = if rebuild_active && !lexical_initialized {
@@ -31281,24 +34675,29 @@ fn run_cli_search(
         } else {
             None
         });
-    let search_budget = effective_robot.map(|_| {
-        crate::robot_budget_envelope::RobotBudget::with_start(
-            search_budget_ms(timeout_ms),
-            start_time,
-        )
-    });
+    // A human read-only request has the same in-flight deadline as a robot
+    // request when a timeout was resolved from argv, environment or config.
+    // Mutating human setup stays on the caller: timing out a detached worker
+    // must never leave a repair or persistent process running (GH #568).
+    let search_budget = (effective_robot.is_some() || (no_maintenance && timeout_ms.is_some()))
+        .then(|| {
+            crate::robot_budget_envelope::RobotBudget::with_start(
+                search_budget_ms(timeout_ms),
+                start_time,
+            )
+        });
     let mut skipped_sections = Vec::<String>::new();
     let mut session_paths_timed_out = false;
 
-    let mut filters = SearchFilters::default();
-    if !agents.is_empty() {
-        filters.agents = HashSet::from_iter(agents.iter().cloned());
-    }
+    let mut filters = SearchFilters {
+        agents: normalize_agent_filters(agents)?.into_iter().collect(),
+        created_from: time_filter.since,
+        created_to: time_filter.until,
+        ..Default::default()
+    };
     if !workspaces.is_empty() {
         filters.workspaces = HashSet::from_iter(workspaces.iter().cloned());
     }
-    filters.created_from = time_filter.since;
-    filters.created_to = time_filter.until;
 
     // Apply source filter (P3.1)
     if let Some(ref source_str) = source {
@@ -31481,6 +34880,13 @@ fn run_cli_search(
     });
 
     let output_early_timeout = |mut skipped_sections: Vec<String>| {
+        let budget = search_budget.as_ref().expect("bounded search has a budget");
+        let Some(format) = effective_robot else {
+            return Err(search_timeout_error(
+                budget.total_ms(),
+                "during search setup",
+            ));
+        };
         for (requested, section) in [
             (semantic_opts.rerank, "reranking"),
             (explain, "explanation"),
@@ -31493,8 +34899,8 @@ fn run_cli_search(
         }
         output_search_budget_partial(
             query,
-            effective_robot.expect("bounded search is robot-only"),
-            search_budget.as_ref().expect("robot search has a budget"),
+            format,
+            budget,
             skipped_sections,
             search_retry.clone(),
             (
@@ -31692,6 +35098,8 @@ fn run_cli_search(
             .and_then(|value| {
                 if value.trim().eq_ignore_ascii_case("hash") {
                     Some("hash")
+                } else if crate::search::embedder_registry::selects_external(Some(&value)) {
+                    Some("external")
                 } else {
                     crate::search::fastembed_embedder::FastEmbedder::canonical_name(&value)
                 }
@@ -31702,7 +35110,8 @@ fn run_cli_search(
     let requested_model = semantic_opts.model.as_deref().or(env_model);
     if semantic_requested
         && let Some(model_name) = semantic_opts.model.as_deref()
-        && let Err(error) = registry.validate(model_name)
+        && let Err(error) =
+            crate::search::embedder_registry::validate_selection(&data_dir, model_name)
     {
         return Err(CliError {
             code: 15,
@@ -31742,6 +35151,7 @@ fn run_cli_search(
     };
 
     if execute_semantic {
+        let title_config = title_search_config_from_env()?;
         maybe_test_search_worker_delay("CASS_TEST_SEARCH_DIRECT_SEMANTIC_SETUP_SLOW_MS");
         // Use embedder registry for model selection (bd-2mbe).
 
@@ -31854,6 +35264,9 @@ fn run_cli_search(
                 filter_maps,
                 roles,
             ) {
+                if let Some(privacy) = privacy_search_cli_error(&err) {
+                    return Err(privacy);
+                }
                 let hint = if prefer_hash {
                     "Run 'cass index --semantic --embedder hash' to rebuild the hash vector index, or omit --mode semantic when lexical evidence is acceptable"
                         .to_string()
@@ -31873,6 +35286,16 @@ fn run_cli_search(
                         retryable: false,
                     });
                 }
+            } else {
+                client
+                    .set_title_search_config(&data_dir, title_config)
+                    .map_err(|error| CliError {
+                        code: 9,
+                        kind: CliErrorKind::Search.kind_str(),
+                        message: format!("Failed to configure title search: {error}"),
+                        hint: None,
+                        retryable: true,
+                    })?;
             }
         } else {
             let _ = client.clear_semantic_context();
@@ -32058,7 +35481,10 @@ fn run_cli_search(
     let result = if let Some((result, realized_mode_meta)) = bounded_result {
         mode_meta = realized_mode_meta;
         result
-    } else if search_budget.is_some() {
+    } else if let Some(budget) = search_budget.as_ref() {
+        if effective_robot.is_none() {
+            return Err(search_timeout_error(budget.total_ms(), "during search"));
+        }
         if semantic_requested {
             mode_meta.semantic_work_completed = false;
         }
@@ -32075,16 +35501,7 @@ fn run_cli_search(
                     search_sparse_threshold,
                     field_mask,
                 )
-                .map_err(|e| {
-                    let invariant_hint = lexical_engine_invariant_hint(&e);
-                    CliError {
-                        code: 9,
-                        kind: CliErrorKind::Search.kind_str(),
-                        message: format!("search failed: {e}"),
-                        retryable: invariant_hint.is_none(),
-                        hint: invariant_hint,
-                    }
-                })?,
+                .map_err(|e| lexical_search_cli_error(&e, format!("search failed: {e}")))?,
             SearchMode::Semantic => {
                 // The former `semantic` Cargo feature (and its `-baseline`
                 // refusal arm for the ONNX-era AVX2 hazard, cass#256) was retired
@@ -32092,8 +35509,8 @@ fn run_cli_search(
                 // frankensearch/native backend, so semantic availability is a
                 // runtime question (model/vector assets), not a compile-time one.
                 {
-                    let (hits, ann_stats) = client
-                    .search_semantic_with_tier(
+                    let outcome = client
+                    .search_semantic_with_metadata(
                         query,
                         filters.clone(),
                         search_limit,
@@ -32103,6 +35520,9 @@ fn run_cli_search(
                         semantic_execution_tier,
                     )
                     .map_err(|e| {
+                        if let Some(privacy) = privacy_search_cli_error(&e) {
+                            return privacy;
+                        }
                         let err_str = e.to_string();
                         if err_str.contains("HNSW index") {
                             CliError {
@@ -32142,6 +35562,7 @@ fn run_cli_search(
                             }
                         }
                     })?;
+                    mode_meta.semantic_coverage = outcome.coverage;
                     let ann_unavailable_reason = if approximate {
                         client.ann_unavailability_reason().map_err(|e| CliError {
                             code: 9,
@@ -32157,17 +35578,18 @@ fn run_cli_search(
                         None
                     };
                     crate::search::query::SearchResult {
-                        hits,
+                        hits: outcome.hits,
                         wildcard_fallback: false,
                         cache_stats: crate::search::query::CacheStats::default(),
                         suggestions: Vec::new(),
-                        ann_stats,
+                        ann_stats: outcome.ann_stats,
                         ann_unavailable_reason,
+                        title_search: outcome.titles,
                         total_count: None,
                     }
                 }
             }
-            SearchMode::Hybrid => match client.search_hybrid(
+            SearchMode::Hybrid => match client.search_hybrid_with_coverage(
                 query,
                 query,
                 filters.clone(),
@@ -32177,8 +35599,14 @@ fn run_cli_search(
                 field_mask,
                 approximate,
             ) {
-                Ok(result) => result,
+                Ok((result, coverage)) => {
+                    mode_meta.semantic_coverage = coverage;
+                    result
+                }
                 Err(e) => {
+                    if let Some(privacy) = privacy_search_cli_error(&e) {
+                        return Err(privacy);
+                    }
                     let err_str = e.to_string();
                     if hybrid_fail_open
                         && (err_str.contains("unavailable") || err_str.contains("no embedder"))
@@ -32195,16 +35623,12 @@ fn run_cli_search(
                             field_mask,
                         )
                         .map_err(|fallback_err| {
-                            let invariant_hint = lexical_engine_invariant_hint(&fallback_err);
-                            CliError {
-                                code: 9,
-                                kind: CliErrorKind::Search.kind_str(),
-                                message: format!(
+                            lexical_search_cli_error(
+                                &fallback_err,
+                                format!(
                                     "hybrid search failed ({e}); lexical fallback failed: {fallback_err}"
                                 ),
-                                retryable: invariant_hint.is_none(),
-                                hint: invariant_hint,
-                            }
+                            )
                         })?
                     } else if err_str.contains("unavailable") || err_str.contains("no embedder") {
                         return Err(CliError {
@@ -32319,6 +35743,8 @@ fn run_cli_search(
             }
             #[cfg(not(unix))]
             {
+                // Only the Unix daemon reranks with the search's embedder.
+                let _ = daemon_embedder_id_for_rerank;
                 local_reranker
             }
         } else {
@@ -32378,6 +35804,7 @@ fn run_cli_search(
                             suggestions: result.suggestions,
                             ann_stats: result.ann_stats,
                             ann_unavailable_reason: result.ann_unavailable_reason,
+                            title_search: result.title_search,
                             total_count: result.total_count,
                         }
                     }
@@ -32452,6 +35879,7 @@ fn run_cli_search(
                 suggestions: result.suggestions.clone(),
                 ann_stats: result.ann_stats.clone(),
                 ann_unavailable_reason: result.ann_unavailable_reason,
+                title_search: result.title_search.clone(),
                 total_count: result.total_count,
             };
             let has_more = total > offset_val + display.hits.len();
@@ -32479,6 +35907,7 @@ fn run_cli_search(
                 suggestions: result.suggestions.clone(),
                 ann_stats: result.ann_stats.clone(),
                 ann_unavailable_reason: result.ann_unavailable_reason,
+                title_search: result.title_search.clone(),
                 total_count: result.total_count,
             };
             (Aggregations::default(), display, total, has_more, false)
@@ -32507,6 +35936,7 @@ fn run_cli_search(
                 suggestions: result.suggestions,
                 ann_stats: result.ann_stats,
                 ann_unavailable_reason: result.ann_unavailable_reason,
+                title_search: result.title_search,
                 total_count: result.total_count,
             };
             (
@@ -32625,11 +36055,22 @@ fn run_cli_search(
     // spawning background index runs as a side effect of this warning.
     let human_freshness =
         if effective_robot.is_none() && state_meta.is_none() && state_meta_budget_available {
-            state_index_freshness(&state_meta_json_for_strict_read(
-                &data_dir,
-                &db_path,
-                DEFAULT_STALE_THRESHOLD_SECS,
-            ))
+            let worker_data_dir = data_dir.clone();
+            let worker_db_path = db_path.clone();
+            let probe = move || {
+                Ok(state_index_freshness(&state_meta_json_for_strict_read(
+                    &worker_data_dir,
+                    &worker_db_path,
+                    DEFAULT_STALE_THRESHOLD_SECS,
+                )))
+            };
+            if let Some(budget) = search_budget.as_ref() {
+                run_read_only_search_worker(budget.remaining_ms(), probe)?.ok_or_else(|| {
+                    search_timeout_error(budget.total_ms(), "during search freshness")
+                })?
+            } else {
+                probe()?
+            }
         } else {
             None
         };
@@ -32728,8 +36169,11 @@ fn run_cli_search(
     };
 
     // uojcg.7.1: explain an empty search filtered to one workspace. The probes
-    // run only on that empty path, inside the remaining robot budget.
+    // run only on that empty path, inside the remaining robot budget. An empty
+    // page past the last match (`--offset` beyond the total) is not an empty
+    // search, so the total must be zero too.
     let zero_result_diagnosis = if display_result.hits.is_empty()
+        && total_matches == 0
         && filters.workspaces.len() == 1
         && !skipped_sections.iter().any(|section| section == "search")
     {
@@ -32764,6 +36208,9 @@ fn run_cli_search(
     // Bead v6vuz: captured before the output chain because `warning` and
     // `effective_robot` are conditionally moved into the robot branch below.
     let is_human_search = effective_robot.is_none();
+    let human_semantic_coverage = is_human_search
+        .then(|| mode_meta.semantic_coverage.clone())
+        .flatten();
     let has_readiness_warning = warning.is_some();
     // i6tyy: keep the human copy before `warning` is moved into the robot
     // envelope below.
@@ -32772,6 +36219,16 @@ fn run_cli_search(
     } else {
         None
     };
+
+    if is_human_search
+        && let Some(budget) = search_budget.as_ref()
+        && budget.is_exhausted()
+    {
+        return Err(search_timeout_error(
+            budget.total_ms(),
+            "before search output",
+        ));
+    }
 
     if let Some(format) = effective_robot {
         let expanded_trust_fields = expand_field_presets(&fields);
@@ -32990,6 +36447,20 @@ fn run_cli_search(
     if is_human_search && let Some(reason) = display_result.ann_unavailable_reason {
         eprintln!("{}", ann_fallback_human_warning(reason));
     }
+    if let Some(coverage) = human_semantic_coverage {
+        eprintln!(
+            "Semantic coverage: {}; published mutation {}, current mutation {}; {} stale candidates excluded{}.",
+            coverage.status,
+            coverage.published_mutation_seq,
+            coverage.current_mutation_seq,
+            coverage.excluded_candidates,
+            if coverage.candidate_window_limited {
+                "; candidate refill limit reached"
+            } else {
+                ""
+            },
+        );
+    }
 
     Ok(())
 }
@@ -33025,6 +36496,11 @@ fn maybe_test_pack_plan_delay() {
 }
 
 fn maybe_test_pack_render_delay() {
+    // Let a subprocess test invalidate privacy after search and planning,
+    // without relying on a guessed archive-open duration.
+    if let Ok(path) = dotenvy::var("CASS_TEST_PACK_RENDER_READY_FILE") {
+        let _ = std::fs::write(path, b"ready\n");
+    }
     maybe_test_pack_worker_delay("CASS_TEST_PACK_RENDER_SLOW_MS");
 }
 
@@ -33196,14 +36672,15 @@ fn run_cli_pack(
     interpretation: &InvocationInterpretation,
 ) -> CliResult<()> {
     use crate::search::pack_planner::{
-        PackLexicalReadiness, PackPlanRequest, PackPlannerLimits, PackReadinessSnapshot,
-        PackRenderFormat, PackRenderRequest, PackSemanticReadiness, budget_fallback_answer_pack,
-        pack_candidate_fetch_limit, plan_answer_pack,
+        PackEvidenceRole, PackLexicalReadiness, PackPlanRequest, PackPlannerLimits,
+        PackReadinessSnapshot, PackRenderFormat, PackRenderRequest, PackSemanticReadiness,
+        budget_fallback_answer_pack, pack_candidate_fetch_limit, plan_answer_pack,
     };
-    use crate::search::query::{FieldMask, SearchFilters};
+    use crate::search::query::{FieldMask, SearchFilters, SearchMode, SemanticTierMode};
     use crate::sources::provenance::SourceFilter;
 
     let start_time = Instant::now();
+    let normalized_agents = normalize_agent_filters(agents)?;
     let query = query.trim();
     if query.is_empty() {
         return Err(CliError {
@@ -33219,8 +36696,9 @@ fn run_cli_pack(
     }
     let render_format = resolve_pack_render_format(robot_format, display_format)?;
     let structured_pack = !matches!(render_format, PackRenderFormat::Markdown);
+    let bounded_pack = structured_pack || timeout_ms.is_some();
     let pack_budget = crate::robot_budget_envelope::RobotBudget::with_start(
-        if structured_pack || timeout_ms.is_some() {
+        if bounded_pack {
             pack_budget_ms(timeout_ms)
         } else {
             u64::MAX
@@ -33266,15 +36744,15 @@ fn run_cli_pack(
         tracing::debug!(?outcome, "pack: auto-refresh evaluated");
     }
 
-    let mut filters = SearchFilters::default();
-    if !agents.is_empty() {
-        filters.agents = HashSet::from_iter(agents.iter().cloned());
-    }
+    let mut filters = SearchFilters {
+        agents: normalized_agents.into_iter().collect(),
+        created_from: time_filter.since,
+        created_to: time_filter.until,
+        ..Default::default()
+    };
     if !workspaces.is_empty() {
         filters.workspaces = HashSet::from_iter(workspaces.iter().cloned());
     }
-    filters.created_from = time_filter.since;
-    filters.created_to = time_filter.until;
     if let Some(ref source_str) = source {
         filters.source_filter = SourceFilter::parse(source_str);
     }
@@ -33288,19 +36766,10 @@ fn run_cli_pack(
 
     let requested_mode = mode.unwrap_or_default();
     let mut mode_meta = SearchModeMeta::new(requested_mode, mode.is_none());
-    if matches!(requested_mode, crate::search::query::SearchMode::Semantic) {
-        return Err(CliError {
-            code: 15,
-            kind: CliErrorKind::SemanticUnavailable.kind_str(),
-            message: "cass pack cannot currently run semantic-only evidence selection".to_string(),
-            hint: Some("Use --mode lexical or the default hybrid-preferred mode, which fails open to lexical evidence.".to_string()),
-            retryable: true,
-        });
-    }
-    if matches!(requested_mode, crate::search::query::SearchMode::Hybrid) {
-        mode_meta
-            .fall_back_to_lexical("pack semantic enrichment unavailable; using lexical evidence");
-    }
+    // Asset admission alone is not semantic evidence. Empty scopes and workers
+    // that exceed the budget must never claim a completed semantic join.
+    mode_meta.semantic_work_completed = false;
+    let strict_semantic = matches!(requested_mode, SearchMode::Semantic);
 
     if cass_not_initialized(
         db_path.exists(),
@@ -33319,10 +36788,40 @@ fn run_cli_pack(
         });
     }
 
+    // Keep the privacy admission alive through planning, source verification,
+    // and rendering. Search's own fence cannot cover those later stages. An
+    // explicit semantic request deliberately does not open lexical assets.
+    let privacy_error = |error: anyhow::Error| {
+        privacy_search_cli_error(&error).unwrap_or_else(|| CliError {
+            code: 9,
+            kind: CliErrorKind::Search.kind_str(),
+            message: format!("failed to validate pack privacy: {error}"),
+            hint: None,
+            retryable: false,
+        })
+    };
+    let database_privacy =
+        crate::search::privacy::PrivacySnapshot::for_database(&db_path).map_err(privacy_error)?;
+    let lexical_privacy = if strict_semantic {
+        None
+    } else {
+        Some(
+            crate::search::privacy::PrivacySnapshot::for_index(&index_path)
+                .map_err(privacy_error)?,
+        )
+    };
+    let validate_pack_privacy = || -> CliResult<()> {
+        database_privacy.validate().map_err(privacy_error)?;
+        if let Some(snapshot) = &lexical_privacy {
+            snapshot.validate().map_err(privacy_error)?;
+        }
+        Ok(())
+    };
+
     if let Some(ref sessions_from_arg) = sessions_from {
         match read_session_paths_bounded(
             sessions_from_arg,
-            structured_pack.then(|| pack_budget.remaining_ms()),
+            bounded_pack.then(|| pack_budget.remaining_ms()),
         )? {
             BoundedSessionPaths::Complete(session_paths) => {
                 session_scope_empty = session_paths.is_empty();
@@ -33337,7 +36836,7 @@ fn run_cli_pack(
 
     // 2l1b0.68: pack runs a search and echoes what it ran in `_meta.effective`
     // like `search --robot-meta`, without the search-only daemon policy.
-    let effective = search_effective_interpretation(
+    let mut effective = search_effective_interpretation(
         "pack",
         query,
         &db_path,
@@ -33353,7 +36852,7 @@ fn run_cli_pack(
         None,
     );
 
-    let setup = if structured_pack && !hard_deadline_reached {
+    let setup = if bounded_pack && !hard_deadline_reached {
         let worker_data_dir = data_dir.clone();
         let worker_db_path = db_path.clone();
         let worker_index_path = index_path.clone();
@@ -33362,14 +36861,14 @@ fn run_cli_pack(
                 &worker_data_dir,
                 &worker_db_path,
                 &worker_index_path,
-                Some(crate::search::query::SearchMode::Lexical),
+                Some(requested_mode),
                 timeout_ms,
                 start_time,
                 true,
                 true,
             )
             .map_err(|mut error| {
-                if error.kind == "maintenance-required" {
+                if structured_pack && error.kind == "maintenance-required" {
                     error.hint = Some(format!(
                         "Run `cass --db {} index --full --json --data-dir {}` in a mutating workflow, then retry this pack. Structured pack output does not repair archive assets.",
                         shell_quote_arg(&worker_db_path.display().to_string()),
@@ -33379,14 +36878,14 @@ fn run_cli_pack(
                 error
             })
         })?
-    } else if structured_pack {
+    } else if bounded_pack {
         None
     } else {
         Some(open_cli_search_setup(
             &data_dir,
             &db_path,
             &index_path,
-            Some(crate::search::query::SearchMode::Lexical),
+            Some(requested_mode),
             timeout_ms,
             start_time,
             true,
@@ -33419,21 +36918,99 @@ fn run_cli_pack(
         );
     }
 
-    let timeout_duration = timeout_ms.map(Duration::from_millis);
-    if !structured_pack
-        && let Some(timeout) = timeout_duration
-        && start_time.elapsed() >= timeout
+    if (!structured_pack || strict_semantic)
+        && bounded_pack
+        && (hard_deadline_reached || pack_budget.is_exhausted())
     {
-        return Err(CliError {
-            code: 10,
-            kind: CliErrorKind::Timeout.kind_str(),
-            message: format!(
-                "Operation timed out after {}ms (before pack search started)",
-                timeout.as_millis()
-            ),
-            hint: Some("Increase --timeout value or simplify query".to_string()),
-            retryable: true,
-        });
+        return Err(search_timeout_error(
+            pack_budget.total_ms(),
+            "during pack setup",
+        ));
+    }
+
+    let lexical_admitted = client.is_some() && !strict_semantic;
+    if !session_scope_empty
+        && matches!(
+            mode_meta.realized,
+            SearchMode::Semantic | SearchMode::Hybrid
+        )
+    {
+        let setup_snapshot = bounded_pack.then(|| BudgetSnapshot::capture(&pack_budget));
+        match semantic_budget_action(&mode_meta, setup_snapshot) {
+            SemanticBudgetAction::StrictSemanticTimeout => {
+                return Err(strict_semantic_budget_error(
+                    &mode_meta,
+                    setup_snapshot,
+                    SemanticBudgetCheckpoint::BeforeSetup,
+                ));
+            }
+            SemanticBudgetAction::HybridLexicalFallback => {
+                skipped_sections.push("semantic_refinement".to_string());
+                mode_meta.fall_back_to_lexical(semantic_budget_fallback_reason(
+                    SemanticBudgetCheckpoint::BeforeSetup,
+                ));
+            }
+            SemanticBudgetAction::Execute => {
+                if let Some(client) = &client {
+                    let worker_client = std::sync::Arc::clone(client);
+                    let worker_data_dir = data_dir.clone();
+                    let worker_db_path = db_path.clone();
+                    let worker_mode = mode_meta.clone();
+                    let configure = move || {
+                        configure_bounded_search_semantics(
+                            worker_client,
+                            worker_data_dir,
+                            worker_db_path,
+                            worker_mode,
+                            SemanticSearchOptions::default(),
+                            true,
+                        )
+                    };
+                    let configured = if bounded_pack {
+                        run_read_only_search_worker(pack_budget.remaining_ms(), configure)
+                    } else {
+                        configure().map(Some)
+                    };
+                    // Semantic loaders may describe an invalidated privacy
+                    // fence as unavailable context. Preserve the authoritative
+                    // typed refusal before considering that fallback or error.
+                    validate_pack_privacy()?;
+                    if let Some((configured_mode, _)) = configured? {
+                        mode_meta = configured_mode;
+                    } else {
+                        if strict_semantic {
+                            return Err(search_timeout_error(
+                                pack_budget.total_ms(),
+                                "during pack semantic setup",
+                            ));
+                        }
+                        hard_deadline_reached = true;
+                        skipped_sections.push("semantic_setup".to_string());
+                        mode_meta.fall_back_to_lexical(
+                            "semantic refinement skipped because semantic setup exceeded the robot search budget",
+                        );
+                    }
+                }
+            }
+        }
+
+        let search_snapshot = bounded_pack.then(|| BudgetSnapshot::capture(&pack_budget));
+        match semantic_budget_action(&mode_meta, search_snapshot) {
+            SemanticBudgetAction::StrictSemanticTimeout => {
+                return Err(strict_semantic_budget_error(
+                    &mode_meta,
+                    search_snapshot,
+                    SemanticBudgetCheckpoint::BeforeSearch,
+                ));
+            }
+            SemanticBudgetAction::HybridLexicalFallback => {
+                skipped_sections.push("semantic_refinement".to_string());
+                mode_meta.fall_back_to_lexical(semantic_budget_fallback_reason(
+                    SemanticBudgetCheckpoint::BeforeSearch,
+                ));
+            }
+            SemanticBudgetAction::Execute => {}
+        }
     }
 
     let candidate_limit = if limit == 0 {
@@ -33442,9 +37019,16 @@ fn run_cli_pack(
         limit
     };
     let search_sparse_threshold = sparse_threshold_for_visible_limit(3, candidate_limit, false);
+    let mut answer_context = Vec::new();
     let result = if session_scope_empty {
         empty_search_result()
-    } else if structured_pack && (hard_deadline_reached || pack_budget.is_exhausted()) {
+    } else if bounded_pack && (hard_deadline_reached || pack_budget.is_exhausted()) {
+        if !structured_pack || strict_semantic {
+            return Err(search_timeout_error(
+                pack_budget.total_ms(),
+                "before pack search",
+            ));
+        }
         hard_deadline_reached = true;
         if !skipped_sections.iter().any(|section| section == "search") {
             skipped_sections.push("search".to_string());
@@ -33453,51 +37037,75 @@ fn run_cli_pack(
     } else {
         let client = client.expect("completed pack setup provides a search client");
         let query = query.to_string();
+        let worker_mode = mode_meta.clone();
         let search_task = move || {
             maybe_test_pack_delay();
-            client
-                .search_with_fallback(
-                    &query,
-                    filters,
-                    candidate_limit,
-                    0,
-                    search_sparse_threshold,
-                    FieldMask::FULL,
-                )
-                .map_err(|error| {
-                    let invariant_hint = lexical_engine_invariant_hint(&error);
-                    CliError {
-                        code: 9,
-                        kind: CliErrorKind::Search.kind_str(),
-                        message: format!("pack search failed: {error}"),
-                        retryable: invariant_hint.is_none(),
-                        hint: invariant_hint.or_else(|| {
-                            Some(
-                                "Try `cass search <query> --robot --robot-meta` to inspect the search path."
-                                    .to_string(),
-                            )
-                        }),
+            let (result, completed_mode) = execute_search_operation(
+                std::sync::Arc::clone(&client),
+                query,
+                filters.clone(),
+                candidate_limit,
+                0,
+                search_sparse_threshold,
+                FieldMask::FULL,
+                false,
+                SemanticTierMode::Single,
+                worker_mode,
+            )?;
+            // A quoted question can match even when its actual reply does not.
+            // Read bounded canonical neighbors under the same search deadline;
+            // the planner admits them only as a qualifying decision reply.
+            let (context, context_unavailable) =
+                match client.pack_answer_context(&result.hits, &filters) {
+                    Ok(context) => (context, false),
+                    Err(error) => {
+                        if let Some(privacy) = privacy_search_cli_error(&error) {
+                            return Err(privacy);
+                        }
+                        // Lexical stored content can remain usable when the
+                        // optional canonical context reader is unavailable.
+                        tracing::warn!(
+                            error = %error,
+                            "answer-pack context unavailable; retaining ranked search evidence"
+                        );
+                        (Vec::new(), true)
                     }
-                })
+                };
+            Ok((result, completed_mode, context, context_unavailable))
         };
-        if structured_pack {
-            match run_read_only_search_worker(pack_budget.remaining_ms(), search_task)? {
-                Some(result) => result,
-                None => {
-                    hard_deadline_reached = true;
-                    skipped_sections.push("search".to_string());
-                    empty_search_result()
-                }
-            }
+        let completed = if bounded_pack {
+            run_read_only_search_worker(pack_budget.remaining_ms(), search_task)?
         } else {
-            search_task()?
+            Some(search_task()?)
+        };
+        if let Some((result, mut completed_mode, context, context_unavailable)) = completed {
+            completed_mode.semantic_work_completed = matches!(
+                completed_mode.realized,
+                SearchMode::Semantic | SearchMode::Hybrid
+            );
+            mode_meta = completed_mode;
+            answer_context = context;
+            if context_unavailable {
+                effective["answer_context"] = serde_json::json!("unavailable");
+            }
+            result
+        } else {
+            if !structured_pack || strict_semantic {
+                return Err(search_timeout_error(
+                    pack_budget.total_ms(),
+                    "during pack search",
+                ));
+            }
+            hard_deadline_reached = true;
+            skipped_sections.push("search".to_string());
+            empty_search_result()
         }
     };
 
     let query_term_count = pack_query_term_count(query);
     let query_phrase_count = pack_query_phrase_count(query);
     let source_explicitly_requested = source.is_some() || sessions_from.is_some();
-    let candidates = result
+    let mut candidates = result
         .hits
         .iter()
         .enumerate()
@@ -33507,11 +37115,63 @@ fn run_cli_pack(
                 query_term_count,
                 query_phrase_count,
             );
-            candidate.hybrid_rank = Some(index + 1);
+            match mode_meta.realized {
+                SearchMode::Lexical => {
+                    // Retain the existing lexical pack's reciprocal-rank
+                    // signal as well as its raw lexical score.
+                    candidate.hybrid_rank = Some(index + 1);
+                }
+                SearchMode::Semantic => {
+                    candidate.semantic_score = candidate.lexical_score.take();
+                }
+                SearchMode::Hybrid => {
+                    // A hybrid hit carries a fused score, not either leg's
+                    // raw score. Preserve its combined rank as the signal.
+                    candidate.lexical_score = None;
+                    candidate.hybrid_rank = Some(index + 1);
+                }
+            }
             candidate.source_explicitly_requested = source_explicitly_requested;
             candidate
         })
         .collect::<Vec<_>>();
+
+    // Canonical context has its own small hard bound and never displaces an
+    // engine-ranked retrieval slot. Its match type prevents ordinary ranking
+    // from treating an unqueried neighbor as an independent search match.
+    for (hit, stored_role) in answer_context {
+        let stored_role = stored_role.trim().to_ascii_lowercase();
+        if matches!(stored_role.as_str(), "system" | "developer") {
+            continue;
+        }
+        let mut candidate = crate::search::pack_planner::PackCandidate::from_search_hit(
+            &hit,
+            query_term_count,
+            query_phrase_count,
+        );
+        candidate.lexical_score = None;
+        candidate.semantic_score = None;
+        candidate.hybrid_rank = None;
+        candidate.match_type = "answer_context".to_string();
+        candidate.source_explicitly_requested = source_explicitly_requested;
+        // A stored assistant role does not itself prove a conclusion. Preserve
+        // that uncertainty while excluding actual tool payloads from decisions.
+        candidate.role = match stored_role.as_str() {
+            "tool" | "tool_result" | "tool-result" => PackEvidenceRole::ToolResult,
+            "tool_call" | "tool-call" => PackEvidenceRole::ToolCallArgument,
+            _ => PackEvidenceRole::Unknown,
+        };
+        if let Some(existing) = candidates
+            .iter_mut()
+            .find(|existing| existing.candidate_id == candidate.candidate_id)
+        {
+            if candidate.role != PackEvidenceRole::Unknown {
+                existing.role = candidate.role;
+            }
+            continue;
+        }
+        candidates.push(candidate);
+    }
 
     let generated_at_ms = Utc::now().timestamp_millis();
     let realized_explain_selection = if explain_selection && !pack_budget.is_healthy() {
@@ -33530,7 +37190,7 @@ fn run_cli_pack(
         include_skill_content,
     };
     let candidate_count = plan_request.candidates.len();
-    let mut plan = if structured_pack {
+    let mut plan = if bounded_pack {
         if pack_budget.is_exhausted() {
             hard_deadline_reached = true;
             skipped_sections.push("pack_planning".to_string());
@@ -33585,6 +37245,15 @@ fn run_cli_pack(
         );
         plan
     };
+    if (!structured_pack || strict_semantic)
+        && bounded_pack
+        && (hard_deadline_reached || pack_budget.is_exhausted())
+    {
+        return Err(search_timeout_error(
+            pack_budget.total_ms(),
+            "during pack planning",
+        ));
+    }
     if skipped_sections
         .iter()
         .any(|section| section == "pack_planning")
@@ -33675,15 +37344,23 @@ fn run_cli_pack(
             index_generation: search_self_heal
                 .indexed_docs
                 .map(|count| format!("indexed_docs:{count}")),
-            lexical_readiness: if rebuild_active {
+            lexical_readiness: if !lexical_admitted {
+                PackLexicalReadiness::Unknown
+            } else if rebuild_active {
                 PackLexicalReadiness::Rebuilding
             } else {
                 PackLexicalReadiness::Ready
             },
-            semantic_readiness: if mode_meta.fell_back_to_lexical() {
+            semantic_readiness: if mode_meta.semantic_refinement() {
+                PackSemanticReadiness::Joined
+            } else if mode_meta.fell_back_to_lexical() {
                 PackSemanticReadiness::FallbackLexical
-            } else {
+            } else if matches!(requested_mode, SearchMode::Lexical) {
                 PackSemanticReadiness::Disabled
+            } else {
+                // No completed semantic work and no lexical fallback: an
+                // empty scope or expired worker is not unavailable evidence.
+                PackSemanticReadiness::NotReported
             },
             active_rebuild: rebuild_active,
             lock_state: rebuild_active.then(|| "index-run-lock-active".to_string()),
@@ -33693,7 +37370,7 @@ fn run_cli_pack(
         },
     };
 
-    if !structured_pack {
+    if !bounded_pack {
         let correlation = crate::search::trust_correlation::build_for_cwd();
         let rendered = render_cli_pack_with_output_budget(
             plan,
@@ -33703,6 +37380,7 @@ fn run_cli_pack(
             start_time,
             &correlation,
         )?;
+        validate_pack_privacy()?;
         return write_cli_pack_output(&rendered);
     }
 
@@ -33740,6 +37418,12 @@ fn run_cli_pack(
         budget_fallback_answer_pack(&limits, candidate_count).map_err(pack_invalid_limit_error)?;
 
     let render_result = if pack_budget.is_exhausted() {
+        if !structured_pack || strict_semantic {
+            return Err(search_timeout_error(
+                pack_budget.total_ms(),
+                "before pack rendering",
+            ));
+        }
         hard_deadline_reached = true;
         if !skipped_sections
             .iter()
@@ -33776,6 +37460,12 @@ fn run_cli_pack(
         match receiver.recv_timeout(Duration::from_millis(pack_budget.remaining_ms().max(1))) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !structured_pack || strict_semantic {
+                    return Err(search_timeout_error(
+                        pack_budget.total_ms(),
+                        "during pack rendering",
+                    ));
+                }
                 hard_deadline_reached = true;
                 if !skipped_sections
                     .iter()
@@ -33806,9 +37496,16 @@ fn run_cli_pack(
         }
     };
     let rendered = render_result?;
+    if (!structured_pack || strict_semantic) && pack_budget.is_exhausted() {
+        return Err(search_timeout_error(
+            pack_budget.total_ms(),
+            "before pack output",
+        ));
+    }
     if fields.is_some() && matches!(render_format, PackRenderFormat::Jsonl) {
         eprintln!("Warning: --fields is ignored for pack JSONL output.");
     }
+    validate_pack_privacy()?;
     write_cli_pack_output(&rendered)
 }
 
@@ -33852,7 +37549,19 @@ fn render_cli_pack_with_output_budget(
                     PackRenderFormat::CompactJson => RobotFormat::Compact,
                     _ => RobotFormat::Toon,
                 };
-                encode_structured_value(value, format)?
+                if matches!(request.format, PackRenderFormat::Json) {
+                    let pretty = encode_structured_value(value.clone(), format)?;
+                    // Keep the complete payload before spending the evidence
+                    // budget on indentation. Include the newline that the
+                    // final admission below adds to either JSON encoding.
+                    if pretty.chars().count().saturating_add(1).div_ceil(4) <= token_limit {
+                        pretty
+                    } else {
+                        encode_structured_value(value, RobotFormat::Compact)?
+                    }
+                } else {
+                    encode_structured_value(value, format)?
+                }
             }
             PackRenderFormat::Jsonl | PackRenderFormat::Markdown => {
                 render_answer_pack_with_correlation(&plan, &request, correlation)
@@ -34340,7 +38049,27 @@ mod pack_field_mask_tests {
             )
             .unwrap();
             assert_eq!(exact, output);
-            boundary.diagnostics.budget.max_output_tokens_with_overflow = tokens - 1;
+            let minimum_tokens = if matches!(format, PackRenderFormat::Json) {
+                let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+                let compact = format!("{}\n", serde_json::to_string(&value).unwrap());
+                let compact_tokens = compact.chars().count().div_ceil(4);
+                assert!(compact_tokens < tokens);
+                boundary.diagnostics.budget.max_output_tokens_with_overflow = compact_tokens;
+                let exact_compact = render_cli_pack_with_output_budget(
+                    boundary.clone(),
+                    request.clone(),
+                    None,
+                    false,
+                    Instant::now(),
+                    &correlation,
+                )
+                .unwrap();
+                assert_eq!(exact_compact, compact);
+                compact_tokens
+            } else {
+                tokens
+            };
+            boundary.diagnostics.budget.max_output_tokens_with_overflow = minimum_tokens - 1;
             let error = render_cli_pack_with_output_budget(
                 boundary,
                 request,
@@ -34353,6 +38082,82 @@ mod pack_field_mask_tests {
             assert_eq!(error.kind, "pack-budget-too-small");
             assert_eq!(error.code, 2);
             assert!(!error.retryable);
+        }
+    }
+
+    #[test]
+    fn pack_json_budget_preserves_evidence_before_indentation() {
+        use crate::search::pack_planner::{
+            PackCandidate, PackPlanRequest, PackRenderFormat, PackRenderRequest,
+        };
+        let hit = crate::search::query::SearchHit {
+            title: String::new(),
+            snippet: String::new(),
+            source_path: "/sessions/pack-budget.jsonl".to_string(),
+            content: "Useful quoted \"matrix\" evidence with Unicode 界😀 and a newline\n"
+                .to_string(),
+            content_hash: 7,
+            conversation_id: Some(42),
+            line_number: Some(3),
+            score: 1.0,
+            agent: "codex".to_string(),
+            workspace: "/project".to_string(),
+            workspace_original: None,
+            created_at: None,
+            match_type: crate::search::query::MatchType::Exact,
+            source_id: "local".to_string(),
+            origin_kind: "local".to_string(),
+            origin_host: None,
+        };
+        let candidate = PackCandidate::from_search_hit(&hit, 1, 0);
+        let plan = crate::search::pack_planner::plan_answer_pack(PackPlanRequest {
+            candidates: vec![candidate],
+            ..PackPlanRequest::default()
+        })
+        .unwrap();
+        assert_eq!(plan.evidence.len(), 1);
+        let mut request = PackRenderRequest {
+            format: PackRenderFormat::Json,
+            query_text: "matrix".to_string(),
+            ..PackRenderRequest::default()
+        };
+        request.budget.timed_out = true;
+        let correlation = crate::search::trust_correlation::CorrelationIndex::default();
+        let pretty = render_cli_pack_with_output_budget(
+            plan.clone(),
+            request.clone(),
+            None,
+            true,
+            Instant::now(),
+            &correlation,
+        )
+        .unwrap();
+        let expected: serde_json::Value = serde_json::from_str(&pretty).unwrap();
+        let compact = format!("{}\n", serde_json::to_string(&expected).unwrap());
+        let token_limit = compact.chars().count().div_ceil(4);
+        assert!(pretty.chars().count().div_ceil(4) > token_limit);
+        let mut bounded_plan = plan;
+        bounded_plan
+            .diagnostics
+            .budget
+            .max_output_tokens_with_overflow = token_limit;
+        for require_evidence in [false, true] {
+            let actual = render_cli_pack_with_output_budget(
+                bounded_plan.clone(),
+                request.clone(),
+                None,
+                require_evidence,
+                Instant::now(),
+                &correlation,
+            )
+            .unwrap();
+            assert_eq!(actual, compact);
+            let value: serde_json::Value = serde_json::from_str(&actual).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(value["evidence"][0]["excerpt"], hit.content);
+            assert_eq!(value["evidence"][0]["excerpt_truncated"], false);
+            assert_eq!(value["omitted"]["count"], 0);
+            assert_eq!(value["_meta"]["format"], "json");
         }
     }
 
@@ -35268,8 +39073,10 @@ struct SearchModeMeta {
     lexical_degrade_reason: Option<&'static str>,
     /// 2l1b0.68: why a sparse lexical result did not get the automatic
     /// wildcard retry (`index_over_automatic_limit`, `automatic_retry_disabled`,
-    /// `long_query_term`).
+    /// `long_query_term`), or kept its own hits because the retry ran out of
+    /// query fuel (`query_fuel_exhausted`, 7hvlg).
     wildcard_fallback_skipped: Option<&'static str>,
+    semantic_coverage: Option<crate::search::vector_index::SemanticCoverageSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35402,6 +39209,7 @@ impl SearchModeMeta {
             semantic_work_completed: true,
             lexical_degrade_reason: None,
             wildcard_fallback_skipped: None,
+            semantic_coverage: None,
         }
     }
 
@@ -35423,6 +39231,7 @@ impl SearchModeMeta {
         self.realized = crate::search::query::SearchMode::Lexical;
         self.fallback_tier = Some("lexical");
         self.fallback_reason = Some(reason.into());
+        self.semantic_coverage = None;
     }
 
     fn fell_back_to_lexical(&self) -> bool {
@@ -35662,7 +39471,13 @@ fn search_cursor_manifest_json(input: SearchCursorManifestInput<'_>) -> serde_js
         .and_then(|freshness| freshness.get("rebuilding"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let continuation_safe = input.next_cursor_present && !input.timed_out && !index_rebuilding;
+    let semantic_partial = input
+        .search_mode_meta
+        .semantic_coverage
+        .as_ref()
+        .is_some_and(|coverage| coverage.status == "partial" || coverage.candidate_window_limited);
+    let continuation_safe =
+        input.next_cursor_present && !input.timed_out && !index_rebuilding && !semantic_partial;
     let continuation_reason = if !input.has_more {
         "result window exhausted; no continuation cursor was emitted"
     } else if !input.next_cursor_present {
@@ -35671,6 +39486,8 @@ fn search_cursor_manifest_json(input: SearchCursorManifestInput<'_>) -> serde_js
         "partial timeout results are best-effort; rerun before continuing for deterministic pagination"
     } else if index_rebuilding {
         "lexical index is rebuilding; cursor is best-effort until the generation is stable"
+    } else if semantic_partial {
+        "semantic coverage is partial; subsequent pages may observe catch-up or canonical changes"
     } else if input.hits_clamped {
         "cursor offset advances by emitted hits after token-budget clamping"
     } else {
@@ -35705,7 +39522,7 @@ fn search_cursor_manifest_json(input: SearchCursorManifestInput<'_>) -> serde_js
         .map(|generation| generation.to_string());
     let reload_ms_total = input.cache_stats.reload_ms_total.min(u128::from(u64::MAX)) as u64;
 
-    serde_json::json!({
+    let mut manifest = serde_json::json!({
         "schema_version": 1,
         "has_more": input.has_more,
         "count_precision": count_precision,
@@ -35763,7 +39580,11 @@ fn search_cursor_manifest_json(input: SearchCursorManifestInput<'_>) -> serde_js
             "fallback_reason": input.search_mode_meta.fallback_reason.clone(),
             "semantic_refinement": input.search_mode_meta.semantic_refinement(),
         },
-    })
+    });
+    if let Some(coverage) = &input.search_mode_meta.semantic_coverage {
+        manifest["semantic_fallback"]["semantic_coverage"] = serde_json::json!(coverage);
+    }
+    manifest
 }
 
 /// Map the realized [`SearchMode`] to the trust [`RealizedMode`] vocabulary.
@@ -35949,6 +39770,122 @@ fn search_effective_interpretation(
     effective
 }
 
+/// Resolve user-facing agent names to the slugs stored in the archive.
+/// Validate against the connector registry, not this machine's installed agents,
+/// so a valid filter stays valid for remote archives and empty local datasets.
+fn normalize_agent_filters(agents: &[String]) -> CliResult<Vec<String>> {
+    if agents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut known = capabilities_connector_names();
+    // Timeline and imported legacy data use this identity for missing agents.
+    known.push("unknown".to_string());
+    known.sort_unstable();
+    known.dedup();
+
+    let mut resolved = Vec::with_capacity(agents.len());
+    for raw in agents {
+        let key = crate::sources::config::agent_name_key(raw);
+        let candidate = match key.as_str() {
+            "claude" => "claude_code",
+            "oh_my_pi" | "ohmypi" => "omp",
+            "open_claw" => "openclaw",
+            other => other,
+        };
+        let Some(agent) = known
+            .iter()
+            .find(|slug| slug.replace('-', "_") == candidate)
+        else {
+            let suggestion = known
+                .iter()
+                .map(|slug| (slug, strsim::levenshtein(candidate, slug)))
+                .filter(|(_, distance)| !candidate.is_empty() && *distance <= 3)
+                .min_by_key(|(_, distance)| *distance)
+                .map(|(slug, _)| format!("Did you mean '{slug}'? "))
+                .unwrap_or_default();
+            return Err(CliError {
+                code: 2,
+                kind: CliErrorKind::UnknownAgent.kind_str(),
+                message: format!("unknown agent filter {raw:?}"),
+                hint: Some(format!(
+                    "{suggestion}Known agents: {}. Run 'cass capabilities --json' to list connectors.",
+                    known.join(", ")
+                )),
+                retryable: false,
+            });
+        };
+        if !resolved.contains(agent) {
+            resolved.push(agent.clone());
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod agent_filter_tests {
+    use super::*;
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn agent_filter_aliases_resolve_to_archive_slugs() {
+        let filters = names(&[
+            " Claude-Code ",
+            "claude",
+            "Claude_Code",
+            "CODEX",
+            "pi-agent",
+            "Oh-My-Pi",
+            "ohmypi",
+            "open-claw",
+            "Open_Claw",
+            "UNKNOWN",
+        ]);
+        assert_eq!(
+            normalize_agent_filters(&filters).unwrap(),
+            names(&[
+                "claude_code",
+                "codex",
+                "pi_agent",
+                "omp",
+                "openclaw",
+                "unknown"
+            ])
+        );
+        assert!(normalize_agent_filters(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn agent_filter_every_advertised_connector_round_trips() {
+        for slug in capabilities_connector_names() {
+            let spellings = vec![slug.clone(), slug.to_ascii_uppercase().replace('_', "-")];
+            assert_eq!(normalize_agent_filters(&spellings).unwrap(), vec![slug]);
+        }
+    }
+
+    #[test]
+    fn agent_filter_unknown_values_fail_without_broadening_the_scope() {
+        for filters in [
+            names(&[""]),
+            names(&["  "]),
+            names(&["claud_code"]),
+            names(&["claude_code", "claud_code"]),
+            names(&["claud_code", "codex"]),
+            names(&["未登録"]),
+        ] {
+            let error = normalize_agent_filters(&filters).unwrap_err();
+            assert_eq!(error.code, 2);
+            assert_eq!(error.kind, CliErrorKind::UnknownAgent.kind_str());
+            assert!(!error.retryable);
+            assert!(error.hint.as_deref().unwrap().contains("Known agents:"));
+        }
+        let error = normalize_agent_filters(&names(&["claud_code"])).unwrap_err();
+        assert!(error.hint.as_deref().unwrap().contains("claude_code"));
+    }
+}
+
 /// Which input chose the canonical database path, for `_meta.effective`.
 fn effective_db_path_source(
     db_override: bool,
@@ -36015,6 +39952,17 @@ fn output_robot_results(
     zero_result_diagnosis: Option<&crate::search::zero_result_diagnosis::ZeroResultReport>,
 ) -> CliResult<()> {
     use std::io::{BufWriter, Write};
+    let coverage_on_diagnostics = matches!(format, RobotFormat::Sessions)
+        || (!include_meta && matches!(format, RobotFormat::Jsonl));
+    if coverage_on_diagnostics && let Some(coverage) = &search_mode_meta.semantic_coverage {
+        eprintln!("{}", serde_json::json!({"semantic_coverage": coverage}));
+    }
+    if coverage_on_diagnostics && let Some(titles) = &result.title_search {
+        eprintln!("{}", serde_json::json!({"title_search": titles}));
+    }
+    let include_meta = include_meta
+        || ((search_mode_meta.semantic_coverage.is_some() || result.title_search.is_some())
+            && !coverage_on_diagnostics);
 
     if matches!(format, RobotFormat::Sessions) {
         // Output unique session paths only, one per line.
@@ -36628,6 +40576,12 @@ fn output_robot_results(
                     "explanation_cards": explanation_cards_json.clone(),
                     "effective": effective.clone(),
                 });
+                if let Some(coverage) = &search_mode_meta.semantic_coverage {
+                    meta["semantic_coverage"] = serde_json::json!(coverage);
+                }
+                if let Some(titles) = &result.title_search {
+                    meta["title_search"] = serde_json::json!(titles);
+                }
                 if let Some(state) = state_meta
                     && let serde_json::Value::Object(ref mut m) = meta
                 {
@@ -36780,6 +40734,12 @@ fn output_robot_results(
                         "effective": effective.clone(),
                     }
                 });
+                if let Some(coverage) = &search_mode_meta.semantic_coverage {
+                    meta["_meta"]["semantic_coverage"] = serde_json::json!(coverage);
+                }
+                if let Some(titles) = &result.title_search {
+                    meta["_meta"]["title_search"] = serde_json::json!(titles);
+                }
                 if let Some(state) = state_meta
                     && let serde_json::Value::Object(ref mut outer) = meta
                     && let Some(serde_json::Value::Object(m)) = outer.get_mut("_meta")
@@ -36999,6 +40959,12 @@ fn output_robot_results(
                     "explanation_cards": explanation_cards_json.clone(),
                     "effective": effective.clone(),
                 });
+                if let Some(coverage) = &search_mode_meta.semantic_coverage {
+                    meta["semantic_coverage"] = serde_json::json!(coverage);
+                }
+                if let Some(titles) = &result.title_search {
+                    meta["title_search"] = serde_json::json!(titles);
+                }
                 if let Some(state) = state_meta
                     && let serde_json::Value::Object(ref mut m) = meta
                 {
@@ -37183,6 +41149,12 @@ fn output_robot_results(
                     "explanation_cards": explanation_cards_json.clone(),
                     "effective": effective.clone(),
                 });
+                if let Some(coverage) = &search_mode_meta.semantic_coverage {
+                    meta["semantic_coverage"] = serde_json::json!(coverage);
+                }
+                if let Some(titles) = &result.title_search {
+                    meta["title_search"] = serde_json::json!(titles);
+                }
                 if let Some(state) = state_meta
                     && let serde_json::Value::Object(ref mut m) = meta
                 {
@@ -37322,6 +41294,38 @@ fn source_filter_where_clause_with_columns(
             ),
         ),
     }
+}
+
+/// `stats --by-source` rows (source, conversations, messages), most
+/// conversations first, from each selected conversation's normalized source.
+/// Message counts come from one streaming pass over the messages index:
+/// joining messages into a GROUP BY by source ran for more than 15 minutes
+/// on a 9.7M-message archive.
+fn stats_source_rows(
+    conn: &crate::franken_sync::Connection,
+    conversation_sources: Vec<(i64, String)>,
+) -> Result<Vec<(String, i64, i64)>, crate::franken_sync::FrankenError> {
+    let mut rows: Vec<(String, i64, i64)> = Vec::new();
+    let mut row_of_source: HashMap<String, usize> = HashMap::new();
+    let mut row_of_conversation: HashMap<i64, usize> =
+        HashMap::with_capacity(conversation_sources.len());
+    for (conversation_id, source_id) in conversation_sources {
+        let row = *row_of_source.entry(source_id.clone()).or_insert_with(|| {
+            rows.push((source_id, 0, 0));
+            rows.len() - 1
+        });
+        rows[row].1 += 1;
+        row_of_conversation.insert(conversation_id, row);
+    }
+    if !rows.is_empty() {
+        for_each_message_conversation_id(conn, |conversation_id| {
+            if let Some(row) = row_of_conversation.get(&conversation_id) {
+                rows[*row].2 += 1;
+            }
+        })?;
+    }
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(rows)
 }
 
 fn stats_message_count_sql(source_join: &str, source_where: &str) -> String {
@@ -37670,23 +41674,17 @@ fn run_stats(
     let source_rows: Vec<(String, i64, i64)> = if by_source {
         let normalized_source_sql =
             normalized_source_identity_sql_expr(source_id_sql, origin_host_sql);
-        let source_sql = format!(
-            "SELECT {normalized_source_sql} as source_id, COUNT(DISTINCT c.id) as convs, COUNT(m.id) as msgs
-             FROM conversations c
-             {source_join}
-             LEFT JOIN messages m ON m.conversation_id = c.id
-             {source_where}
-             GROUP BY {normalized_source_sql}
-             ORDER BY convs DESC"
-        );
-        franken_query_map_collect_retry(&conn, &source_sql, &params, |r| {
-            Ok((
-                r.get_typed::<String>(0)?,
-                r.get_typed::<i64>(1)?,
-                r.get_typed::<i64>(2)?,
-            ))
-        })
-        .map_err(|e| CliError::unknown(format!("query: {e}")))?
+        let conversation_sources: Vec<(i64, String)> = franken_query_map_collect_retry(
+            &conn,
+            &format!(
+                "SELECT c.id, {normalized_source_sql} FROM conversations c{source_join}{source_where}"
+            ),
+            &params,
+            |r| Ok((r.get_typed::<i64>(0)?, r.get_typed::<String>(1)?)),
+        )
+        .map_err(|e| CliError::unknown(format!("query: {e}")))?;
+        stats_source_rows(&conn, conversation_sources)
+            .map_err(|e| CliError::unknown(format!("query: {e}")))?
     } else {
         Vec::new()
     };
@@ -38130,6 +42128,12 @@ fn run_dedup(
                 "messages_removed": 0,
                 "lexical_rebuilt": false,
                 "pairs": [],
+                "misattributed_mirror": {
+                    "conversations_removed": 0,
+                    "messages_removed": 0,
+                    "unmatched": 0,
+                    "rows": [],
+                },
                 "recommended_action": "No database found. Run 'cass index --full' first.",
             });
             return output_structured_value(payload, fmt);
@@ -38161,10 +42165,28 @@ fn run_dedup(
             retryable: false,
         })?;
 
+    let mirror_result = storage
+        .collapse_misattributed_mirror_rows(
+            &misattributed_mirror_containers(&storage, &data_dir),
+            !apply,
+        )
+        .map_err(|err| CliError {
+            code: 5,
+            kind: CliErrorKind::Storage.kind_str(),
+            message: format!("misattributed mirror cleanup failed: {err}"),
+            hint: Some(
+                "Re-run without --apply to inspect, or 'cass doctor check --json' for diagnosis."
+                    .to_string(),
+            ),
+            retryable: false,
+        })?;
+    let conversations_removed =
+        result.conversations_affected + mirror_result.conversations_affected;
+
     // On apply, rebuild the lexical FTS index so the dropped twins stop
     // surfacing in search. Only worth doing when something was removed.
     let mut lexical_rebuilt = false;
-    if apply && result.conversations_affected > 0 {
+    if apply && conversations_removed > 0 {
         match storage.rebuild_lexical_index_after_dedup() {
             Ok(()) => lexical_rebuilt = true,
             Err(err) => {
@@ -38180,7 +42202,7 @@ fn run_dedup(
     // not replay that work from the WAL. Dry runs and no-op applies wrote
     // nothing and must not checkpoint anything.
     if apply
-        && result.conversations_affected > 0
+        && conversations_removed > 0
         && let Err(err) =
             crate::indexer::close_storage_with_wal_checkpoint(storage, &db_path, "dedup")
     {
@@ -38192,26 +42214,36 @@ fn run_dedup(
         eprintln!("Warning: final WAL checkpoint after dedup did not complete: {err:#}");
     }
 
-    let recommended_action = if result.conversations_affected == 0 {
+    let messages_removed = result.messages_affected + mirror_result.messages_affected;
+    let mut recommended_action = if conversations_removed == 0 {
         "No pre-existing duplicate conversations found. Nothing to do.".to_string()
     } else if apply {
         if lexical_rebuilt {
             format!(
-                "Collapsed {} duplicate conversation(s) and rebuilt the in-DB FTS shadow. Run 'cass index --full' to also refresh the on-disk lexical search index.",
-                result.conversations_affected
+                "Collapsed {conversations_removed} duplicate conversation(s) and rebuilt the in-DB FTS shadow. Run 'cass index --full' to also refresh the on-disk lexical search index."
             )
         } else {
             format!(
-                "Collapsed {} duplicate conversation(s). Run 'cass index --full' to refresh the lexical index.",
-                result.conversations_affected
+                "Collapsed {conversations_removed} duplicate conversation(s). Run 'cass index --full' to refresh the lexical index."
             )
         }
     } else {
         format!(
-            "Found {} duplicate conversation(s) ({} message rows). Re-run with --apply to collapse them.",
-            result.conversations_affected, result.messages_affected
+            "Found {conversations_removed} duplicate conversation(s) ({messages_removed} message rows). Re-run with --apply to collapse them."
         )
     };
+    if mirror_result.unmatched > 0 {
+        recommended_action.push_str(&format!(
+            " {} conversation(s) from a remote mirror are archived under an agent that does not own that store and have no copy under the right agent, so they were kept; run 'cass index' to index them under the right agent, then dedup again.",
+            mirror_result.unmatched
+        ));
+    }
+    let misattributed_mirror = serde_json::json!({
+        "conversations_removed": mirror_result.conversations_affected,
+        "messages_removed": mirror_result.messages_affected,
+        "unmatched": mirror_result.unmatched,
+        "rows": mirror_result.rows,
+    });
 
     if let Some(fmt) = structured_format {
         let pairs: Vec<serde_json::Value> = result
@@ -38237,6 +42269,7 @@ fn run_dedup(
             "messages_removed": result.messages_affected,
             "lexical_rebuilt": lexical_rebuilt,
             "pairs": pairs,
+            "misattributed_mirror": misattributed_mirror,
             "recommended_action": recommended_action,
         });
         return output_structured_value(payload, fmt);
@@ -38255,32 +42288,81 @@ fn run_dedup(
         }
     );
     println!();
-    if result.conversations_affected == 0 {
+    if conversations_removed == 0 && mirror_result.unmatched == 0 {
         println!("No pre-existing duplicate conversations found.");
         return Ok(());
     }
-    println!(
-        "Duplicate conversation pairs (projects/<rel> twin vs bare canonical): {}",
-        result.conversations_affected
-    );
-    println!(
-        "Message rows in the dropped twins: {}",
-        result.messages_affected
-    );
-    println!();
-    for pair in result.pairs.iter().take(20) {
+    if result.conversations_affected > 0 {
         println!(
-            "  drop id={:<8} keep id={:<8} {}",
-            pair.drop_conversation_id, pair.keep_conversation_id, pair.source_path
+            "Duplicate conversation pairs (projects/<rel> twin vs bare canonical): {}",
+            result.conversations_affected
         );
+        println!(
+            "Message rows in the dropped twins: {}",
+            result.messages_affected
+        );
+        println!();
+        for pair in result.pairs.iter().take(20) {
+            println!(
+                "  drop id={:<8} keep id={:<8} {}",
+                pair.drop_conversation_id, pair.keep_conversation_id, pair.source_path
+            );
+        }
+        if result.pairs.len() > 20 {
+            println!("  ... and {} more", result.pairs.len() - 20);
+        }
+        println!();
     }
-    if result.pairs.len() > 20 {
-        println!("  ... and {} more", result.pairs.len() - 20);
+    if !mirror_result.rows.is_empty() {
+        println!(
+            "Remote mirror rows under an agent that does not own the store: {} duplicate(s) ({} message rows), {} without a copy under the right agent (kept)",
+            mirror_result.conversations_affected,
+            mirror_result.messages_affected,
+            mirror_result.unmatched
+        );
+        println!();
+        for row in mirror_result.rows.iter().take(20) {
+            let action = match row.owner_conversation_id {
+                Some(owner) => format!("drop (copy id={owner})"),
+                None => "keep (no copy)".to_string(),
+            };
+            println!(
+                "  id={:<8} {:<12} {:<22} {}",
+                row.conversation_id, row.agent, action, row.source_path
+            );
+        }
+        if mirror_result.rows.len() > 20 {
+            println!("  ... and {} more", mirror_result.rows.len() - 20);
+        }
+        println!();
     }
-    println!();
     println!("{recommended_action}");
 
     Ok(())
+}
+
+/// Remote mirror containers whose configured path names a known provider
+/// store, with the archive agent slugs that own it: the ownership rule the
+/// indexer applies to remote roots (mx520).
+fn misattributed_mirror_containers(
+    storage: &crate::storage::sqlite::FrankenStorage,
+    data_dir: &Path,
+) -> Vec<crate::storage::sqlite::MirrorContainerOwners> {
+    crate::indexer::build_scan_roots(Some(storage), data_dir)
+        .into_iter()
+        .filter(|root| root.origin.is_remote())
+        .filter_map(|root| {
+            let owners = crate::indexer::mirrored_root_owners(&root)?;
+            Some(crate::storage::sqlite::MirrorContainerOwners {
+                source_id: root.origin.source_id.clone(),
+                owner_agents: owners
+                    .iter()
+                    .map(|owner| public_connector_slug(owner).to_string())
+                    .collect(),
+                container: root.path,
+            })
+        })
+        .collect()
 }
 
 /// Count files (not bytes) recursively under a directory for the storage
@@ -38422,8 +42504,13 @@ fn run_diag(
 
     let platform = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
-    let quarantine_report =
-        quarantine.then(|| collect_diag_quarantine_report(&data_dir, &index_path));
+    let quarantine_report = quarantine.then(|| {
+        let mut report = collect_diag_quarantine_report(&data_dir, &index_path);
+        report.lexical_rebuild_quarantine = Some(
+            crate::search::lexical_quarantine_diagnostics::collect(&data_dir),
+        );
+        report
+    });
 
     let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
         if matches!(fmt, RobotFormat::Sessions) {
@@ -38509,6 +42596,11 @@ fn run_diag(
     if let Some(report) = quarantine_report.as_ref() {
         println!();
         println!("Quarantine:");
+        if let Some(rebuilds) = &report.lexical_rebuild_quarantine {
+            for line in rebuilds.human_lines() {
+                println!("  {line}");
+            }
+        }
         println!(
             "  Failed seed bundles: {}",
             report.summary.failed_seed_bundle_count
@@ -42728,6 +46820,32 @@ fn doctor_forensic_bundle_failed(reason: impl Into<String>) -> DoctorForensicBun
     }
 }
 
+/// Reference a captured bundle without copying its potentially archive-sized inventory.
+/// The owning report and the checksum-bound manifest retain the full artifact list;
+/// per-source/action receipts need only its identity, counts and safety outcome.
+fn doctor_forensic_bundle_receipt_ref(
+    bundle: &DoctorForensicBundleMetadata,
+) -> DoctorForensicBundleMetadata {
+    DoctorForensicBundleMetadata {
+        bundle_id: bundle.bundle_id.clone(),
+        path: bundle.path.clone(),
+        redacted_path: bundle.redacted_path.clone(),
+        manifest_path: bundle.manifest_path.clone(),
+        redacted_manifest_path: bundle.redacted_manifest_path.clone(),
+        checksum_blake3: bundle.checksum_blake3.clone(),
+        status: bundle.status.clone(),
+        created_at_ms: bundle.created_at_ms,
+        artifact_count: bundle.artifact_count,
+        copied_artifact_count: bundle.copied_artifact_count,
+        missing_artifact_count: bundle.missing_artifact_count,
+        failed_artifact_count: bundle.failed_artifact_count,
+        sidecar_complete: bundle.sidecar_complete,
+        redaction_status: bundle.redaction_status.clone(),
+        blocked_reason: bundle.blocked_reason.clone(),
+        artifacts: Vec::new(),
+    }
+}
+
 fn doctor_forensic_bundle_root(data_dir: &Path) -> PathBuf {
     data_dir.join("doctor").join("forensic-bundles")
 }
@@ -44159,6 +48277,11 @@ struct DoctorCoverageSummary {
     db_without_raw_mirror_count: usize,
     db_projection_only_count: usize,
     mirror_without_db_link_count: usize,
+    /// Unlinked verified manifests whose exact source bytes, at the same path
+    /// and source identity, are DB-linked through another manifest: a second
+    /// capture under a different provider slug (f3grf). Not counted in
+    /// `mirror_without_db_link_count`.
+    mirror_alias_of_linked_count: usize,
     missing_current_source_count: usize,
     sole_copy_candidate_count: usize,
     current_source_newer_than_archive_count: usize,
@@ -45149,8 +49272,12 @@ struct DoctorFullRebuildReadinessReport {
     floor_bytes: u64,
     db_bundle_bytes: u64,
     /// Live lexical bytes: what the current MANIFEST references plus the
-    /// index's own bookkeeping files. This is the figure the formula doubles.
+    /// index's own bookkeeping files.
     lexical_index_bytes: u64,
+    /// nw61n: the generation size the formula charges 9/4 of:
+    /// `lexical_index_bytes`, or `db_bundle_bytes` when no live generation
+    /// exists to size the rebuild by.
+    lexical_rebuild_basis_bytes: u64,
     /// #453: merge-retired segment files still under the lexical index. The
     /// engine's writer-open sweep reclaims them once they have been
     /// unreferenced by both MANIFEST slots for its grace period; a rebuild
@@ -45166,6 +49293,18 @@ struct DoctorFullRebuildReadinessReport {
     /// `index/.<name>.rebuild-staging/`. The next rebuild resumes into it or
     /// clears it first, so it is excluded from `required_bytes`.
     rebuild_staging_bytes: u64,
+    /// nw61n: failed-rebuild quarantine bundles under `index/` (GH #523
+    /// evidence a rebuild never rewrites), excluded from `required_bytes`;
+    /// `lexical_rebuild_quarantine` lists them with their retention verdicts.
+    quarantine_bytes: u64,
+    /// nw61n: the db growth allowance charged (`db_bundle_bytes / 16`).
+    db_growth_allowance_bytes: u64,
+    /// nw61n: whether the engine's one-time migration repair is still
+    /// pending (its `.fsqlite-migration-state` marker absent or incomplete).
+    /// Only then is the whole db bundle charged again, for the repair's
+    /// `.pre-migration-bak` copy (`migration_copy_bytes`).
+    migration_repair_pending: bool,
+    migration_copy_bytes: u64,
     /// Free bytes at the most constrained probe path (`None` when unknown).
     available_bytes: Option<u64>,
     /// `required_bytes - available_bytes` when blocked, else 0.
@@ -45276,15 +49415,36 @@ fn build_doctor_full_rebuild_readiness(
         ),
     };
     notes.push(format!(
-        "Requirement is {}: db bundle {} bytes, lexical index {} bytes, floor {} bytes.",
+        "Requirement is {}: lexical index {} bytes, db bundle {} bytes (growth allowance {} bytes{}), floor {} bytes.",
         crate::indexer::FULL_REBUILD_HEADROOM_FORMULA,
-        projection.db_bundle_bytes,
         projection.lexical_index_bytes,
+        projection.db_bundle_bytes,
+        projection.db_growth_allowance_bytes,
+        if projection.migration_repair_pending {
+            format!(
+                "; the engine's one-time migration repair is pending and keeps a copy of the whole bundle, so migration copy {} bytes",
+                projection.migration_copy_bytes
+            )
+        } else {
+            String::new()
+        },
         projection.floor_bytes
     ));
+    if projection.lexical_index_bytes == 0 && projection.lexical_rebuild_basis_bytes > 0 {
+        notes.push(format!(
+            "There is no live lexical generation to size the rebuild by, so it is sized as the db bundle ({} bytes).",
+            projection.lexical_rebuild_basis_bytes
+        ));
+    }
+    if projection.quarantine_bytes > 0 {
+        notes.push(format!(
+            "{} bytes of failed-rebuild quarantine bundles sit under index/ and are not charged; lexical_rebuild_quarantine lists them with their retention verdicts, and its next_safe_argv previews reclaiming them.",
+            projection.quarantine_bytes
+        ));
+    }
     if projection.retired_segment_bytes > 0 {
         notes.push(format!(
-            "The lexical figure counts only bytes the current MANIFEST references; {} merge-retired segment file(s) totalling {} bytes sit next to it and are not doubled. The engine unlinks them at the next `cass index` open once they have been unreferenced for its {}-second grace period (`cass index --gc` runs that sweep on its own).",
+            "The lexical figure counts only bytes the current MANIFEST references; {} merge-retired segment file(s) totalling {} bytes sit next to it and are not charged. The engine unlinks them at the next `cass index` open once they have been unreferenced for its {}-second grace period (`cass index --gc` runs that sweep on its own).",
             projection.retired_segment_files,
             projection.retired_segment_bytes,
             frankensearch::quill::DEFAULT_GARBAGE_GRACE.as_secs()
@@ -45292,7 +49452,7 @@ fn build_doctor_full_rebuild_readiness(
     }
     if projection.retained_backup_bytes > 0 {
         notes.push(format!(
-            "{} bytes of prior lexical generations are retained under index/.lexical-publish-backups/ and are not doubled either; a staged publish prunes them to the retention cap, and `cass doctor cleanup` reclaims them earlier.",
+            "{} bytes of prior lexical generations are retained under index/.lexical-publish-backups/ and are not charged either; a staged publish prunes them to the retention cap, and `cass doctor cleanup` reclaims them earlier.",
             projection.retained_backup_bytes
         ));
     }
@@ -45317,10 +49477,15 @@ fn build_doctor_full_rebuild_readiness(
         floor_bytes: projection.floor_bytes,
         db_bundle_bytes: projection.db_bundle_bytes,
         lexical_index_bytes: projection.lexical_index_bytes,
+        lexical_rebuild_basis_bytes: projection.lexical_rebuild_basis_bytes,
         retired_segment_bytes: projection.retired_segment_bytes,
         retired_segment_files: projection.retired_segment_files,
         retained_publish_backup_bytes: projection.retained_backup_bytes,
         rebuild_staging_bytes: projection.rebuild_staging_bytes,
+        quarantine_bytes: projection.quarantine_bytes,
+        db_growth_allowance_bytes: projection.db_growth_allowance_bytes,
+        migration_repair_pending: projection.migration_repair_pending,
+        migration_copy_bytes: projection.migration_copy_bytes,
         available_bytes,
         shortfall_bytes,
         probe_path,
@@ -45379,16 +49544,119 @@ fn doctor_config_exclusion_targets(
     ]
 }
 
+/// `path` with `/` separators, `.` and `..` dropped. A Windows prefix is kept
+/// (`C:`, `//server/share`; the verbatim forms render like the plain ones):
+/// this string is the data dir in the archive-normalize fingerprint and in
+/// the apply command doctor prints, and without the drive `C:\x` and `D:\x`
+/// were one identity and `--data-dir /x` named the current drive (dddwv).
 fn doctor_path_to_slash_string(path: &Path) -> String {
-    path.components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
-            std::path::Component::RootDir => Some("/".into()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-        .replace("//", "/")
+    use std::path::{Component, Prefix};
+
+    let mut rendered = String::new();
+    let mut needs_separator = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                        rendered.push(char::from(drive.to_ascii_uppercase()));
+                        rendered.push(':');
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        rendered.push_str("//");
+                        rendered.push_str(&server.to_string_lossy());
+                        rendered.push('/');
+                        rendered.push_str(&share.to_string_lossy());
+                    }
+                    Prefix::Verbatim(name) => {
+                        rendered.push_str("//?/");
+                        rendered.push_str(&name.to_string_lossy());
+                    }
+                    Prefix::DeviceNS(name) => {
+                        rendered.push_str("//./");
+                        rendered.push_str(&name.to_string_lossy());
+                    }
+                }
+                needs_separator = false;
+            }
+            Component::RootDir => {
+                rendered.push('/');
+                needs_separator = false;
+            }
+            Component::Normal(part) => {
+                if needs_separator {
+                    rendered.push('/');
+                }
+                rendered.push_str(&part.to_string_lossy());
+                needs_separator = true;
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    rendered
+}
+
+#[cfg(test)]
+mod doctor_path_slash_string_tests {
+    use super::{doctor_path_identity_for_fingerprint, doctor_path_to_slash_string};
+    use std::path::Path;
+
+    #[test]
+    fn rooted_and_relative_paths_render_with_single_slashes() {
+        assert_eq!(
+            doctor_path_to_slash_string(Path::new("/home/x/data")),
+            "/home/x/data"
+        );
+        assert_eq!(doctor_path_to_slash_string(Path::new("/")), "/");
+        assert_eq!(
+            doctor_path_to_slash_string(Path::new("database/candidate.db")),
+            "database/candidate.db"
+        );
+        assert_eq!(doctor_path_to_slash_string(Path::new("./a/../b")), "a/b");
+        assert_eq!(doctor_path_to_slash_string(Path::new("")), "");
+    }
+
+    /// The fingerprint identity is also the `--data-dir` of the apply command
+    /// doctor prints, so it has to name the same directory again.
+    #[test]
+    fn fingerprint_identity_names_the_same_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let identity = doctor_path_identity_for_fingerprint(temp.path());
+        assert_eq!(
+            std::fs::canonicalize(Path::new(&identity)).expect("identity resolves"),
+            std::fs::canonicalize(temp.path()).expect("temp dir resolves"),
+            "{identity}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_keep_their_drive_or_share() {
+        assert_eq!(
+            doctor_path_to_slash_string(Path::new(r"C:\Users\x\data")),
+            "C:/Users/x/data"
+        );
+        assert_eq!(
+            doctor_path_to_slash_string(Path::new(r"\\?\c:\Users\x\data")),
+            "C:/Users/x/data"
+        );
+        assert_ne!(
+            doctor_path_to_slash_string(Path::new(r"C:\x")),
+            doctor_path_to_slash_string(Path::new(r"D:\x"))
+        );
+        assert_eq!(
+            doctor_path_to_slash_string(Path::new(r"\\server\share\dir")),
+            "//server/share/dir"
+        );
+        assert_eq!(
+            doctor_path_to_slash_string(Path::new(r"\\?\UNC\server\share\dir")),
+            "//server/share/dir"
+        );
+        assert_eq!(
+            doctor_path_to_slash_string(Path::new(r"C:rel\x")),
+            "C:rel/x"
+        );
+    }
 }
 
 fn doctor_pattern_matches_relative_path(raw_pattern: &str, relative_path: &Path) -> bool {
@@ -45641,7 +49909,16 @@ fn doctor_scan_text_config_for_exclusion_mentions(
                 .file_name()
                 .map(|name| name.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
-            let target_path = doctor_path_to_slash_string(&target.path).to_ascii_lowercase();
+            // Without its Windows prefix: a config line that names the path
+            // with or without the drive still mentions it.
+            let target_path = doctor_path_to_slash_string(
+                &target
+                    .path
+                    .components()
+                    .filter(|component| !matches!(component, std::path::Component::Prefix(_)))
+                    .collect::<PathBuf>(),
+            )
+            .to_ascii_lowercase();
             let target_mentioned = target.tokens.iter().any(|token| lower.contains(token))
                 || (!target_basename.is_empty() && lower.contains(&target_basename))
                 || lower.contains(&target_path);
@@ -46443,10 +50720,11 @@ fn doctor_recommended_action_for_reports(
     if initialized_action.is_some() {
         return initialized_action;
     }
-    if operation_state.active_doctor_repair
-        || operation_state.active_index_maintenance
-        || operation_state.mutation_blocked_reason.is_some()
-    {
+    // Active index maintenance and another process's doctor repair both set
+    // `mutation_blocked_reason`. An active repair with no blocker is this
+    // `doctor --fix` run holding its own lock, whose `next_action` only says
+    // mutation is allowed; it must not mask the step after this run (zp0fp).
+    if operation_state.mutation_blocked_reason.is_some() {
         return Some(operation_state.next_action.clone());
     }
     if coverage_risk.recommended_action != "none" {
@@ -46456,6 +50734,50 @@ fn doctor_recommended_action_for_reports(
         .iter()
         .find(|check| check.status != "pass" && check.recommended_action != "none")
         .map(|check| check.recommended_action.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_recommended_action_defers_to_operation_state_only_when_mutation_is_blocked() {
+    let state = |blocked: Option<&str>| DoctorOperationStateReport {
+        schema_version: 1,
+        read_only_check_allowed: true,
+        mutating_doctor_allowed: blocked.is_none(),
+        active_index_maintenance: false,
+        active_rebuild: false,
+        active_watch: false,
+        active_doctor_repair: true,
+        owner_count: 1,
+        stale_owner_count: 0,
+        interrupted_state_count: 0,
+        mutation_blocked_reason: blocked.map(str::to_string),
+        owners: Vec::new(),
+        interrupted_states: Vec::new(),
+        next_action: "operation-state next action".to_string(),
+        notes: Vec::new(),
+    };
+    let risk = DoctorCoverageRiskSummary {
+        recommended_action: "coverage next step".to_string(),
+        ..DoctorCoverageRiskSummary::default()
+    };
+    // This `doctor --fix` run holds its own lock: the step after it wins.
+    assert_eq!(
+        doctor_recommended_action_for_reports(None, &state(None), &risk, &[]).as_deref(),
+        Some("coverage next step")
+    );
+    // Another doctor holds the lock: wait for it first.
+    assert_eq!(
+        doctor_recommended_action_for_reports(
+            None,
+            &state(Some(
+                "another cass doctor --fix owner holds the mutation lock"
+            )),
+            &risk,
+            &[],
+        )
+        .as_deref(),
+        Some("operation-state next action")
+    );
 }
 
 fn doctor_active_repair_report(operation_state: &DoctorOperationStateReport) -> serde_json::Value {
@@ -48401,6 +52723,25 @@ fn doctor_raw_mirror_storage_metadata(
     )
 }
 
+fn doctor_raw_mirror_compression_supported(
+    compression: &DoctorRawMirrorCompressionEnvelope,
+    storage_kind: &str,
+    source_size_bytes: Option<u64>,
+) -> bool {
+    if compression.algorithm.is_some() {
+        return false;
+    }
+    match (storage_kind, compression.state.as_str()) {
+        ("whole_blob_v1" | "fixed_chunks_v1", "none") => compression
+            .uncompressed_size_bytes
+            .is_none_or(|size| source_size_bytes == Some(size)),
+        ("fixed_chunks_v2", "per_chunk") => {
+            source_size_bytes.is_some() && compression.uncompressed_size_bytes == source_size_bytes
+        }
+        _ => false,
+    }
+}
+
 fn doctor_raw_mirror_none_state() -> String {
     "none".to_string()
 }
@@ -48428,7 +52769,7 @@ fn doctor_raw_mirror_layout_report() -> DoctorRawMirrorLayoutReport {
         source_identity_scope: "manifest metadata records provider, source_id, origin_kind, origin_host, original path hash, and db_links back to archive conversations/messages".to_string(),
         db_link_contract: "db_links entries identify archived conversations without embedding raw session content in manifests".to_string(),
         case_insensitive_collision_behavior: "no original path segment is used as a storage directory; path identity is hashed from exact bytes, so case-folding filesystems cannot collide user paths".to_string(),
-        migration_contract: "schema_version and raw-mirror/vN keep future layouts side-by-side; v1 manifests without content_storage remain whole-blob captures, while new large-source manifests declare fixed_chunks_v1 metadata".to_string(),
+        migration_contract: "schema_version and raw-mirror/vN keep future layouts side-by-side; whole_blob_v1 and fixed_chunks_v1 captures remain readable without rewriting, while new chunked captures declare fixed_chunks_v2 with explicit per-chunk encoding and decoded content identity".to_string(),
     }
 }
 
@@ -48510,13 +52851,13 @@ fn doctor_raw_mirror_policy_report() -> DoctorRawMirrorPolicyReport {
         compression_policy: DoctorRawMirrorCodecPolicyReport {
             default_state: "none",
             optional: true,
-            allowed_states: vec!["none", "compressed"],
+            allowed_states: vec!["none", "per_chunk"],
             required_metadata_fields: vec![
                 "state",
                 "algorithm",
                 "uncompressed_size_bytes",
             ],
-            raw_content_hash_scope: "blob_blake3 always names the stored bytes; compression metadata must preserve the uncompressed byte count for future verification",
+            raw_content_hash_scope: "blob_blake3 and blob_size_bytes always name stored bytes; fixed_chunks_v2 content_blake3 and content_size_bytes name decoded bytes, and full source verification hashes the reconstructed byte stream",
         },
         encryption_policy: DoctorRawMirrorEncryptionPolicyReport {
             default_state: "none",
@@ -48555,7 +52896,7 @@ fn doctor_raw_mirror_policy_report() -> DoctorRawMirrorPolicyReport {
             default_robot_json_includes_raw_content: false,
             public_artifact_contract: "Pages, HTML exports, robot logs, and default support bundles must not include raw mirror bytes, exact source paths, prompts, attachment payloads, or decrypted/encrypted evidence blobs".to_string(),
         },
-        compression_contract: "v1 stores plain bytes by default; large sources use fixed_chunks_v1 content-addressed chunking without compression, while future compression must be declared in the compression envelope and preserve uncompressed size/hash metadata".to_string(),
+        compression_contract: "whole blobs and chunk descriptors remain plain; new fixed_chunks_v2 captures reuse verified plain chunks or store zstd when smaller, with per_chunk metadata and at most 4 MiB decoded per chunk; readers verify stored and decoded identities and preserve legacy capture bytes".to_string(),
         encryption_contract: "v1 stores unencrypted local evidence by default; future encryption must be explicit in the encryption envelope and must not weaken manifest integrity checks".to_string(),
         support_bundle_redaction_contract: "support bundles use redacted_original_path and original_path_blake3; raw bytes are not exported unless an operator explicitly asks for evidence export".to_string(),
         missing_upstream_semantics: "missing upstream provider files are distinct from missing cass mirror evidence; a verified mirror blob is preserved archive evidence even if the original source path was pruned".to_string(),
@@ -49031,6 +53372,23 @@ fn doctor_verify_raw_mirror_manifest(
         }
     }
 
+    if !doctor_raw_mirror_compression_supported(
+        &manifest.compression,
+        &storage_kind,
+        manifest.source_size_bytes,
+    ) || manifest.encryption.state != "none"
+        || manifest.encryption.algorithm.is_some()
+        || manifest.encryption.key_id.is_some()
+        || manifest.encryption.envelope_version.is_some()
+    {
+        status = "invalid_manifest".to_string();
+        invalid_reason = Some(
+            "raw mirror compression or encryption envelope is unsupported or inconsistent"
+                .to_string(),
+        );
+        verified_stored_blobs.clear();
+    }
+
     let original_path_blake3 = doctor_raw_mirror_original_path_blake3(&manifest.original_path);
     if original_path_blake3 != manifest.original_path_blake3 {
         invalid_reason = Some("original_path_blake3 does not match original_path".to_string());
@@ -49119,7 +53477,7 @@ fn doctor_raw_mirror_size_warn_threshold_bytes() -> u64 {
 fn doctor_raw_mirror_size_warning(total_blob_bytes: u64, threshold_bytes: u64) -> Option<String> {
     (threshold_bytes > 0 && total_blob_bytes >= threshold_bytes).then(|| {
         format!(
-            "raw_mirror.size: verified raw-mirror blobs use {total_blob_bytes} bytes, at or above the warn threshold of {threshold_bytes} bytes; inspect `cass mirror prune --older-than 90d --json` and apply only after reviewing the plan"
+            "raw_mirror.size: verified raw-mirror blobs use {total_blob_bytes} bytes, at or above the warn threshold of {threshold_bytes} bytes; inspect `cass mirror prune --keep-latest 1 --json`, which retires superseded captures and keeps the newest capture of every source file, and apply only after reviewing the plan"
         )
     })
 }
@@ -49343,16 +53701,21 @@ fn doctor_raw_mirror_amplification_version_from_manifest_path(
     if manifest.manifest_blake3.as_deref() != Some(computed_manifest_blake3.as_str()) {
         return None;
     }
+    let (storage_kind, _, _) = doctor_raw_mirror_storage_metadata(&manifest);
+    if !doctor_raw_mirror_compression_supported(
+        &manifest.compression,
+        &storage_kind,
+        manifest.source_size_bytes,
+    ) || manifest.encryption.state != "none"
+        || manifest.encryption.algorithm.is_some()
+        || manifest.encryption.key_id.is_some()
+        || manifest.encryption.envelope_version.is_some()
+    {
+        return None;
+    }
     let mut stored_blobs = vec![(manifest.blob_blake3.clone(), manifest.blob_size_bytes)];
     let expected_content_blake3 = if let Some(storage) = manifest.content_storage.as_ref() {
-        if storage.get("kind").and_then(serde_json::Value::as_str) != Some("fixed_chunks_v1")
-            || storage
-                .get("content_hash_algorithm")
-                .and_then(serde_json::Value::as_str)
-                != Some(DOCTOR_RAW_MIRROR_HASH_ALGORITHM)
-        {
-            return None;
-        }
+        crate::raw_mirror::validate_content_storage_metadata(storage).ok()?;
         let content_blake3 = storage
             .get("content_blake3")
             .and_then(serde_json::Value::as_str)?;
@@ -49386,15 +53749,19 @@ fn doctor_raw_mirror_amplification_version_from_manifest_path(
             let chunk_blob_size_bytes = chunk
                 .get("blob_size_bytes")
                 .and_then(serde_json::Value::as_u64)?;
+            let chunk_content_size_bytes = chunk
+                .get("content_size_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(chunk_blob_size_bytes);
             let is_last = index + 1 == chunks.len();
             if chunk_blob_size_bytes == 0
-                || chunk_blob_size_bytes > declared_chunk_size_bytes
-                || (!is_last && chunk_blob_size_bytes != declared_chunk_size_bytes)
+                || chunk_content_size_bytes > declared_chunk_size_bytes
+                || (!is_last && chunk_content_size_bytes != declared_chunk_size_bytes)
             {
                 return None;
             }
             reconstructed_size_bytes =
-                reconstructed_size_bytes.checked_add(chunk_blob_size_bytes)?;
+                reconstructed_size_bytes.checked_add(chunk_content_size_bytes)?;
             if doctor_raw_mirror_blob_relative_path(chunk_blake3)?.as_str() != chunk_relative_path {
                 return None;
             }
@@ -49621,15 +53988,34 @@ fn doctor_raw_mirror_estimated_verification_bytes(manifest_entries: &[(PathBuf, 
             continue;
         };
         estimated_bytes = estimated_bytes.saturating_add(manifest.blob_size_bytes);
-        if manifest.content_storage.is_some() {
-            // Chunked verification reads the manifest a second time through the
-            // raw-mirror validator. The descriptor is read three times total:
-            // once by doctor, then once for its raw checksum and once for typed
-            // descriptor parsing. Chunk bytes are streamed once in source order.
+        if let Some(storage) = &manifest.content_storage {
+            // Preserve the conservative descriptor allowance and cover both
+            // physical input and decoded hashing work. A valid compressed frame
+            // can be larger than its decoded content even though capture only
+            // chooses compression when it saves space.
+            let stored_chunk_bytes = storage
+                .get("chunks")
+                .and_then(serde_json::Value::as_array)
+                .map(|chunks| {
+                    chunks.iter().fold(0_u64, |total, chunk| {
+                        total.saturating_add(
+                            chunk
+                                .get("blob_size_bytes")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or_default(),
+                        )
+                    })
+                })
+                .unwrap_or_default();
             estimated_bytes = estimated_bytes
                 .saturating_add(metadata.len())
                 .saturating_add(manifest.blob_size_bytes.saturating_mul(2))
-                .saturating_add(manifest.source_size_bytes.unwrap_or_default());
+                .saturating_add(
+                    manifest
+                        .source_size_bytes
+                        .unwrap_or_default()
+                        .max(stored_chunk_bytes),
+                );
         }
     }
     estimated_bytes
@@ -50280,7 +54666,7 @@ fn build_doctor_archive_scan_context(data_dir: &Path, db_path: &Path) -> DoctorA
             dedupe_seed: "raw-mirror-size",
             evidence: vec![warning],
             confidence: "high",
-            recommendation: "cass mirror prune --older-than 90d --json",
+            recommendation: "cass mirror prune --keep-latest 1 --json",
             safe_to_normalize: false,
             normalization_kind: None,
         }));
@@ -50303,7 +54689,11 @@ fn build_doctor_archive_scan_context(data_dir: &Path, db_path: &Path) -> DoctorA
         }));
     }
     for manifest in &raw_mirror.manifests {
-        let compression_ok = matches!(manifest.compression_state.as_str(), "none" | "compressed");
+        let compression_ok = doctor_raw_mirror_compression_supported(
+            &manifest.compression,
+            &manifest.storage_kind,
+            manifest.source_size_bytes,
+        );
         let encryption_ok = matches!(manifest.encryption_state.as_str(), "none" | "encrypted");
         if !compression_ok || !encryption_ok {
             findings.push(doctor_archive_finding(DoctorArchiveFindingInput {
@@ -51347,42 +55737,53 @@ fn query_doctor_raw_mirror_backfill_candidates(
             .enumerate()
             .map(|(position, candidate)| (candidate.conversation_id, position))
             .collect();
-        let message_indexes: HashSet<String> = conn
-            .query_map_collect(
-                "PRAGMA index_list(messages)",
-                &[],
-                |row: &crate::franken_sync::Row| row.get_typed::<String>(1),
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let message_scan_sql = if message_indexes.contains("sqlite_autoindex_messages_1") {
-            // The UNIQUE(conversation_id, idx) autoindex is narrow: scanning it
-            // avoids loading the potentially enormous content column.
-            "SELECT conversation_id \
-             FROM messages INDEXED BY sqlite_autoindex_messages_1"
-        } else {
-            // Historical schemas may lack the modern uniqueness constraint.
-            // A plain table scan remains exact and streaming; unlike GROUP BY
-            // or a correlated COUNT it does not allocate an unbounded sorter or
-            // repeat the scan for every conversation.
-            "SELECT conversation_id FROM messages"
-        };
-        conn.query_with_params_for_each(
-            message_scan_sql,
-            &[] as &[crate::franken_sync::SqliteValue],
-            |row| {
-                let conversation_id: i64 = row.get_typed(0)?;
-                if let Some(position) = candidate_positions.get(&conversation_id) {
-                    candidates[*position].message_count =
-                        candidates[*position].message_count.saturating_add(1);
-                }
-                Ok(())
-            },
-        )?;
+        for_each_message_conversation_id(conn, |conversation_id| {
+            if let Some(position) = candidate_positions.get(&conversation_id) {
+                candidates[*position].message_count =
+                    candidates[*position].message_count.saturating_add(1);
+            }
+        })?;
     }
 
     Ok(candidates)
+}
+
+/// Visit every message's conversation id in one streaming pass, for callers
+/// that need per-conversation message counts across many conversations.
+/// FrankenSQLite runs a correlated or grouped COUNT over messages as a scan
+/// per conversation or a sorter over every joined row; this pass reads the
+/// table once and allocates nothing per message.
+fn for_each_message_conversation_id(
+    conn: &crate::franken_sync::Connection,
+    mut visit: impl FnMut(i64),
+) -> Result<(), crate::franken_sync::FrankenError> {
+    let message_indexes: HashSet<String> = conn
+        .query_map_collect(
+            "PRAGMA index_list(messages)",
+            &[],
+            |row: &crate::franken_sync::Row| row.get_typed::<String>(1),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let message_scan_sql = if message_indexes.contains("sqlite_autoindex_messages_1") {
+        // The UNIQUE(conversation_id, idx) autoindex is narrow: scanning it
+        // avoids loading the potentially enormous content column.
+        "SELECT conversation_id \
+         FROM messages INDEXED BY sqlite_autoindex_messages_1"
+    } else {
+        // Historical schemas may lack the modern uniqueness constraint.
+        // A plain table scan remains exact and streaming.
+        "SELECT conversation_id FROM messages"
+    };
+    conn.query_with_params_for_each(
+        message_scan_sql,
+        &[] as &[crate::franken_sync::SqliteValue],
+        |row| {
+            visit(row.get_typed(0)?);
+            Ok(())
+        },
+    )
 }
 
 fn doctor_raw_mirror_backfill_source_path_blake3(path: &str) -> String {
@@ -51490,13 +55891,21 @@ fn doctor_raw_mirror_existing_evidence(
     }
 }
 
+/// Raw-mirror evidence for archive conversations, keyed by `(conversation_id,
+/// source path)`, and evidence by source key. A db link names a conversation
+/// id in the archive that wrote it; after that archive is replaced (doctor's
+/// reconstruct promotion numbers conversations anew), the same id can name a
+/// different source. So a link is evidence only for the conversation at the
+/// link's own source path, and a stale link falls through to the source-key
+/// lookup instead of comparing a source with another source's digest (zp0fp).
 fn doctor_raw_mirror_existing_evidence_maps(
     raw_mirror: &DoctorRawMirrorReport,
 ) -> (
-    HashMap<i64, DoctorRawMirrorExistingEvidence>,
+    HashMap<(i64, String), DoctorRawMirrorExistingEvidence>,
     HashMap<String, DoctorRawMirrorExistingEvidence>,
 ) {
-    let mut by_conversation_id: HashMap<i64, DoctorRawMirrorExistingEvidence> = HashMap::new();
+    let mut by_conversation_id: HashMap<(i64, String), DoctorRawMirrorExistingEvidence> =
+        HashMap::new();
     let mut by_source_key: HashMap<String, DoctorRawMirrorExistingEvidence> = HashMap::new();
 
     for manifest in raw_mirror
@@ -51507,8 +55916,15 @@ fn doctor_raw_mirror_existing_evidence_maps(
         let linked_evidence = doctor_raw_mirror_existing_evidence(manifest, true);
         for link in &manifest.db_links {
             if let Some(conversation_id) = link.conversation_id {
+                let linked_path = link
+                    .source_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or_else(|| manifest.original_path.trim())
+                    .to_string();
                 by_conversation_id
-                    .entry(conversation_id)
+                    .entry((conversation_id, linked_path))
                     .and_modify(|existing| {
                         if doctor_raw_mirror_evidence_is_newer(&linked_evidence, existing) {
                             *existing = linked_evidence.clone();
@@ -51649,7 +56065,7 @@ fn doctor_raw_mirror_backfill_live_source_changed(
 fn doctor_raw_mirror_backfill_candidate_receipt(
     data_dir: &Path,
     candidate: &DoctorRawMirrorBackfillCandidate,
-    by_conversation_id: &HashMap<i64, DoctorRawMirrorExistingEvidence>,
+    by_conversation_id: &HashMap<(i64, String), DoctorRawMirrorExistingEvidence>,
     by_source_key: &HashMap<String, DoctorRawMirrorExistingEvidence>,
     source_stat_cache: &mut HashMap<PathBuf, DoctorRawMirrorBackfillSourceStatSnapshot>,
     apply: bool,
@@ -51675,14 +56091,16 @@ fn doctor_raw_mirror_backfill_candidate_receipt(
         source_path.as_deref(),
     );
 
-    if matches!(provider.as_str(), "shelley" | "grok_bot") {
+    if crate::raw_mirror::is_sensitive_container_provider(&provider) {
         receipt.action = "disabled_sensitive_container".to_string();
         receipt.warnings.push(
-            if provider == "shelley" {
-                "Shelley stores credentials and application settings alongside conversations. Raw mirror capture and linking are disabled; index the original local database directly with CASS_SHELLEY_DB or a local source path."
-            } else {
-                "Grok Bot replicas mix chat with secret and approval payloads. Raw mirror capture and linking are disabled; index the original local replica directly with CASS_GROK_BOT_DATA_ROOT."
-            }.to_string(),
+            match provider.as_str() {
+                "shelley" => "Shelley stores credentials and application settings alongside conversations. Raw mirror capture and linking are disabled; index the original local database directly with CASS_SHELLEY_DB or a local source path.",
+                "grok_bot" => "Grok Bot replicas mix chat with secret and approval payloads. Raw mirror capture and linking are disabled; index the original local replica directly with CASS_GROK_BOT_DATA_ROOT.",
+                "zcode" => "ZCode databases mix conversations with local settings and runtime prompt snapshots. Raw mirror capture and linking are disabled; index the original database with ZCODE_SESSION_DB_PATH or a local source path.",
+                _ => "Pi durable stores keep system prompts, agent instructions, task checkpoints and application documents alongside conversations. Raw mirror capture and linking are disabled; index the original store directly (default <agent dir>/experimental/durable-sessions, agent dir from PI_CODING_AGENT_DIR) or a local source path.",
+            }
+            .to_string(),
         );
         return receipt;
     }
@@ -51718,6 +56136,31 @@ fn doctor_raw_mirror_backfill_candidate_receipt(
         return receipt;
     }
 
+    // An explicit source can have been classified under another provider.
+    // Check its physical identity before hashing, linking or recapturing it.
+    if crate::connectors::zcode::owns_path(path)
+        || std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+    {
+        match crate::raw_mirror::zcode_source_is_sensitive(path) {
+            Ok(true) => {
+                receipt.action = "disabled_sensitive_container".to_string();
+                receipt.warnings.push(
+                    "ZCode store identity forbids raw mirror capture and linking, regardless of the archived provider label.".to_string(),
+                );
+                return receipt;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                receipt.action = "source_content_unverified_db_projection_only".to_string();
+                receipt.db_projection_only = true;
+                receipt.warnings.push(format!(
+                    "raw-mirror container privacy could not be verified; source bytes were not copied or linked: {error}"
+                ));
+                return receipt;
+            }
+        }
+    }
+
     let source_key = doctor_raw_mirror_backfill_source_key(
         &source_id,
         &origin_kind,
@@ -51731,7 +56174,9 @@ fn doctor_raw_mirror_backfill_candidate_receipt(
     receipt.source_stat_snapshot = Some(source_stat.clone());
     receipt.source_missing = !source_stat.exists;
 
-    if let Some(evidence) = by_conversation_id.get(&candidate.conversation_id) {
+    if let Some(evidence) =
+        by_conversation_id.get(&(candidate.conversation_id, source_path.clone()))
+    {
         doctor_raw_mirror_backfill_mark_existing_evidence(&mut receipt, evidence);
         receipt.raw_mirror_db_linked = true;
         receipt.parse_loss_unknown = false;
@@ -52045,7 +56490,8 @@ fn collect_doctor_raw_mirror_backfill_report(
                     if doctor_raw_mirror_backfill_receipt_would_mutate(&receipt) {
                         receipt.action = "blocked_forensic_bundle_capture_failed".to_string();
                         receipt.warnings.push(blocked_reason.clone());
-                        receipt.forensic_bundle = report.forensic_bundle.clone();
+                        receipt.forensic_bundle =
+                            doctor_forensic_bundle_receipt_ref(&report.forensic_bundle);
                     }
                     accumulate_doctor_raw_mirror_backfill_receipt(&mut report, receipt);
                 }
@@ -52069,7 +56515,7 @@ fn collect_doctor_raw_mirror_backfill_report(
             || receipt.action == "capture_live_source_failed"
             || receipt.action == "existing_raw_manifest_link_failed";
         if report.forensic_bundle.status == "captured" && mutating_receipt {
-            receipt.forensic_bundle = report.forensic_bundle.clone();
+            receipt.forensic_bundle = doctor_forensic_bundle_receipt_ref(&report.forensic_bundle);
         }
         accumulate_doctor_raw_mirror_backfill_receipt(&mut report, receipt);
     }
@@ -52259,12 +56705,39 @@ fn build_doctor_coverage_summary(
         .filter(|manifest| doctor_raw_mirror_manifest_is_verified(manifest))
         .map(|manifest| manifest.db_link_count)
         .sum::<usize>();
-    let mirror_without_db_link_count = raw_mirror
+    // f3grf: pre-parse capture once filed Claude sources under the registry
+    // name `claude` while the parsed conversation used `claude_code`, leaving
+    // one unlinked manifest per Claude source in every existing archive. An
+    // unlinked manifest whose exact bytes at the same path and source are
+    // linked through another manifest preserves nothing the archive lacks.
+    let alias_key = |manifest: &DoctorRawMirrorManifestReport| {
+        (
+            manifest.source_id.clone(),
+            manifest.origin_kind.clone(),
+            manifest.origin_host.clone(),
+            manifest.original_path_blake3.clone(),
+            manifest.source_content_blake3.clone(),
+        )
+    };
+    let linked_captures: HashSet<_> = raw_mirror
+        .manifests
+        .iter()
+        .filter(|manifest| doctor_raw_mirror_manifest_is_verified(manifest))
+        .filter(|manifest| manifest.db_link_count > 0)
+        .map(alias_key)
+        .collect();
+    let (mirror_alias_of_linked_count, mirror_without_db_link_count) = raw_mirror
         .manifests
         .iter()
         .filter(|manifest| doctor_raw_mirror_manifest_is_verified(manifest))
         .filter(|manifest| manifest.db_link_count == 0)
-        .count();
+        .fold((0usize, 0usize), |(aliases, unlinked), manifest| {
+            if linked_captures.contains(&alias_key(manifest)) {
+                (aliases + 1, unlinked)
+            } else {
+                (aliases, unlinked + 1)
+            }
+        });
     let archived_message_count = backfill
         .receipts
         .iter()
@@ -52348,6 +56821,7 @@ fn build_doctor_coverage_summary(
         db_without_raw_mirror_count,
         db_projection_only_count: backfill.db_projection_only_count,
         mirror_without_db_link_count,
+        mirror_alias_of_linked_count,
         missing_current_source_count: backfill.source_missing_count,
         sole_copy_candidate_count: sole_copy_warnings.len(),
         current_source_newer_than_archive_count,
@@ -52361,6 +56835,7 @@ fn build_doctor_coverage_summary(
             "coverage_summary compares the archive DB, verified raw mirror manifests, and currently visible upstream source files without reading raw session text into robot output.".to_string(),
             "db_without_raw_mirror_count is a repair-risk signal: rebuilding only from current source files could shrink the archive.".to_string(),
             "sole_copy_candidate_count means cass-controlled storage may be the only remaining copy for those upstream-pruned conversations.".to_string(),
+            "mirror_alias_of_linked_count counts unlinked manifests whose exact source bytes at the same path are DB-linked through another manifest; they are kept and are not counted as unlinked.".to_string(),
         ],
     }
 }
@@ -53883,9 +58358,14 @@ fn doctor_candidate_read_verified_raw_mirror_blob(
             manifest.manifest_id
         ));
     }
-    if manifest.compression_state != "none" || manifest.encryption_state != "none" {
+    if !doctor_raw_mirror_compression_supported(
+        &manifest.compression,
+        &manifest.storage_kind,
+        manifest.source_size_bytes,
+    ) || manifest.encryption_state != "none"
+    {
         return Err(format!(
-            "raw mirror manifest {} uses compression_state={} encryption_state={} and cannot be reconstructed by the v1 raw parser",
+            "raw mirror manifest {} uses unsupported compression_state={} encryption_state={} for reconstruction",
             manifest.manifest_id, manifest.compression_state, manifest.encryption_state
         ));
     }
@@ -54111,6 +58591,365 @@ fn doctor_candidate_conversation_from_raw_mirror(
     }
 }
 
+/// Re-reads verified raw-mirror sources through their providers' connectors
+/// for one candidate build (zp0fp). It caches each provider's connector and
+/// detected roots and owns the scratch tree the source copies are parsed
+/// from; the tree is removed when the build drops it.
+struct DoctorConnectorReparse {
+    scratch: tempfile::TempDir,
+    providers: HashMap<String, Option<DoctorReparseConnector>>,
+}
+
+/// A provider's connector and the roots it detects on this machine.
+type DoctorReparseConnector = (Box<dyn crate::connectors::Connector + Send>, Vec<PathBuf>);
+
+impl DoctorConnectorReparse {
+    fn new(candidate_dir: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            scratch: tempfile::Builder::new()
+                .prefix(".connector-reparse-")
+                .tempdir_in(candidate_dir)?,
+            providers: HashMap::new(),
+        })
+    }
+
+    /// The source as the indexer would read it at its original path: the
+    /// verified bytes are written under a scratch root at the same path
+    /// relative to the root the provider's connector detects, scanned by
+    /// that connector, and given back their original source path and local
+    /// provenance. The rows then carry the connector's agent, conversation
+    /// identity (`external_id`), titles and roles, so the next `cass index`
+    /// of the untouched source updates them instead of adding a second copy
+    /// of every session. `Err` names why a source does not qualify (not
+    /// local, no registered connector, outside every detected root, or not
+    /// parseable); the caller keeps the lossless line salvage for it.
+    fn conversations(
+        &mut self,
+        manifest: &DoctorRawMirrorManifestReport,
+        bytes: &[u8],
+    ) -> std::result::Result<Vec<crate::connectors::NormalizedConversation>, String> {
+        if manifest.origin_kind != "local" {
+            return Err(format!("its origin is {}, not local", manifest.origin_kind));
+        }
+        let mut manifest_components = Path::new(&manifest.manifest_id).components();
+        if !matches!(
+            (manifest_components.next(), manifest_components.next()),
+            (Some(std::path::Component::Normal(name)), None)
+                if name == std::ffi::OsStr::new(&manifest.manifest_id)
+        ) {
+            return Err("its manifest id is not a single safe path component".to_string());
+        }
+        let provider = match doctor_normalized_provider_slug(&manifest.provider).as_str() {
+            // The connector registry keys Claude Code as `claude`.
+            "claude_code" => "claude".to_string(),
+            other => other.to_string(),
+        };
+        let entry = self.providers.entry(provider.clone()).or_insert_with(|| {
+            crate::connectors::get_connector_factories()
+                .into_iter()
+                .find(|(name, _)| *name == provider)
+                .map(|(_, factory)| {
+                    let connector = factory();
+                    let roots = connector.detect().root_paths;
+                    (connector, roots)
+                })
+        });
+        let Some((connector, roots)) = entry.as_ref() else {
+            return Err(format!("no connector is registered as {provider}"));
+        };
+        let original = Path::new(&manifest.original_path);
+        let Some((original_root, relative)) = roots
+            .iter()
+            .filter_map(|root| {
+                original
+                    .strip_prefix(root)
+                    .ok()
+                    .filter(|relative| relative.components().next().is_some())
+                    .map(|relative| (root, relative))
+            })
+            .min_by_key(|(_, relative)| relative.components().count())
+        else {
+            return Err(format!(
+                "it is outside every root the {provider} connector detects"
+            ));
+        };
+        // A lexical prefix alone admits paths such as root/../outside.
+        // The original source may no longer exist, so validate components
+        // instead of canonicalizing it or following its current filesystem.
+        if relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err("its source path escapes the detected connector root".to_string());
+        }
+        let staged_dir = self.scratch.path().join(&manifest.manifest_id);
+        let staged_root = staged_dir.join("root");
+        let staged = staged_root.join(relative);
+        let parent = staged
+            .parent()
+            .ok_or_else(|| "its staged copy has no parent directory".to_string())?;
+        std::fs::create_dir_all(parent)
+            .and_then(|()| {
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&staged)?;
+                file.write_all(bytes)
+            })
+            .map_err(|err| format!("staging a copy for its connector failed: {err}"))?;
+        let ctx = crate::connectors::ScanContext::with_roots(
+            staged_dir.join("data"),
+            vec![crate::connectors::ScanRoot::local(staged_root.clone())],
+            None,
+        );
+        let mut conversations = connector
+            .scan(&ctx)
+            .map_err(|err| format!("the {provider} connector could not parse it: {err:#}"))?;
+        if conversations.is_empty() {
+            return Err(format!(
+                "the {provider} connector found no conversation in it"
+            ));
+        }
+        let canonical_root = staged_root.canonicalize().ok();
+        for conversation in &mut conversations {
+            let relative = conversation
+                .source_path
+                .strip_prefix(&staged_root)
+                .ok()
+                .or_else(|| {
+                    canonical_root
+                        .as_deref()
+                        .and_then(|root| conversation.source_path.strip_prefix(root).ok())
+                })
+                .filter(|relative| {
+                    relative.components().next().is_some()
+                        && relative.components().all(|component| {
+                            matches!(component, std::path::Component::Normal(_))
+                        })
+                })
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    format!(
+                        "the {provider} connector returned a conversation from outside the staged source"
+                    )
+                })?;
+            conversation.source_path = original_root.join(relative);
+            crate::indexer::inject_provenance(conversation, &crate::connectors::Origin::local());
+        }
+        Ok(conversations)
+    }
+}
+
+/// zp0fp: a source is re-read by its connector only when it is local, its
+/// provider has a registered connector, and it lies under a root that
+/// connector detects. Otherwise the reason comes back and the build keeps the
+/// line salvage for it.
+#[cfg(test)]
+#[test]
+fn doctor_connector_reparse_reports_why_a_source_keeps_the_line_salvage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut reparse = DoctorConnectorReparse::new(dir.path()).expect("scratch directory");
+    let mut manifest = doctor_raw_mirror_invalid_manifest_report(
+        dir.path(),
+        &dir.path().join("manifest.json"),
+        String::new(),
+    );
+    manifest.manifest_id = "zp0fp-manifest".to_string();
+    manifest.provider = "codex".to_string();
+    manifest.origin_kind = "ssh".to_string();
+    manifest.original_path = "/zp0fp-nowhere/sessions/rollout-1.jsonl".to_string();
+    let remote = reparse.conversations(&manifest, b"{}").unwrap_err();
+    assert!(remote.contains("its origin is ssh, not local"), "{remote}");
+
+    manifest.origin_kind = "local".to_string();
+    manifest.provider = "zp0fp-unknown-agent".to_string();
+    let unknown = reparse.conversations(&manifest, b"{}").unwrap_err();
+    assert!(
+        unknown.contains("no connector is registered as zp0fp_unknown_agent"),
+        "{unknown}"
+    );
+
+    manifest.provider = "codex".to_string();
+    let outside = reparse.conversations(&manifest, b"{}").unwrap_err();
+    assert!(
+        outside.contains("outside every root the codex connector detects"),
+        "{outside}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_connector_reparse_rejects_path_escapes_before_staging() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let original_root = dir.path().join("original-codex");
+    let mut reparse = DoctorConnectorReparse::new(dir.path()).expect("scratch directory");
+    reparse.providers.insert(
+        "codex".to_string(),
+        Some((
+            Box::new(crate::connectors::codex::CodexConnector::new()),
+            vec![original_root.clone()],
+        )),
+    );
+    let mut manifest = doctor_raw_mirror_invalid_manifest_report(
+        dir.path(),
+        &dir.path().join("manifest.json"),
+        String::new(),
+    );
+    manifest.provider = "codex".to_string();
+    manifest.origin_kind = "local".to_string();
+    manifest.manifest_id = "contained-manifest".to_string();
+    manifest.original_path = original_root.join("../escaped.jsonl").display().to_string();
+
+    let error = reparse
+        .conversations(&manifest, b"private evidence")
+        .unwrap_err();
+    assert!(error.contains("source path escapes"), "{error}");
+    assert!(
+        std::fs::read_dir(reparse.scratch.path())
+            .expect("read scratch directory")
+            .next()
+            .is_none(),
+        "rejected source paths must create no staged directories or files"
+    );
+    assert!(!dir.path().join("escaped.jsonl").exists());
+
+    manifest.original_path = original_root
+        .join("sessions/rollout-contained.jsonl")
+        .display()
+        .to_string();
+    for unsafe_id in [
+        "",
+        ".",
+        "..",
+        "../escaped",
+        "nested/id",
+        "/absolute",
+        "valid/.",
+    ] {
+        manifest.manifest_id = unsafe_id.to_string();
+        let error = reparse
+            .conversations(&manifest, b"private evidence")
+            .unwrap_err();
+        assert!(error.contains("manifest id"), "{unsafe_id:?}: {error}");
+        assert!(
+            std::fs::read_dir(reparse.scratch.path())
+                .expect("read scratch directory")
+                .next()
+                .is_none(),
+            "rejected manifest ids must create no staged directories or files"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_connector_reparse_keeps_identity_and_never_overwrites_staged_sources() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let original_root = dir.path().join("original-codex");
+    let relative = Path::new("sessions")
+        .join("2026/04/23")
+        .join("rollout-contained.jsonl");
+    let original = original_root.join(&relative);
+    std::fs::create_dir_all(original.parent().expect("original parent"))
+        .expect("create original parent");
+    let original_sentinel = b"original source must not be read or overwritten";
+    std::fs::write(&original, original_sentinel).expect("write original sentinel");
+    let mirrored = br#"{"type":"session_meta","timestamp":"2026-04-23T10:00:00Z","payload":{"id":"contained-session","cwd":"/synthetic/doctor-staging","cli_version":"0.42.0"}}
+{"type":"response_item","timestamp":"2026-04-23T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"verified mirrored question"}]}}
+{"type":"response_item","timestamp":"2026-04-23T10:00:02Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"verified mirrored answer"}]}}
+"#;
+    let mut reparse = DoctorConnectorReparse::new(dir.path()).expect("scratch directory");
+    reparse.providers.insert(
+        "codex".to_string(),
+        Some((
+            Box::new(crate::connectors::codex::CodexConnector::new()),
+            vec![original_root],
+        )),
+    );
+    let mut manifest = doctor_raw_mirror_invalid_manifest_report(
+        dir.path(),
+        &dir.path().join("manifest.json"),
+        String::new(),
+    );
+    manifest.provider = "codex".to_string();
+    manifest.origin_kind = "local".to_string();
+    manifest.manifest_id = "contained-manifest".to_string();
+    manifest.original_path = original.display().to_string();
+
+    let conversations = reparse
+        .conversations(&manifest, mirrored)
+        .expect("real Codex connector parses the staged mirror");
+    assert_eq!(conversations.len(), 1);
+    let conversation = &conversations[0];
+    let expected_external_id = Path::new("2026/04/23").join("rollout-contained");
+    assert_eq!(
+        conversation.external_id.as_deref().map(Path::new),
+        Some(expected_external_id.as_path())
+    );
+    assert_eq!(conversation.source_path, original);
+    assert_eq!(conversation.agent_slug, "codex");
+    assert_eq!(
+        conversation.title.as_deref(),
+        Some("verified mirrored question")
+    );
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(conversation.messages[0].role, "user");
+    assert_eq!(
+        conversation.messages[0].content,
+        "verified mirrored question"
+    );
+    assert_eq!(conversation.messages[1].role, "assistant");
+    assert_eq!(conversation.messages[1].content, "verified mirrored answer");
+    assert_eq!(
+        conversation.metadata["cass"]["origin"]["source_id"],
+        "local"
+    );
+    assert_eq!(conversation.metadata["cass"]["origin"]["kind"], "local");
+    assert_eq!(
+        std::fs::read(&original).expect("read untouched original"),
+        original_sentinel
+    );
+
+    let staged = reparse
+        .scratch
+        .path()
+        .join(&manifest.manifest_id)
+        .join("root")
+        .join(&relative);
+    assert_eq!(
+        std::fs::read(&staged).expect("read staged mirror"),
+        mirrored
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&staged)
+                .expect("staged metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let error = reparse
+        .conversations(&manifest, b"must not replace the staged mirror")
+        .unwrap_err();
+    assert!(error.contains("staging a copy"), "{error}");
+    assert_eq!(
+        std::fs::read(&staged).expect("read preserved staged mirror"),
+        mirrored
+    );
+    assert_eq!(
+        std::fs::read(&original).expect("read preserved original"),
+        original_sentinel
+    );
+}
+
 fn doctor_candidate_copy_raw_mirror_evidence_to_staging(
     context: &DoctorCandidateCopyContext<'_>,
     manifest: &DoctorRawMirrorManifestReport,
@@ -54247,6 +59086,8 @@ fn doctor_candidate_reconstruct_archive_from_raw_mirror(
     let mut inserted_messages = 0usize;
     let mut evidence_sources = Vec::new();
     let mut receipts = Vec::new();
+    let mut reparse = DoctorConnectorReparse::new(copy_context.candidate_dir)
+        .map_err(|err| format!("its connector scratch directory could not be created: {err}"));
 
     let mut verified_manifests = raw_mirror
         .manifests
@@ -54288,47 +59129,108 @@ fn doctor_candidate_reconstruct_archive_from_raw_mirror(
                 continue;
             }
         };
-        let conversation =
-            doctor_candidate_conversation_from_raw_mirror(manifest, &bytes, parse_errors);
-        let agent = crate::model::types::Agent {
-            id: None,
-            slug: conversation.agent_slug.clone(),
-            name: conversation.agent_slug.clone(),
-            version: Some("doctor-reconstruct".to_string()),
-            kind: crate::model::types::AgentKind::Cli,
+        let reparsed = match reparse.as_mut() {
+            Ok(reparse) => reparse.conversations(manifest, &bytes),
+            Err(reason) => Err(reason.clone()),
         };
-        let agent_id = storage.ensure_agent(&agent).map_err(|err| {
-            format!(
-                "failed to ensure reconstructed candidate agent {}: {err}",
-                agent.slug
-            )
-        })?;
-        let message_count = conversation.messages.len();
-        let outcome = storage
-            .insert_conversation_tree(agent_id, None, &conversation)
-            .map_err(|err| {
+        // The connector path maps with the indexer's own transform, so the
+        // candidate also gets the indexer's secret redaction.
+        let (conversations, method) = match reparsed {
+            Ok(normalized) => {
+                let mapped = crate::indexer::persist::map_batch_to_internal(
+                    &normalized,
+                    crate::indexer::persist::PersistHeartbeat::NONE,
+                );
+                let workspaces = normalized
+                    .into_iter()
+                    .map(|conversation| conversation.workspace);
+                (
+                    mapped.into_iter().zip(workspaces).collect::<Vec<_>>(),
+                    "connector".to_string(),
+                )
+            }
+            Err(reason) => (
+                vec![(
+                    doctor_candidate_conversation_from_raw_mirror(manifest, &bytes, parse_errors),
+                    None,
+                )],
+                format!("line_salvage ({reason})"),
+            ),
+        };
+        let reparsed = method == "connector";
+        let mut manifest_conversations_inserted = 0usize;
+        let mut manifest_messages = 0usize;
+        let mut last_conversation_id = None;
+        for (mut conversation, workspace) in conversations {
+            if reparsed
+                && let Some(cass) = conversation
+                    .metadata_json
+                    .as_object_mut()
+                    .and_then(|metadata| metadata.get_mut("cass"))
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                cass.insert(
+                    "doctor_reconstruct".to_string(),
+                    serde_json::json!({
+                        "schema_version": 1,
+                        "source": "verified_raw_mirror",
+                        "method": "connector",
+                        "manifest_id": manifest.manifest_id,
+                        "blob_blake3": manifest.blob_blake3,
+                    }),
+                );
+            }
+            let agent = crate::model::types::Agent {
+                id: None,
+                slug: conversation.agent_slug.clone(),
+                name: conversation.agent_slug.clone(),
+                version: (!reparsed).then(|| "doctor-reconstruct".to_string()),
+                kind: crate::model::types::AgentKind::Cli,
+            };
+            let agent_id = storage.ensure_agent(&agent).map_err(|err| {
                 format!(
-                    "failed to insert raw mirror manifest {} into candidate archive: {err}",
-                    manifest.manifest_id
+                    "failed to ensure reconstructed candidate agent {}: {err}",
+                    agent.slug
                 )
             })?;
-        if !outcome.conversation_inserted && outcome.inserted_indices.is_empty() {
-            seen.insert(key);
+            let workspace_id = workspace
+                .as_deref()
+                .map(|workspace| storage.ensure_workspace(workspace, None))
+                .transpose()
+                .map_err(|err| {
+                    format!("failed to ensure reconstructed candidate workspace: {err}")
+                })?;
+            let message_count = conversation.messages.len();
+            let outcome = storage
+                .insert_conversation_tree(agent_id, workspace_id, &conversation)
+                .map_err(|err| {
+                    format!(
+                        "failed to insert raw mirror manifest {} into candidate archive: {err}",
+                        manifest.manifest_id
+                    )
+                })?;
+            last_conversation_id = Some(outcome.conversation_id);
+            if outcome.conversation_inserted || !outcome.inserted_indices.is_empty() {
+                manifest_conversations_inserted += usize::from(outcome.conversation_inserted);
+                manifest_messages += message_count;
+            }
+        }
+        seen.insert(key);
+        if manifest_conversations_inserted == 0 && manifest_messages == 0 {
             skipped_records.push(serde_json::json!({
                 "manifest_id": manifest.manifest_id,
                 "status": "skipped",
                 "reason": "candidate_storage_reported_duplicate_conversation",
-                "candidate_conversation_id": outcome.conversation_id,
+                "candidate_conversation_id": last_conversation_id,
                 "redacted_manifest_path": manifest.redacted_manifest_path,
                 "raw_content_included": false
             }));
             continue;
         }
-        seen.insert(key);
-        inserted_conversations += usize::from(outcome.conversation_inserted);
-        inserted_messages += message_count;
+        inserted_conversations += manifest_conversations_inserted;
+        inserted_messages += manifest_messages;
         evidence_sources.push(format!(
-            "verified_raw_mirror:manifest_id={}:messages={message_count}:blob={}",
+            "verified_raw_mirror:manifest_id={}:messages={manifest_messages}:blob={}:method={method}",
             manifest.manifest_id, manifest.blob_blake3
         ));
         receipts.extend(doctor_candidate_copy_raw_mirror_evidence_to_staging(
@@ -55130,6 +60032,9 @@ fn doctor_backup_kind_label(manifest: &serde_json::Value) -> &'static str {
 }
 const DOCTOR_BACKUP_RESTORE_PLAN_PREFIX: &str = "doctor-backup-restore-plan-v1";
 
+#[cfg(test)]
+mod doctor_backup_restore_tests;
+
 #[derive(Debug, Clone)]
 struct DoctorBackupManifestRecord {
     backup_id: String,
@@ -55158,6 +60063,7 @@ struct DoctorBackupVerification {
     status: String,
     checksum_status_counts: BTreeMap<String, usize>,
     restore_rehearsal_allowed: bool,
+    storage_probe_status: &'static str,
     sidecar_bundle_status: String,
     prior_live_db_path: Option<PathBuf>,
     prior_live_wal_path: Option<PathBuf>,
@@ -55340,6 +60246,7 @@ fn doctor_backup_verification_value(
         "status": verification.status,
         "checksum_status_counts": verification.checksum_status_counts,
         "restore_rehearsal_allowed": verification.restore_rehearsal_allowed,
+        "storage_probe_status": verification.storage_probe_status,
         "sidecar_bundle_status": verification.sidecar_bundle_status,
         "artifact_count": verification.artifact_count,
         "total_size_bytes": verification.total_size_bytes,
@@ -55356,6 +60263,61 @@ fn doctor_backup_verification_value(
         "warnings": verification.warnings,
         "blocked_reasons": verification.blocked_reasons,
     })
+}
+
+/// The engine must inspect the same bundle that restore will copy. An adjacent
+/// WAL can contain committed rows even when the main database file is unchanged;
+/// it cannot be silently omitted from the manifest or replaced by a WAL with a
+/// different basename. SHM is optional, but an existing SHM must also be recorded
+/// before a read-only probe may consume it.
+fn doctor_backup_source_bundle_is_complete(
+    verification: &DoctorBackupVerification,
+) -> Result<(), String> {
+    let db_path = verification
+        .prior_live_db_path
+        .as_ref()
+        .ok_or_else(|| "restore verification has no matched prior-live DB path".to_string())?;
+    for (suffix, recorded_path) in [
+        ("-wal", verification.prior_live_wal_path.as_ref()),
+        ("-shm", verification.prior_live_shm_path.as_ref()),
+        // A hot rollback journal can also surface as BusyRecovery. This
+        // backup format has no journal component, so it cannot be omitted
+        // before deferring admission to a private WAL-index recovery.
+        ("-journal", None),
+    ] {
+        let adjacent_path = doctor_sqlite_sidecar_path(db_path, suffix)
+            .ok_or_else(|| "prior-live backup DB has no file name".to_string())?;
+        if let Some(recorded_path) = recorded_path {
+            if *recorded_path != adjacent_path {
+                return Err(format!(
+                    "prior-live {suffix} backup does not belong to the recorded database basename"
+                ));
+            }
+            let metadata = std::fs::symlink_metadata(recorded_path).map_err(|_| {
+                format!("required prior-live {suffix} backup is missing or unreadable")
+            })?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "required prior-live {suffix} backup is not a regular non-symlink file"
+                ));
+            }
+        } else {
+            match std::fs::symlink_metadata(&adjacent_path) {
+                Ok(_) => {
+                    return Err(format!(
+                        "prior-live database has an unrecorded {suffix} sidecar; backup bundle verification refused"
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(format!(
+                        "cannot determine whether the prior-live {suffix} sidecar is present"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_doctor_backup_record(
@@ -55382,6 +60344,7 @@ fn verify_doctor_backup_record(
         status: "failed".to_string(),
         checksum_status_counts: BTreeMap::new(),
         restore_rehearsal_allowed: false,
+        storage_probe_status: "not_attempted",
         sidecar_bundle_status: "not-evaluated".to_string(),
         prior_live_db_path: None,
         prior_live_wal_path: None,
@@ -55422,12 +60385,25 @@ fn verify_doctor_backup_record(
             .push("backup manifest has no artifacts array".to_string());
         return verification;
     };
+    let mut restore_roles = BTreeSet::new();
     for artifact in artifacts {
         let artifact_kind = artifact
             .get("artifact_kind")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown")
             .to_string();
+        let restore_component = matches!(
+            artifact_kind.as_str(),
+            "prior_live_archive_db_backup"
+                | "prior_live_archive_wal_backup"
+                | "prior_live_archive_shm_backup"
+        );
+        let duplicate_role = restore_component && !restore_roles.insert(artifact_kind.clone());
+        if duplicate_role {
+            verification.blocked_reasons.push(format!(
+                "backup manifest repeats restore component {artifact_kind}"
+            ));
+        }
         let expected_blake3 = artifact
             .get("checksum_blake3")
             .and_then(serde_json::Value::as_str)
@@ -55448,6 +60424,9 @@ fn verify_doctor_backup_record(
         let Some(path) = backup_path else {
             artifact_verification.status = "missing-path".to_string();
             artifact_verification.error = Some("artifact has no backup_path".to_string());
+            verification.blocked_reasons.push(format!(
+                "backup artifact {artifact_kind} failed verification: missing-path"
+            ));
             *verification
                 .checksum_status_counts
                 .entry(artifact_verification.status.clone())
@@ -55498,20 +60477,32 @@ fn verify_doctor_backup_record(
                 }
             }
         }
-        match artifact_kind.as_str() {
-            "prior_live_archive_db_backup" => {
-                verification.prior_live_db_path = Some(path.clone());
-                verification.prior_live_db_blake3 = artifact_verification.actual_blake3.clone();
+        if artifact_verification.status != "matched" {
+            verification.blocked_reasons.push(format!(
+                "backup artifact {artifact_kind} failed verification: {}",
+                artifact_verification.status
+            ));
+        } else if !duplicate_role {
+            // Restore remains bound to the manifest's expected bytes. Merely
+            // observing a hash must never authorize a changed WAL for copying.
+            match artifact_kind.as_str() {
+                "prior_live_archive_db_backup" => {
+                    verification.prior_live_db_path = Some(path.clone());
+                    verification.prior_live_db_blake3 =
+                        artifact_verification.expected_blake3.clone();
+                }
+                "prior_live_archive_wal_backup" => {
+                    verification.prior_live_wal_path = Some(path.clone());
+                    verification.prior_live_wal_blake3 =
+                        artifact_verification.expected_blake3.clone();
+                }
+                "prior_live_archive_shm_backup" => {
+                    verification.prior_live_shm_path = Some(path.clone());
+                    verification.prior_live_shm_blake3 =
+                        artifact_verification.expected_blake3.clone();
+                }
+                _ => {}
             }
-            "prior_live_archive_wal_backup" => {
-                verification.prior_live_wal_path = Some(path.clone());
-                verification.prior_live_wal_blake3 = artifact_verification.actual_blake3.clone();
-            }
-            "prior_live_archive_shm_backup" => {
-                verification.prior_live_shm_path = Some(path.clone());
-                verification.prior_live_shm_blake3 = artifact_verification.actual_blake3.clone();
-            }
-            _ => {}
         }
         *verification
             .checksum_status_counts
@@ -55531,6 +60522,10 @@ fn verify_doctor_backup_record(
     });
     verification.sidecar_bundle_status = if !prior_live_db_matched {
         "missing-required-db".to_string()
+    } else if restore_roles.contains("prior_live_archive_wal_backup") && !wal_matched {
+        "invalid-required-wal".to_string()
+    } else if restore_roles.contains("prior_live_archive_shm_backup") && !shm_matched {
+        "invalid-required-shm".to_string()
     } else if shm_matched && !wal_matched {
         verification
             .blocked_reasons
@@ -55544,28 +60539,59 @@ fn verify_doctor_backup_record(
         "single-file-db".to_string()
     };
     if prior_live_db_matched {
-        if let Some(db_path) = verification.prior_live_db_path.as_ref() {
-            match open_franken_with_flags(
-                &db_path.to_string_lossy(),
-                FrankenOpenFlags::SQLITE_OPEN_READ_ONLY,
-            ) {
-                Ok(connection) => {
-                    drop(connection);
-                    verification
-                        .warnings
-                        .push("frankensqlite read-only probe passed".to_string());
-                }
-                Err(err) => {
-                    verification.blocked_reasons.push(format!(
-                        "frankensqlite read-only probe failed for prior-live backup DB: {err}"
-                    ));
-                }
-            }
+        if let Err(err) = doctor_backup_source_bundle_is_complete(&verification) {
+            verification.blocked_reasons.push(err);
         }
     } else {
         verification
             .blocked_reasons
             .push("restore requires a checksum-matched prior-live archive DB backup".to_string());
+    }
+    if verification.blocked_reasons.is_empty()
+        && let Some(db_path) = verification.prior_live_db_path.as_ref()
+    {
+        match open_franken_with_flags(
+            &db_path.to_string_lossy(),
+            FrankenOpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            Ok(mut connection) => {
+                if let Err(err) = connection.close_without_checkpoint_in_place() {
+                    connection.close_best_effort_in_place();
+                    verification.storage_probe_status = "failed";
+                    verification.blocked_reasons.push(format!(
+                        "closing the prior-live backup read-only probe failed: {err}"
+                    ));
+                } else {
+                    verification.storage_probe_status = "passed";
+                    verification
+                        .warnings
+                        .push("frankensqlite read-only probe passed".to_string());
+                }
+            }
+            Err(err)
+                if matches!(
+                    err,
+                    crate::franken_sync::FrankenError::BusyRecovery
+                        | crate::franken_sync::FrankenError::ReadOnly
+                ) && verification
+                    .prior_live_wal_path
+                    .as_ref()
+                    .is_some_and(|path| {
+                        std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 32)
+                    }) =>
+            {
+                verification.storage_probe_status = "requires_private_wal_index_recovery";
+                verification.warnings.push(
+                    "manifest checksums matched; storage admission requires WAL-index recovery on a private restore candidate before restore can succeed".to_string(),
+                );
+            }
+            Err(err) => {
+                verification.storage_probe_status = "failed";
+                verification.blocked_reasons.push(format!(
+                    "frankensqlite read-only probe failed for prior-live backup DB: {err}"
+                ));
+            }
+        }
     }
     verification.restore_rehearsal_allowed = verification.blocked_reasons.is_empty();
     verification.status = if verification.restore_rehearsal_allowed {
@@ -55650,8 +60676,21 @@ fn doctor_restore_plan_payload(
 
 fn copy_doctor_backup_restore_bundle(
     verification: &DoctorBackupVerification,
+    candidate_root: &Path,
     candidate_db_path: &Path,
 ) -> Result<BTreeMap<String, String>, String> {
+    if !verification.restore_rehearsal_allowed {
+        return Err("refusing to copy an unverified backup bundle".to_string());
+    }
+    // Recheck the optional-sidecar inventory at consumption time too: adding
+    // a WAL after verification must not turn a later copy into a DB-only restore.
+    doctor_backup_source_bundle_is_complete(verification)?;
+    let relative_db = candidate_db_path
+        .strip_prefix(candidate_root)
+        .map_err(|_| "restore candidate DB is outside its staging root".to_string())?;
+    if !doctor_forensic_relative_path_is_safe(relative_db) {
+        return Err("restore candidate DB has an unsafe staging-relative path".to_string());
+    }
     let Some(parent) = candidate_db_path.parent() else {
         return Err(format!(
             "restore candidate DB has no parent: {}",
@@ -55668,16 +60707,20 @@ fn copy_doctor_backup_restore_bundle(
     let copy_component = |source: &Path,
                           expected: Option<&str>,
                           target: &Path,
-                          relative: &str,
                           checksum_set: &mut BTreeMap<String, String>|
      -> Result<(), String> {
+        let expected = expected
+            .ok_or_else(|| "restore component has no verified manifest checksum".to_string())?;
         let (_, hash) = doctor_copy_regular_file_to_private_target(
             source,
             target,
-            expected,
+            Some(expected),
             "doctor backup restore candidate component",
         )?;
-        checksum_set.insert(relative.to_string(), hash);
+        let relative = target
+            .strip_prefix(candidate_root)
+            .map_err(|_| "restore component is outside its staging root".to_string())?;
+        checksum_set.insert(relative.to_string_lossy().replace('\\', "/"), hash);
         Ok(())
     };
     let db_source = verification
@@ -55688,28 +60731,158 @@ fn copy_doctor_backup_restore_bundle(
         db_source,
         verification.prior_live_db_blake3.as_deref(),
         candidate_db_path,
-        "database/candidate.db",
         &mut checksum_set,
     )?;
     if let Some(wal_source) = verification.prior_live_wal_path.as_ref() {
+        let target = doctor_sqlite_sidecar_path(candidate_db_path, "-wal")
+            .ok_or_else(|| "restore candidate DB has no file name".to_string())?;
         copy_component(
             wal_source,
             verification.prior_live_wal_blake3.as_deref(),
-            &candidate_db_path.with_file_name("candidate.db-wal"),
-            "database/candidate.db-wal",
+            &target,
             &mut checksum_set,
         )?;
     }
     if let Some(shm_source) = verification.prior_live_shm_path.as_ref() {
+        let target = doctor_sqlite_sidecar_path(candidate_db_path, "-shm")
+            .ok_or_else(|| "restore candidate DB has no file name".to_string())?;
         copy_component(
             shm_source,
             verification.prior_live_shm_blake3.as_deref(),
-            &candidate_db_path.with_file_name("candidate.db-shm"),
-            "database/candidate.db-shm",
+            &target,
             &mut checksum_set,
         )?;
     }
+    doctor_backup_source_bundle_is_complete(verification)?;
     Ok(checksum_set)
+}
+
+/// Read only the private, checksum-matched copy. The narrow engine constructor
+/// may rebuild its derived SHM; it cannot write database pages or WAL frames and
+/// cannot checkpoint. Both rehearsal and apply use this exact admission path.
+fn validate_doctor_backup_restore_candidate(
+    verification: &DoctorBackupVerification,
+    candidate_root: &Path,
+    candidate_db_path: &Path,
+    checksum_set: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut connection = crate::franken_sync::Connection::open_schema_only_with_wal_index_recovery(
+        candidate_db_path.to_string_lossy().into_owned(),
+    )
+    .map_err(|err| {
+        format!(
+            "private restore candidate admission failed ({:?})",
+            err.error_code()
+        )
+    })?;
+    let mut saw_ok = false;
+    let mut diagnostic_rows = 0usize;
+    let mut diagnostic_failure = None;
+    let probe = connection.query_with_params_for_each("PRAGMA quick_check(1);", &[], |row| {
+        diagnostic_rows += 1;
+        if diagnostic_rows > 8 {
+            diagnostic_failure = Some("private restore quick_check exceeded its diagnostic bound");
+            return Err(crate::franken_sync::FrankenError::Internal(
+                "private restore quick_check exceeded its diagnostic bound".to_string(),
+            ));
+        }
+        let diagnostic = row.get_typed::<String>(0).inspect_err(|_| {
+            diagnostic_failure =
+                Some("private restore quick_check returned an unreadable diagnostic");
+        })?;
+        let diagnostic = diagnostic.trim();
+        if diagnostic.eq_ignore_ascii_case("ok") {
+            saw_ok = true;
+        } else if !diagnostic.starts_with("note:") {
+            diagnostic_failure = Some("private restore quick_check reported damage");
+            return Err(crate::franken_sync::FrankenError::Internal(
+                "private restore quick_check reported damage".to_string(),
+            ));
+        }
+        Ok(())
+    });
+    let close = connection.close_without_checkpoint_in_place();
+    if close.is_err() {
+        connection.close_best_effort_in_place();
+    }
+    probe.map_err(|err| {
+        diagnostic_failure.map_or_else(
+            || {
+                format!(
+                    "private restore candidate quick_check failed ({:?}); live archive was not replaced",
+                    err.error_code()
+                )
+            },
+            |reason| format!("{reason}; live archive was not replaced"),
+        )
+    })?;
+    close.map_err(|err| {
+        format!(
+            "private restore candidate close failed ({:?})",
+            err.error_code()
+        )
+    })?;
+    if !saw_ok {
+        return Err(
+            "private restore candidate quick_check returned no successful verdict".to_string(),
+        );
+    }
+
+    let relative_key = |path: &Path| -> Result<String, String> {
+        let relative = path
+            .strip_prefix(candidate_root)
+            .map_err(|_| "restore component is outside its staging root".to_string())?;
+        Ok(relative.to_string_lossy().replace('\\', "/"))
+    };
+    for (suffix, expected) in [
+        ("", verification.prior_live_db_blake3.as_deref()),
+        ("-wal", verification.prior_live_wal_blake3.as_deref()),
+    ] {
+        let path = if suffix.is_empty() {
+            candidate_db_path.to_path_buf()
+        } else {
+            doctor_sqlite_sidecar_path(candidate_db_path, suffix)
+                .ok_or_else(|| "restore candidate DB has no file name".to_string())?
+        };
+        let key = relative_key(&path)?;
+        if let Some(expected) = expected {
+            let hash = file_blake3_hex(&path)?;
+            if hash != expected {
+                return Err(format!(
+                    "private restore component {key} changed during storage admission; live archive was not replaced"
+                ));
+            }
+            checksum_set.insert(key, hash);
+        } else {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    return Err(format!(
+                        "private restore candidate gained an unauthorized {suffix} component"
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "cannot inspect private restore {suffix} component: {err}"
+                    ));
+                }
+            }
+        }
+    }
+    let shm_path = doctor_sqlite_sidecar_path(candidate_db_path, "-shm")
+        .ok_or_else(|| "restore candidate DB has no file name".to_string())?;
+    let shm_key = relative_key(&shm_path)?;
+    match std::fs::symlink_metadata(&shm_path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            checksum_set.insert(shm_key, file_blake3_hex(&shm_path)?);
+        }
+        Ok(_) => return Err("private restore SHM is not a regular non-symlink file".to_string()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            checksum_set.remove(&shm_key);
+        }
+        Err(err) => return Err(format!("cannot inspect private restore SHM: {err}")),
+    }
+    Ok(())
 }
 
 fn write_doctor_restore_candidate_manifest(
@@ -55729,6 +60902,7 @@ fn write_doctor_restore_candidate_manifest(
         "artifact_count": checksum_set.len(),
         "checksum_set": checksum_set,
         "selected_authority": "verified_backup_restore",
+        "storage_probe_status": "passed",
         "created_at_ms": now_ms,
         "updated_at_ms": now_ms,
         "live_inventory_after": live_inventory,
@@ -55765,22 +60939,26 @@ fn run_doctor_backup_restore_rehearsal(
     let candidate_db_path = rehearsal_dir.join("candidate").join("agent_search.db");
     let mut blocked_reasons = Vec::new();
     let mut checksum_set = BTreeMap::new();
+    let mut storage_probe_status = "not_attempted";
     if !verification.restore_rehearsal_allowed {
         blocked_reasons.extend(verification.blocked_reasons.clone());
     } else {
-        match copy_doctor_backup_restore_bundle(verification, &candidate_db_path) {
+        match copy_doctor_backup_restore_bundle(verification, &rehearsal_dir, &candidate_db_path) {
             Ok(checksums) => checksum_set = checksums,
             Err(err) => blocked_reasons.push(err),
         }
         if blocked_reasons.is_empty() {
-            match open_franken_with_flags(
-                &candidate_db_path.to_string_lossy(),
-                FrankenOpenFlags::SQLITE_OPEN_READ_ONLY,
+            match validate_doctor_backup_restore_candidate(
+                verification,
+                &rehearsal_dir,
+                &candidate_db_path,
+                &mut checksum_set,
             ) {
-                Ok(connection) => drop(connection),
-                Err(err) => blocked_reasons.push(format!(
-                    "restore rehearsal frankensqlite probe failed: {err}"
-                )),
+                Ok(()) => storage_probe_status = "passed",
+                Err(err) => {
+                    storage_probe_status = "failed";
+                    blocked_reasons.push(err);
+                }
             }
         }
     }
@@ -55805,6 +60983,7 @@ fn run_doctor_backup_restore_rehearsal(
         "rehearsal_id": rehearsal_id,
         "backup_id": backup_id,
         "status": status,
+        "storage_probe_status": storage_probe_status,
         "started_at_ms": started_at_ms,
         "finished_at_ms": doctor_now_ms(),
         "candidate_db_path": candidate_db_path.display().to_string(),
@@ -55824,6 +61003,7 @@ fn run_doctor_backup_restore_rehearsal(
         "schema_version": 1,
         "rehearsal_id": receipt["rehearsal_id"],
         "status": status,
+        "storage_probe_status": storage_probe_status,
         "receipt_path": receipt_path.display().to_string(),
         "redacted_receipt_path": doctor_redacted_path(&receipt_path.display().to_string(), data_dir),
         "receipt_blake3": receipt_blake3,
@@ -55979,16 +61159,26 @@ fn run_doctor_backup_restore_apply(
         .join(format!("{started_at_ms}-{backup_id}"));
     let candidate_db_path = candidate_dir.join("database").join("candidate.db");
     let mut blocked_reasons = Vec::new();
-    match copy_doctor_backup_restore_bundle(verification, &candidate_db_path) {
-        Ok(checksum_set) => {
-            if let Err(err) = write_doctor_restore_candidate_manifest(
-                db_path,
-                &index_path,
+    match copy_doctor_backup_restore_bundle(verification, &candidate_dir, &candidate_db_path) {
+        Ok(mut checksum_set) => {
+            match validate_doctor_backup_restore_candidate(
+                verification,
                 &candidate_dir,
-                backup_id,
-                checksum_set,
+                &candidate_db_path,
+                &mut checksum_set,
             ) {
-                blocked_reasons.push(err);
+                Ok(()) => {
+                    if let Err(err) = write_doctor_restore_candidate_manifest(
+                        db_path,
+                        &index_path,
+                        &candidate_dir,
+                        backup_id,
+                        checksum_set,
+                    ) {
+                        blocked_reasons.push(err);
+                    }
+                }
+                Err(err) => blocked_reasons.push(err),
             }
         }
         Err(err) => blocked_reasons.push(err),
@@ -56089,6 +61279,7 @@ pub(crate) fn run_doctor_backups_impl(
                         "manifest_blake3": verification.manifest_blake3,
                         "verification_status": verification.status,
                         "restore_rehearsal_allowed": verification.restore_rehearsal_allowed,
+                        "storage_probe_status": verification.storage_probe_status,
                         "sidecar_bundle_status": verification.sidecar_bundle_status,
                         "artifact_count": verification.artifact_count,
                         "total_size_bytes": verification.total_size_bytes,
@@ -58234,7 +63425,7 @@ fn run_doctor_emit_capabilities(structured_format: Option<RobotFormat>) -> CliRe
         "env_vars": [
             {"name": "CASS_IGNORE_SOURCES_CONFIG", "purpose": "test isolation"},
             {"name": "CASS_LEXICAL_PUBLISH_BACKUP_RETENTION", "purpose": "lexical backup retention limit"},
-            {"name": "CASS_SEMANTIC_EMBEDDER", "purpose": "force hash embedder even when ML model is installed"},
+            {"name": "CASS_SEMANTIC_EMBEDDER", "purpose": "select a local semantic backend or an explicitly consented external provider"},
             {"name": "CASS_TEST_DOCTOR_CANDIDATE_PROMOTION_FAILPOINT", "purpose": "test failpoint"},
             {"name": "CASS_TEST_DOCTOR_RENAME_FAILURE", "purpose": "test failpoint"}
             // Pass-11 fix: removed the previously-advertised
@@ -60529,12 +65720,26 @@ fn doctor_baseline_resolve_path(
             .join("baselines")
             .join(format!("{baseline_id}.json"))
     };
-    if path.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::ParentDir | std::path::Component::Prefix(_)
-        )
-    }) {
+    // A relative request must be plain names: on Windows a drive-relative
+    // (`C:name`) or rooted (`\name`) path is not absolute, and `join` would
+    // let it replace the baselines directory. The resolved path itself may
+    // carry a drive prefix: every absolute Windows path does, the data dir's
+    // included, so refusing one refused every baseline on Windows
+    // (coding_agent_session_search-if17v).
+    let relative_request_escapes = requested_path.is_some_and(|requested| {
+        !requested.is_absolute()
+            && requested.components().any(|component| {
+                !matches!(
+                    component,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
+    });
+    if relative_request_escapes
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
         return Err(CliError {
             code: 2,
             kind: "usage",
@@ -60574,6 +65779,67 @@ fn doctor_baseline_resolve_path(
         })?;
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod doctor_baseline_path_tests {
+    use super::doctor_baseline_resolve_path;
+    use std::path::{Path, PathBuf};
+
+    fn refused(data_dir: &Path, requested: &str) -> bool {
+        doctor_baseline_resolve_path(data_dir, "id", Some(&PathBuf::from(requested)), false)
+            .is_err_and(|error| error.kind == "usage")
+    }
+
+    #[test]
+    fn baseline_ids_and_plain_relative_paths_resolve_under_the_baselines_dir() {
+        let data_dir = std::env::temp_dir().join("cass-baseline-paths");
+        let baselines = data_dir.join("doctor").join("baselines");
+        assert_eq!(
+            doctor_baseline_resolve_path(&data_dir, "known-good", None, false).unwrap(),
+            baselines.join("known-good.json")
+        );
+        assert_eq!(
+            doctor_baseline_resolve_path(
+                &data_dir,
+                "id",
+                Some(&PathBuf::from("nested/known-good.json")),
+                false
+            )
+            .unwrap(),
+            baselines.join("nested").join("known-good.json")
+        );
+        assert!(refused(&data_dir, "../escape.json"));
+        assert!(refused(&data_dir, "nested/../../escape.json"));
+    }
+
+    /// Every absolute Windows path has a drive prefix, the data dir's
+    /// included, so refusing any prefix refused every baseline on Windows
+    /// (coding_agent_session_search-if17v).
+    #[cfg(windows)]
+    #[test]
+    fn windows_baselines_keep_the_drive_and_refuse_drive_relative_requests() {
+        let data_dir = PathBuf::from(r"C:\Users\x\cass-data");
+        assert_eq!(
+            doctor_baseline_resolve_path(&data_dir, "known-good", None, false).unwrap(),
+            PathBuf::from(r"C:\Users\x\cass-data\doctor\baselines\known-good.json")
+        );
+        assert_eq!(
+            doctor_baseline_resolve_path(
+                &data_dir,
+                "id",
+                Some(&PathBuf::from(r"D:\exports\known-good.json")),
+                false
+            )
+            .unwrap(),
+            PathBuf::from(r"D:\exports\known-good.json")
+        );
+        // Not absolute on Windows, and `join` would let each replace the
+        // baselines directory.
+        assert!(refused(&data_dir, "D:escape.json"));
+        assert!(refused(&data_dir, r"\escape.json"));
+        assert!(refused(&data_dir, r"D:\exports\..\escape.json"));
+    }
 }
 
 fn doctor_baseline_write_path_is_safe(data_dir: &Path, baseline_path: &Path) -> Result<(), String> {
@@ -61700,12 +66966,25 @@ fn doctor_candidate_promotion_record_derived_metadata(
 fn doctor_candidate_promotion_derived_status(
     live_inventory_before: &DoctorCandidateLiveInventory,
     candidate_db_blake3: Option<&str>,
+    candidate_wal_blake3: Option<&str>,
 ) -> (String, bool, bool) {
     if !live_inventory_before.index_exists {
         return ("no-live-derived-index-to-promote".to_string(), false, false);
     }
+    // Committed rows can live entirely in WAL while the checkpointed DB bytes
+    // stay unchanged. SHM only indexes those WAL frames and is rebuildable.
+    let same_wal = match (
+        live_inventory_before.db_wal_exists,
+        live_inventory_before.db_wal_blake3.as_deref(),
+        candidate_wal_blake3,
+    ) {
+        (false, None, None) => true,
+        (true, Some(live), Some(candidate)) => live == candidate,
+        _ => false,
+    };
     if live_inventory_before.db_blake3.as_deref().is_some()
         && live_inventory_before.db_blake3.as_deref() == candidate_db_blake3
+        && same_wal
     {
         return (
             "live-derived-assets-reusable-same-archive-identity".to_string(),
@@ -62500,7 +67779,28 @@ fn promote_doctor_reconstruct_candidate_bundle(
         &manifest,
         &live_inventory_before,
     );
+    let candidate_checksums = manifest
+        .get("checksum_set")
+        .and_then(serde_json::Value::as_object);
     for item in &mut bundle_items {
+        if item.suffix != "-shm" {
+            let recorded = candidate_checksums
+                .is_some_and(|checksums| checksums.contains_key(&item.manifest_relative_path));
+            if recorded && !item.candidate_exists {
+                report.blocked_reasons.push(format!(
+                    "candidate sqlite bundle component {} is recorded in the completed manifest but is missing",
+                    item.manifest_relative_path
+                ));
+                continue;
+            }
+            if item.candidate_exists && item.expected_candidate_blake3.is_none() {
+                report.blocked_reasons.push(format!(
+                    "candidate sqlite bundle component {} has no checksum in the completed manifest",
+                    item.manifest_relative_path
+                ));
+                continue;
+            }
+        }
         if item.suffix.is_empty() && !item.candidate_exists {
             report.blocked_reasons.push(format!(
                 "candidate archive bundle is missing required DB component {}",
@@ -62571,10 +67871,20 @@ fn promote_doctor_reconstruct_candidate_bundle(
         // `-shm` is transient and excluded from the completeness contract
         // (see the per-item warning above); only WAL carries data.
         .filter(|item| item.suffix != "-shm")
-        .all(|item| !item.live_exists || item.candidate_exists);
+        .all(|item| {
+            if item.candidate_exists {
+                item.candidate_blake3.is_some()
+                    && item.candidate_blake3 == item.expected_candidate_blake3
+            } else {
+                !item.live_exists
+                    && !candidate_checksums.is_some_and(|checksums| {
+                        checksums.contains_key(&item.manifest_relative_path)
+                    })
+            }
+        });
     if !report.sidecar_bundle_complete {
         report.blocked_reasons.push(
-            "sqlite sidecar bundle is incomplete; every live WAL component must have a verified candidate replacement"
+            "sqlite sidecar bundle is incomplete; candidate WAL must match the completed manifest and replace any live WAL"
                 .to_string(),
         );
     }
@@ -62622,8 +67932,16 @@ fn promote_doctor_reconstruct_candidate_bundle(
         .find(|item| item.suffix.is_empty())
         .and_then(|item| item.candidate_blake3.clone())
         .unwrap_or_default();
+    let candidate_wal_blake3 = bundle_items
+        .iter()
+        .find(|item| item.suffix == "-wal")
+        .and_then(|item| item.candidate_blake3.as_deref());
     let (derived_status, lexical_rebuild_required, semantic_rebuild_required) =
-        doctor_candidate_promotion_derived_status(&live_inventory_before, Some(&source_hash));
+        doctor_candidate_promotion_derived_status(
+            &live_inventory_before,
+            Some(&source_hash),
+            candidate_wal_blake3,
+        );
     report.derived_assets_consistency_status = derived_status;
     report.derived_lexical_rebuild_required = lexical_rebuild_required;
     report.derived_semantic_rebuild_required = semantic_rebuild_required;
@@ -65675,7 +70993,7 @@ fn build_cleanup_doctor_plan(
         actions,
         artifact_manifest: doctor_artifact_manifest(artifacts),
         event_log: DoctorEventLogMetadata::default(),
-        forensic_bundle: result.forensic_bundle.clone(),
+        forensic_bundle: doctor_forensic_bundle_receipt_ref(&result.forensic_bundle),
         selected_authorities,
         rejected_authorities: Vec::new(),
         blocked_reasons: result.blocked_reasons.clone(),
@@ -67376,7 +72694,7 @@ fn finalize_cleanup_apply_contract(
         verification_outcomes,
         remaining_risk,
         event_log,
-        forensic_bundle: plan.forensic_bundle.clone(),
+        forensic_bundle: doctor_forensic_bundle_receipt_ref(&plan.forensic_bundle),
         artifact_manifest: artifact_manifest.clone(),
         artifact_checksums,
         drift_detection_status: artifact_manifest.drift_detection_status,
@@ -67466,6 +72784,8 @@ struct DiagQuarantineSummary {
 #[derive(Debug, Clone, Serialize, Default)]
 struct DiagQuarantineReport {
     summary: DiagQuarantineSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lexical_rebuild_quarantine: Option<crate::search::lexical_quarantine_diagnostics::Report>,
     quarantined_artifacts: Vec<DiagQuarantineInspectionArtifact>,
     failed_seed_bundle_files: Vec<DiagQuarantineArtifact>,
     retained_publish_backups: Vec<DiagQuarantineArtifact>,
@@ -68098,7 +73418,12 @@ fn collect_diag_lexical_manifest_entries(
         }
     }
 
-    for entry in walkdir::WalkDir::new(manifest_root).follow_links(false) {
+    for entry in walkdir::WalkDir::new(manifest_root)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_entry(crate::search::lexical_quarantine_diagnostics::generation_walk_entry)
+    {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -68453,7 +73778,8 @@ fn apply_diag_quarantine_cleanup(
             required_min_age_seconds: None,
         });
         let mutation_ended_at_ms = doctor_now_ms();
-        mutation_receipt.forensic_bundle = result.forensic_bundle.clone();
+        mutation_receipt.forensic_bundle =
+            doctor_forensic_bundle_receipt_ref(&result.forensic_bundle);
         match mutation_receipt.status {
             DoctorActionStatus::Applied => {
                 let reclaimed_bytes = mutation_receipt.affected_bytes;
@@ -68570,7 +73896,8 @@ fn apply_diag_quarantine_cleanup(
                 required_min_age_seconds: None,
             });
             let mutation_ended_at_ms = doctor_now_ms();
-            mutation_receipt.forensic_bundle = result.forensic_bundle.clone();
+            mutation_receipt.forensic_bundle =
+                doctor_forensic_bundle_receipt_ref(&result.forensic_bundle);
             match mutation_receipt.status {
                 DoctorActionStatus::Applied => {
                     let reclaimed_bytes = mutation_receipt.affected_bytes;
@@ -75776,6 +81103,18 @@ mod doctor_asset_taxonomy_tests {
             file_blake3_hex(&manifest_path).expect("manifest hash"),
             bundle.checksum_blake3.clone().expect("metadata checksum")
         );
+        let mut expected_reference = serde_json::to_value(&bundle).expect("bundle metadata");
+        expected_reference["artifacts"] = serde_json::json!([]);
+        assert_eq!(
+            serde_json::to_value(doctor_forensic_bundle_receipt_ref(&bundle))
+                .expect("receipt reference"),
+            expected_reference,
+            "receipts must retain all identity and safety fields without duplicating the inventory"
+        );
+        assert!(
+            !bundle.artifacts.is_empty(),
+            "referencing a bundle must leave its owning inventory intact"
+        );
         let env_metadata_path = PathBuf::from(bundle.path.as_deref().expect("bundle path"))
             .join("metadata")
             .join("env-metadata.json");
@@ -75816,6 +81155,53 @@ mod doctor_asset_taxonomy_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn doctor_forensic_bundle_receipt_ref_bounds_inventory_fanout() {
+        let artifact = DoctorForensicBundleArtifact {
+            artifact_kind: "raw_mirror_manifest".to_string(),
+            source_path: "/archive/raw-mirror/manifest.json".to_string(),
+            redacted_source_path: "[cass-data]/raw-mirror/manifest.json".to_string(),
+            checksum_blake3: Some("ab".repeat(32)),
+            copied: true,
+            ..DoctorForensicBundleArtifact::default()
+        };
+        let bundle = DoctorForensicBundleMetadata {
+            bundle_id: Some("archive-backfill".to_string()),
+            manifest_path: Some("/archive/doctor/manifest.json".to_string()),
+            checksum_blake3: Some("cd".repeat(32)),
+            status: "captured".to_string(),
+            artifact_count: 4096,
+            copied_artifact_count: 4096,
+            sidecar_complete: true,
+            redaction_status: "redacted".to_string(),
+            artifacts: vec![artifact; 4096],
+            ..DoctorForensicBundleMetadata::default()
+        };
+        let references = (0..256)
+            .map(|_| doctor_forensic_bundle_receipt_ref(&bundle))
+            .collect::<Vec<_>>();
+        assert!(references.iter().all(|reference| {
+            reference.artifacts.is_empty()
+                && reference.artifact_count == 4096
+                && reference.checksum_blake3 == bundle.checksum_blake3
+        }));
+        let reference_bytes = serde_json::to_vec(&references).expect("serialize references");
+        let bundle_bytes = serde_json::to_vec(&bundle).expect("serialize full bundle");
+        assert!(
+            reference_bytes.len() < bundle_bytes.len(),
+            "hundreds of receipts must not multiply the archive-sized inventory in robot output"
+        );
+        assert_eq!(bundle.artifacts.len(), 4096);
+
+        let failed = doctor_forensic_bundle_failed("required SQLite sidecar could not be captured");
+        assert_eq!(
+            serde_json::to_value(doctor_forensic_bundle_receipt_ref(&failed))
+                .expect("failed reference"),
+            serde_json::to_value(&failed).expect("failed bundle"),
+            "failure and sidecar refusal must survive reference projection"
+        );
     }
 
     fn test_doctor_raw_mirror_report_for_candidate(data_dir: &Path) -> DoctorRawMirrorReport {
@@ -79206,6 +84592,63 @@ paths = ["~/.claude/projects"]
         assert_eq!(full_meta["full_details_command"], serde_json::Value::Null);
     }
 
+    /// f3grf: archives indexed before the fix hold, for every Claude source, a
+    /// pre-parse manifest under provider `claude` beside the linked
+    /// `claude_code` one. Same bytes at the same path are not unlinked
+    /// evidence; a different file, or the same path with other bytes, is.
+    #[test]
+    fn f3grf_coverage_counts_alias_captures_apart_from_unlinked_manifests() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let sessions_dir = data_dir.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+        let claude_source = sessions_dir.join("claude-session.jsonl");
+        let claude_bytes = b"{\"type\":\"user\",\"text\":\"claude\"}\n";
+        let link = DoctorRawMirrorDbLink {
+            conversation_id: Some(1),
+            message_count: Some(2),
+            source_path: Some(claude_source.display().to_string()),
+            started_at_ms: Some(1_700_000_000_000),
+        };
+        let write = |provider: &str, path: &Path, bytes: &[u8], links| {
+            let manifest =
+                raw_mirror_test_manifest(&data_dir, provider, "local", path, bytes, links);
+            write_raw_mirror_test_manifest(&data_dir, &manifest, bytes);
+        };
+        write("claude_code", &claude_source, claude_bytes, vec![link]);
+        write("claude", &claude_source, claude_bytes, Vec::new());
+        // Unlinked evidence that must still count: the same path with older
+        // bytes, and a file no archive row names.
+        write(
+            "claude",
+            &claude_source,
+            b"{\"type\":\"user\",\"text\":\"earlier\"}\n",
+            Vec::new(),
+        );
+        write(
+            "codex",
+            &sessions_dir.join("orphan.jsonl"),
+            b"{\"type\":\"message\",\"text\":\"orphan\"}\n",
+            Vec::new(),
+        );
+        let raw_mirror = collect_doctor_raw_mirror_report(&data_dir);
+        assert_eq!(raw_mirror.manifests.len(), 4);
+        let source_inventory =
+            build_doctor_source_inventory_report(&data_dir, true, None, Vec::new(), Vec::new());
+
+        let summary = build_doctor_coverage_summary(
+            &source_inventory,
+            &raw_mirror,
+            &DoctorRawMirrorBackfillReport::default(),
+            &[],
+        );
+
+        assert_eq!(summary.raw_mirror_db_link_count, 1);
+        assert_eq!(summary.mirror_alias_of_linked_count, 1);
+        assert_eq!(summary.mirror_without_db_link_count, 2);
+        assert!(summary.coverage_reducing_live_source_rebuild_refused);
+    }
+
     #[test]
     fn doctor_coverage_summary_classifies_ledger_gaps_and_confidence_tiers() {
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -80251,7 +85694,7 @@ paths = ["~/.claude/projects"]
         assert_eq!(report.summary.verified_blob_count, 5);
         let manifest = report.manifests.first().expect("chunked manifest report");
         assert_eq!(manifest.status, "verified");
-        assert_eq!(manifest.storage_kind, "fixed_chunks_v1");
+        assert_eq!(manifest.storage_kind, "fixed_chunks_v2");
         assert_eq!(manifest.chunk_count, 4);
         assert_eq!(
             manifest.source_content_blake3,
@@ -80267,7 +85710,7 @@ paths = ["~/.claude/projects"]
         let payload = serde_json::to_value(&report).expect("raw mirror report JSON");
         assert_eq!(
             payload["manifests"][0]["storage_kind"].as_str(),
-            Some("fixed_chunks_v1")
+            Some("fixed_chunks_v2")
         );
         assert_eq!(payload["manifests"][0]["chunk_count"].as_u64(), Some(4));
         assert!(
@@ -80280,7 +85723,120 @@ paths = ["~/.claude/projects"]
             std::fs::read(&source_path).expect("source remains untouched"),
             source_bytes
         );
-        assert_eq!(captured.storage_kind, "fixed_chunks_v1");
+        assert_eq!(captured.storage_kind, "fixed_chunks_v2");
+    }
+
+    #[test]
+    fn gh562_doctor_reconstructs_compressed_sources_and_refuses_later_blob_corruption() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let source_path = temp.path().join("compressed-source.jsonl");
+        let source = b"{\"type\":\"message\",\"text\":\"preserved compressed private evidence\"}\n"
+            .repeat(1024);
+        std::fs::write(&source_path, &source).expect("write compressible source");
+        let captured = crate::raw_mirror::capture_source_file_with_chunk_policy(
+            crate::raw_mirror::RawMirrorCaptureInput {
+                data_dir: &data_dir,
+                provider: "codex",
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &source_path,
+                db_links: &[],
+            },
+            1,
+            4096,
+        )
+        .expect("capture compressed source");
+        let root = doctor_raw_mirror_root(&data_dir);
+        let manifest_path = root.join(&captured.manifest_relative_path);
+        let encoded_manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("manifest"))
+                .expect("manifest JSON");
+        let compressed_chunk = encoded_manifest["content_storage"]["chunks"]
+            .as_array()
+            .expect("chunks")
+            .iter()
+            .find(|chunk| chunk["encoding"] == "zstd")
+            .expect("fixture must exercise the real compressed reader");
+
+        let report = collect_doctor_raw_mirror_report_with_threshold(&data_dir, u64::MAX);
+        assert_eq!(report.status, "verified");
+        let manifest = report.manifests.first().expect("compressed report");
+        assert_eq!(manifest.storage_kind, "fixed_chunks_v2");
+        assert_eq!(manifest.compression_state, "per_chunk");
+        assert_eq!(
+            manifest.compression.uncompressed_size_bytes,
+            Some(source.len() as u64)
+        );
+        assert!(doctor_raw_mirror_compression_supported(
+            &manifest.compression,
+            &manifest.storage_kind,
+            manifest.source_size_bytes,
+        ));
+        assert_eq!(
+            doctor_candidate_read_verified_raw_mirror_blob(&data_dir, manifest)
+                .expect("reconstruct compressed evidence"),
+            source
+        );
+        let metadata = doctor_raw_mirror_amplification_version_from_manifest_path(
+            &data_dir,
+            &root,
+            &manifest_path,
+        )
+        .expect("metadata-only inventory admits supported compressed chunks");
+        let reported_physical_bytes: u64 = metadata.stored_blobs.iter().map(|(_, size)| size).sum();
+        assert!(reported_physical_bytes < source.len() as u64);
+        let json = serde_json::to_string(&report).expect("report JSON");
+        assert!(!json.contains("preserved compressed private evidence"));
+
+        let blob_path = root.join(
+            compressed_chunk["blob_relative_path"]
+                .as_str()
+                .expect("compressed blob path"),
+        );
+        let mut bytes = std::fs::read(&blob_path).expect("stored frame");
+        bytes[0] ^= 1;
+        std::fs::write(&blob_path, bytes).expect("corrupt physical compressed bytes");
+        assert!(
+            doctor_candidate_read_verified_raw_mirror_blob(&data_dir, manifest).is_err(),
+            "a retained verified report cannot authorize changed stored bytes"
+        );
+        let corrupted = collect_doctor_raw_mirror_report_with_threshold(&data_dir, u64::MAX);
+        assert_eq!(corrupted.status, "warn");
+        assert!(!doctor_raw_mirror_manifest_is_verified(
+            &corrupted.manifests[0]
+        ));
+        assert_eq!(
+            std::fs::read(&source_path).expect("source untouched"),
+            source
+        );
+    }
+
+    #[test]
+    fn gh562_doctor_refuses_per_chunk_envelope_on_legacy_whole_blob() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let source_path = temp.path().join("invalid-envelope.jsonl");
+        let bytes = b"{\"text\":\"unchanged evidence\"}\n";
+        let mut manifest =
+            raw_mirror_test_manifest(&data_dir, "codex", "local", &source_path, bytes, Vec::new());
+        manifest.compression.state = "per_chunk".to_string();
+        manifest.manifest_blake3 = Some(doctor_raw_mirror_manifest_blake3(&manifest));
+        let (_, manifest_path) = write_raw_mirror_test_manifest(&data_dir, &manifest, bytes);
+        let report = collect_doctor_raw_mirror_report_with_threshold(&data_dir, u64::MAX);
+        let invalid = &report.manifests[0];
+        assert_eq!(invalid.status, "invalid_manifest");
+        assert!(!doctor_raw_mirror_manifest_is_verified(invalid));
+        assert!(doctor_candidate_read_verified_raw_mirror_blob(&data_dir, invalid).is_err());
+        assert!(
+            doctor_raw_mirror_amplification_version_from_manifest_path(
+                &data_dir,
+                &doctor_raw_mirror_root(&data_dir),
+                &manifest_path,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -80357,7 +85913,7 @@ paths = ["~/.claude/projects"]
         let (by_conversation_id, by_source_key) = doctor_raw_mirror_existing_evidence_maps(&report);
         let expected_source_blake3 = blake3::hash(&second_bytes).to_hex().to_string();
         let linked = by_conversation_id
-            .get(&7)
+            .get(&(7, source_path.display().to_string()))
             .expect("newest conversation-linked evidence");
         assert_eq!(linked.source_content_blake3, expected_source_blake3);
         assert_ne!(
@@ -80419,7 +85975,7 @@ paths = ["~/.claude/projects"]
         );
         assert_eq!(
             reclassified_receipt.raw_mirror_storage_kind.as_deref(),
-            Some("fixed_chunks_v1")
+            Some("fixed_chunks_v2")
         );
         assert_eq!(reclassified_receipt.raw_mirror_chunk_count, Some(3));
 
@@ -80446,6 +86002,84 @@ paths = ["~/.claude/projects"]
             &mut receipt,
             linked
         ));
+    }
+
+    /// zp0fp: a reconstruct promotion numbers conversations anew, so a raw
+    /// mirror manifest keeps a db link to its source's id in the replaced
+    /// archive while that id now names another source. Evidence is matched
+    /// by conversation id and source path, so neither source is compared with
+    /// the other's digest (`live_source_changed`), whichever was captured
+    /// last. Keyed by id alone, conversation 2 (source A) got source B's
+    /// newer evidence and was reported as a changed live source.
+    #[test]
+    fn raw_mirror_backfill_ignores_db_links_whose_id_now_names_another_source() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let capture = |name: &str, bytes: &[u8], old_id: i64, new_id: i64| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, bytes).expect("write source");
+            let links = [old_id, new_id].map(|id| crate::raw_mirror::RawMirrorDbLink {
+                conversation_id: Some(id),
+                message_count: Some(1),
+                source_path: Some(path.display().to_string()),
+                started_at_ms: Some(1_733_000_000_000),
+            });
+            let record = crate::raw_mirror::capture_source_file_with_chunk_policy(
+                crate::raw_mirror::RawMirrorCaptureInput {
+                    data_dir: &data_dir,
+                    provider: "codex",
+                    source_id: "local",
+                    origin_kind: "local",
+                    origin_host: None,
+                    source_path: &path,
+                    db_links: &links,
+                },
+                1 << 20,
+                1 << 16,
+            )
+            .expect("capture source");
+            (path, record.manifest_id)
+        };
+        // Source A was conversation 1 in the replaced archive and is 2 now;
+        // source B was 2 and is 1. B is captured last, so it is the newer
+        // evidence for both ids.
+        let (path_a, manifest_a) = capture("a.jsonl", b"alpha source bytes", 1, 2);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (path_b, manifest_b) = capture("b.jsonl", b"bravo source bytes", 2, 1);
+
+        let report = collect_doctor_raw_mirror_report_with_threshold(&data_dir, u64::MAX);
+        let (by_conversation_id, by_source_key) = doctor_raw_mirror_existing_evidence_maps(&report);
+        for (conversation_id, path, manifest_id) in
+            [(1, &path_b, &manifest_b), (2, &path_a, &manifest_a)]
+        {
+            let candidate = DoctorRawMirrorBackfillCandidate {
+                conversation_id,
+                provider: "codex".to_string(),
+                source_path: Some(path.display().to_string()),
+                source_id: "local".to_string(),
+                origin_host: None,
+                origin_kind: Some("local".to_string()),
+                started_at_ms: Some(1_733_000_000_000),
+                message_count: 1,
+            };
+            let receipt = doctor_raw_mirror_backfill_candidate_receipt(
+                &data_dir,
+                &candidate,
+                &by_conversation_id,
+                &by_source_key,
+                &mut HashMap::new(),
+                false,
+            );
+            assert_eq!(
+                receipt.action, "already_raw_source_captured",
+                "conversation {conversation_id}"
+            );
+            assert_eq!(
+                receipt.raw_mirror_manifest_id.as_deref(),
+                Some(manifest_id.as_str()),
+                "conversation {conversation_id}"
+            );
+        }
     }
 
     #[test]
@@ -80528,7 +86162,7 @@ paths = ["~/.claude/projects"]
         std::fs::write(&source_path, bytes).unwrap();
         let before = std::fs::metadata(&source_path).unwrap().modified().unwrap();
         let mut cache = HashMap::new();
-        for provider in ["shelley", "grok_bot"] {
+        for provider in ["shelley", "grok_bot", "pi_durable", "zcode"] {
             for origin in ["local", "ssh"] {
                 for apply in [false, true] {
                     let candidate = DoctorRawMirrorBackfillCandidate {
@@ -80555,10 +86189,11 @@ paths = ["~/.claude/projects"]
                     assert!(!receipt.raw_source_captured);
                     assert!(!receipt.raw_mirror_db_linked);
                     assert!(!receipt.db_projection_only);
-                    let variable = if provider == "shelley" {
-                        "CASS_SHELLEY_DB"
-                    } else {
-                        "CASS_GROK_BOT_DATA_ROOT"
+                    let variable = match provider {
+                        "shelley" => "CASS_SHELLEY_DB",
+                        "grok_bot" => "CASS_GROK_BOT_DATA_ROOT",
+                        "zcode" => "ZCODE_SESSION_DB_PATH",
+                        _ => "PI_CODING_AGENT_DIR",
                     };
                     assert!(
                         receipt
@@ -80605,6 +86240,57 @@ paths = ["~/.claude/projects"]
         );
         assert_eq!(receipt.action, "would_capture_live_source");
         assert!(doctor_raw_mirror_backfill_receipt_would_mutate(&receipt));
+    }
+
+    #[test]
+    fn gh573_doctor_refuses_zcode_marker_under_another_provider_label() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("cass-data");
+        let source_path = temp.path().join("copied-history.sqlite3");
+        let connection =
+            crate::franken_sync::Connection::open(source_path.to_string_lossy().as_ref())?;
+        connection.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             CREATE TABLE zcode_database_identity (id TEXT PRIMARY KEY);
+             CREATE TABLE local_setting (value TEXT);
+             INSERT INTO local_setting VALUES ('private-settings-must-not-be-copied');",
+        )?;
+        connection.close()?;
+        let bytes = std::fs::read(&source_path)?;
+        let modified = std::fs::metadata(&source_path)?.modified()?;
+        let mut cache = HashMap::new();
+        for provider in ["opencode", "claude_code"] {
+            for apply in [false, true] {
+                let candidate = DoctorRawMirrorBackfillCandidate {
+                    conversation_id: 17,
+                    provider: provider.into(),
+                    source_path: Some(source_path.display().to_string()),
+                    source_id: "local".into(),
+                    origin_host: None,
+                    origin_kind: Some("local".into()),
+                    started_at_ms: None,
+                    message_count: 1,
+                };
+                let receipt = doctor_raw_mirror_backfill_candidate_receipt(
+                    &data_dir,
+                    &candidate,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &mut cache,
+                    apply,
+                );
+                assert_eq!(receipt.action, "disabled_sensitive_container");
+                assert!(!doctor_raw_mirror_backfill_receipt_would_mutate(&receipt));
+                assert!(!receipt.raw_source_captured);
+                assert!(!receipt.raw_mirror_db_linked);
+                assert!(receipt.source_stat_snapshot.is_none());
+            }
+        }
+        assert!(cache.is_empty());
+        assert!(!data_dir.exists());
+        assert_eq!(std::fs::read(&source_path)?, bytes);
+        assert_eq!(std::fs::metadata(&source_path)?.modified()?, modified);
+        Ok(())
     }
 
     #[test]
@@ -80792,7 +86478,7 @@ paths = ["~/.claude/projects"]
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("raw_mirror.size")
-                    && warning.contains("cass mirror prune --older-than 90d --json")),
+                    && warning.contains("cass mirror prune --keep-latest 1 --json")),
             "raw mirror size warning should include the canonical prune dry-run: {report:#?}"
         );
     }
@@ -84334,6 +90020,7 @@ fn run_guide(
 ) -> CliResult<()> {
     let mut intent = intent_words.join(" ");
     let data_dir = data_dir_override.clone().unwrap_or_else(default_data_dir);
+    let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
 
     // Fixture mode: facts (and optionally a default intent) from a checked-in file.
     let (mut facts, source_kind, fixture_id, fixture_context): (
@@ -84373,7 +90060,6 @@ fn run_guide(
         (facts, "fixture", id, Some(parsed))
     } else {
         // Live mode: derive the determinable facts from one state snapshot.
-        let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
         let state = state_meta_json(&data_dir, &db_path, 300, true);
         let db_present = state
             .pointer("/database/exists")
@@ -84432,6 +90118,7 @@ fn run_guide(
             source_kind,
             fixture_context: fixture_context.as_ref(),
             data_dir: &data_dir,
+            db_path: Some(&db_path),
         },
     );
 
@@ -84921,6 +90608,15 @@ fn probe_daemon_runtime_for_diagnostics(
     }
 }
 
+/// The status/health warning for conversations the watcher keeps deferring
+/// after a bounded-guard NoMem (GH#510). They are not quarantined, but they are
+/// missing from search until one ingests.
+fn watch_nomem_deferral_warning(deferred_conversations: u64) -> String {
+    format!(
+        "{deferred_conversations} conversation(s) are deferred by the watcher after repeated bounded-allocation NoMem and are missing from search until they ingest; `cass quarantine list --json` lists them"
+    )
+}
+
 fn run_status(
     data_dir_override: &Option<PathBuf>,
     db_override: Option<PathBuf>,
@@ -84939,6 +90635,10 @@ fn run_status(
     // a parseable partial result (with timed_out + skipped_sections) instead of
     // blocking on a slow filesystem/coverage scan.
     let status_budget = crate::robot_budget_envelope::RobotBudget::new(status_budget_ms());
+    // GH #542: a small last-run receipt keeps capture-budget failures visible
+    // without traversing the mirror or delaying the fast readiness surfaces.
+    let raw_mirror_capture = crate::raw_mirror::capture_status(&data_dir);
+    let raw_mirror_warning = crate::raw_mirror::capture_status_warning(&raw_mirror_capture);
     let mut state = state_meta_json_for_status(&data_dir, &db_path, stale_threshold);
     refresh_state_database_counts_if_needed(&mut state, &db_path, "status");
     maybe_test_status_delay();
@@ -84971,6 +90671,11 @@ fn run_status(
         .and_then(|i| i.get("age_seconds"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    let source_scan = state.get("source_scan").cloned().unwrap_or_default();
+    let source_scan_overdue = source_scan
+        .get("overdue")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
     let is_stale = state
         .get("index")
         .and_then(|i| i.get("stale"))
@@ -85083,6 +90788,11 @@ fn run_status(
         .map(str::to_string);
     let live_integrity_corrupt = db_integrity == "corrupt";
     let mut warnings = Vec::<String>::new();
+    if source_scan_overdue {
+        warnings.push(
+            "Source scan is overdue; index.fresh describes the searchable index against the database, not whether source files have been checked recently".to_string(),
+        );
+    }
     if live_integrity_corrupt {
         warnings.push(db_integrity_hint.clone().unwrap_or_else(|| {
             "the canonical archive's stored pages are malformed (bounded real-column probe); do NOT run 'cass index' — run 'cass doctor --check' and recover first".to_string()
@@ -85094,8 +90804,20 @@ fn run_status(
         ));
     } else if quarantined_conversations > 0 {
         warnings.push(format!(
-            "{quarantined_conversations} conversation(s) are quarantined after irreducible ingest OOM; search remains usable for the rest of the archive"
+            "{quarantined_conversations} conversation(s) are excluded from search after ingest quarantine; search remains usable for the rest of the archive, and `cass quarantine list --json` names them and says whether a retry can help"
         ));
+    }
+    let deferred_conversations = state
+        .get("ingest_quarantine")
+        .and_then(|q| q.get("deferred_conversations"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if deferred_conversations > 0 {
+        warnings.push(watch_nomem_deferral_warning(deferred_conversations));
+    }
+
+    if let Some(warning) = &raw_mirror_warning {
+        warnings.push(warning.clone());
     }
 
     let db_available = db_opened || (db_exists && db_open_retryable);
@@ -85120,6 +90842,7 @@ fn run_status(
                 .to_string(),
         );
     }
+    let canonical_archive_corrupt = live_integrity_corrupt || attested_integrity_failure;
     let healthy = db_exists
         && db_available
         && index_exists
@@ -85127,8 +90850,7 @@ fn run_status(
         && !rebuild_active
         && !index_empty_with_messages
         && !ingest_quarantine_critical
-        && !attested_integrity_failure
-        && !live_integrity_corrupt;
+        && !canonical_archive_corrupt;
     // Stalled rebuilds are reported as a distinct status so operators
     // can tell a wedged indexer apart from a slow-but-progressing one
     // (issue #258). `stalled` implies `rebuild_active=true`, but it
@@ -85138,7 +90860,7 @@ fn run_status(
         "stalled"
     } else if rebuild_active {
         "rebuilding"
-    } else if ingest_quarantine_critical || live_integrity_corrupt {
+    } else if ingest_quarantine_critical || canonical_archive_corrupt {
         "unhealthy"
     } else if healthy {
         "healthy"
@@ -85159,16 +90881,18 @@ fn run_status(
         Some("Index rebuild is wedged; see `cass status --json | jq .rebuild` for the stall age and capture a stack trace with `sudo gdb -batch -ex 'thread apply all bt' -p $(pgrep -f 'cass index') 2>/dev/null | head -200` for a bug report".to_string())
     } else if rebuild_active {
         Some("Index rebuild is already in progress".to_string())
-    } else if live_integrity_corrupt {
+    } else if canonical_archive_corrupt {
         // i6upe: staleness advice ('run cass index') is the WORST action on a
-        // malformed archive — recovery must come first.
-        Some("The canonical archive is malformed; do NOT run 'cass index'. Run 'cass doctor check --json', then recover the database (sqlite3 agent_search.db '.recover') before reindexing".to_string())
+        // malformed archive — live and still-valid cached failures both win.
+        Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION.to_string())
     } else if not_initialized {
         Some(cass_not_initialized_recommended_action())
     } else if !db_exists {
         Some("Run 'cass index --full' to create the database".to_string())
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
+    } else if ingest_quarantine_critical {
+        ingest_quarantine_recommended_action
     } else if !index_exists {
         Some("Run 'cass index --full' to rebuild the search index".to_string())
     } else if index_engine_incompatible {
@@ -85181,10 +90905,10 @@ fn run_status(
         // generation from the canonical DB) rather than the generic stale
         // advice, so the operator knows why the next run rebuilds.
         Some(HOLLOW_INDEX_RECOMMENDED_ACTION.to_string())
+    } else if state_index_manifest_corrupt(&state) {
+        Some(CORRUPT_MANIFEST_RECOMMENDED_ACTION.to_string())
     } else if index_empty_with_messages {
         Some("Run 'cass index --full' to populate the empty search index".to_string())
-    } else if ingest_quarantine_critical {
-        ingest_quarantine_recommended_action
     } else if is_stale || pending_sessions > 0 {
         let pending_msg = if pending_sessions > 0 {
             format!(" ({pending_sessions} sessions pending)")
@@ -85194,8 +90918,10 @@ fn run_status(
         Some(format!(
             "Run 'cass index' to refresh the index{pending_msg}"
         ))
-    } else if quarantined_conversations > 0 {
+    } else if quarantined_conversations > 0 || deferred_conversations > 0 {
         ingest_quarantine_recommended_action
+    } else if healthy && source_scan_overdue {
+        Some(SOURCE_SCAN_OVERDUE_RECOMMENDED_ACTION.to_string())
     } else {
         semantic_recommended_action(&state, not_initialized)
     };
@@ -85325,6 +91051,7 @@ fn run_status(
                 "integrity_detail": state.get("database").and_then(|d| d.get("integrity_detail")).cloned().unwrap_or(serde_json::Value::Null),
                 "integrity_hint": db_integrity_hint,
             }),
+            "source_scan": source_scan,
             "pending": state.get("pending").cloned().unwrap_or(serde_json::Value::Null),
             "rebuild": state.get("rebuild").cloned().unwrap_or(serde_json::Value::Null),
             "rebuild_progress": rebuild_progress_summary_json(&state),
@@ -85336,6 +91063,7 @@ fn run_status(
             "doctor_summary": doctor_summary_value,
             "remote_source_sync": remote_sync_value,
             "coverage_risk": coverage_value,
+            "raw_mirror_capture": raw_mirror_capture,
             "quarantine": quarantine_value,
             // uojcg.3.3: compact "is search missing known conversations?" verdict,
             // derived from the cheap ingest-quarantine counts above so health and
@@ -85387,6 +91115,8 @@ fn run_status(
     };
     let status_word = if rebuild_active {
         "Rebuilding"
+    } else if healthy && source_scan_overdue {
+        "Healthy (source scan overdue)"
     } else if healthy {
         "Healthy"
     } else if not_initialized {
@@ -85423,16 +91153,60 @@ fn run_status(
                 _ => println!("  Rebuild progress: in progress"),
             }
         }
+        if let Some(scan) = state
+            .get("rebuild")
+            .and_then(|rebuild| rebuild.get("expected_docs_scan"))
+            .filter(|scan| !scan.is_null())
+        {
+            println!(
+                "  Coverage scan: counted through conversation id {} of {} ({} docs so far); the next index run resumes it if the archive only grew",
+                scan["last_conversation_id"],
+                scan["max_conversation_id"],
+                scan["expected_docs_so_far"]
+            );
+        }
         if index_empty_with_messages {
             println!("  Warning: index has 0 documents but database has messages");
-            println!("  Run 'cass index --full' to populate the search index");
+            if !canonical_archive_corrupt && !ingest_quarantine_critical {
+                println!("  Run 'cass index --full' to populate the search index");
+            }
         }
     } else if not_initialized {
         println!("  Not created yet - run 'cass index --full' once");
+    } else if canonical_archive_corrupt || ingest_quarantine_critical {
+        println!("  Not found");
     } else {
         println!("  Not found - run 'cass index --full'");
     }
 
+    println!();
+    println!("Source scan:");
+    if let Some(age) = source_scan
+        .get("age_seconds")
+        .and_then(serde_json::Value::as_u64)
+    {
+        println!("  Last completed scan started: {age} seconds ago");
+    } else {
+        println!("  Last completed: unknown");
+    }
+    match source_scan
+        .get("interval_seconds")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(0) => println!("  Age check: disabled"),
+        Some(interval) if source_scan_overdue => {
+            println!("  Currency: OVERDUE (scan interval: {interval} seconds)");
+        }
+        Some(interval)
+            if source_scan
+                .get("overdue")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false) =>
+        {
+            println!("  Currency: within {interval}-second scan interval");
+        }
+        _ => println!("  Currency: unknown"),
+    }
     println!();
     println!("Database:");
     if live_integrity_corrupt {
@@ -85444,6 +91218,11 @@ fn run_status(
         {
             println!("  Detail: {detail}");
         }
+        println!(
+            "  Do NOT run 'cass index' — run 'cass doctor check --json' and recover the database first"
+        );
+    } else if attested_integrity_failure {
+        println!("  Integrity: MALFORMED (cached structural integrity probe)");
         println!(
             "  Do NOT run 'cass index' — run 'cass doctor check --json' and recover the database first"
         );
@@ -85495,6 +91274,11 @@ fn run_status(
         println!("  Hint: {hint}");
     }
 
+    if let Some(warning) = &raw_mirror_warning {
+        println!();
+        println!("Raw capture: {warning}");
+    }
+
     if pending_sessions > 0 {
         println!();
         println!("Pending: {pending_sessions} sessions awaiting indexing");
@@ -85503,6 +91287,13 @@ fn run_status(
         println!();
         println!(
             "Warning: {quarantined_conversations} conversation(s) quarantined after ingest OOM"
+        );
+    }
+    if deferred_conversations > 0 {
+        println!();
+        println!(
+            "Warning: {}",
+            watch_nomem_deferral_warning(deferred_conversations)
         );
     }
 
@@ -85521,6 +91312,7 @@ fn run_status(
     print_human_readiness_section(
         &state,
         crate::search::readiness_projection::SurfaceKind::Status,
+        canonical_archive_corrupt,
     );
 
     Ok(())
@@ -85568,7 +91360,7 @@ struct TriageCoreReadiness {
 
 enum TriageReadinessWorkerMessage {
     Core(TriageCoreReadiness),
-    Complete(serde_json::Value),
+    Complete(serde_json::Value, bool),
 }
 
 fn triage_budget_fallback_state(
@@ -85596,6 +91388,11 @@ fn triage_budget_fallback_state(
             "counts_skipped": true,
             "open_skipped": true,
         },
+        "source_scan": crate::indexer::background_refresh::source_scan_currency_at(
+            None,
+            chrono::Utc::now().timestamp_millis(),
+            crate::indexer::background_refresh::source_scan_interval_from_env(),
+        ),
         "pending": { "inspected": false },
         "rebuild": { "inspected": false },
         "semantic": {
@@ -85621,9 +91418,13 @@ fn triage_readiness_state_with_hard_timeout(
     db_path: &Path,
     stale_threshold: u64,
     budget: &crate::robot_budget_envelope::RobotBudget,
-) -> (serde_json::Value, bool) {
+) -> (serde_json::Value, bool, bool) {
     let Some(timeout) = triage_remaining_operation_timeout(budget) else {
-        return (triage_budget_fallback_state(data_dir, db_path, None), true);
+        return (
+            triage_budget_fallback_state(data_dir, db_path, None),
+            true,
+            false,
+        );
     };
 
     let worker_data_dir = data_dir.to_path_buf();
@@ -85644,25 +91445,46 @@ fn triage_readiness_state_with_hard_timeout(
             maybe_test_triage_worker_delay("CASS_TEST_TRIAGE_STATE_DB_SLOW_MS");
             let state =
                 state_meta_json_for_status(&worker_data_dir, &worker_db_path, stale_threshold);
-            let _ = tx.send(TriageReadinessWorkerMessage::Complete(state));
+            // Keep filesystem-backed cached evidence inside the same hard
+            // deadline as the readiness probe; never load it on the caller.
+            let attested_integrity_failure = core.db_exists
+                && crate::search::storage_integrity::load_matching_integrity_attestation(
+                    &worker_data_dir,
+                    &worker_db_path,
+                )
+                .is_some_and(|attestation| {
+                    attestation.verdict
+                        == crate::search::storage_integrity::IntegrityAttestationVerdict::Fail
+                });
+            let _ = tx.send(TriageReadinessWorkerMessage::Complete(
+                state,
+                attested_integrity_failure,
+            ));
         })
     else {
-        return (triage_budget_fallback_state(data_dir, db_path, None), true);
+        return (
+            triage_budget_fallback_state(data_dir, db_path, None),
+            true,
+            false,
+        );
     };
 
     let wait_start = std::time::Instant::now();
     match rx.recv_timeout(timeout) {
-        Ok(TriageReadinessWorkerMessage::Complete(state)) => (state, false),
+        Ok(TriageReadinessWorkerMessage::Complete(state, failed)) => (state, false, failed),
         Ok(TriageReadinessWorkerMessage::Core(core)) => {
             let remaining = timeout.saturating_sub(wait_start.elapsed());
             if remaining.is_zero() {
                 (
                     triage_budget_fallback_state(data_dir, db_path, Some(core)),
                     true,
+                    false,
                 )
             } else {
                 match rx.recv_timeout(remaining) {
-                    Ok(TriageReadinessWorkerMessage::Complete(state)) => (state, false),
+                    Ok(TriageReadinessWorkerMessage::Complete(state, failed)) => {
+                        (state, false, failed)
+                    }
                     Ok(TriageReadinessWorkerMessage::Core(_))
                     | Err(
                         std::sync::mpsc::RecvTimeoutError::Timeout
@@ -85670,6 +91492,7 @@ fn triage_readiness_state_with_hard_timeout(
                     ) => (
                         triage_budget_fallback_state(data_dir, db_path, Some(core)),
                         true,
+                        false,
                     ),
                 }
             }
@@ -85677,7 +91500,11 @@ fn triage_readiness_state_with_hard_timeout(
         Err(
             std::sync::mpsc::RecvTimeoutError::Timeout
             | std::sync::mpsc::RecvTimeoutError::Disconnected,
-        ) => (triage_budget_fallback_state(data_dir, db_path, None), true),
+        ) => (
+            triage_budget_fallback_state(data_dir, db_path, None),
+            true,
+            false,
+        ),
     }
 }
 
@@ -85760,12 +91587,13 @@ fn run_triage(
     let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
     let triage_budget =
         crate::robot_budget_envelope::RobotBudget::new(triage_budget_ms(timeout_ms));
-    let (mut state, readiness_state_skipped) = triage_readiness_state_with_hard_timeout(
-        &data_dir,
-        &db_path,
-        stale_threshold,
-        &triage_budget,
-    );
+    let (mut state, readiness_state_skipped, attested_integrity_failure) =
+        triage_readiness_state_with_hard_timeout(
+            &data_dir,
+            &db_path,
+            stale_threshold,
+            &triage_budget,
+        );
     let mut hard_probe_timed_out = readiness_state_skipped;
     let mut skipped_sections = Vec::<String>::new();
     if readiness_state_skipped {
@@ -85774,6 +91602,7 @@ fn run_triage(
                 "readiness_state",
                 "index_readiness",
                 "database_readiness",
+                "source_scan_currency",
                 "pending_readiness",
                 "rebuild_readiness",
                 "semantic_readiness",
@@ -85893,12 +91722,19 @@ fn run_triage(
     let lexical_index_initialized = index_exists;
     let not_initialized =
         cass_not_initialized(db_exists, lexical_index_initialized, rebuild_active);
+    let canonical_archive_corrupt = attested_integrity_failure
+        || state
+            .pointer("/database/integrity")
+            .and_then(serde_json::Value::as_str)
+            == Some("corrupt");
     let observed_healthy = db_exists
         && db_available
         && index_exists
         && index_fresh
         && !rebuild_active
-        && !index_empty_with_messages;
+        && !index_empty_with_messages
+        && !ingest_quarantine_critical
+        && !canonical_archive_corrupt;
     let observed_status = if rebuild_stalled {
         "stalled"
     } else if rebuild_active {
@@ -85924,12 +91760,19 @@ fn run_triage(
         )
     } else if rebuild_active {
         Some("Index rebuild is already in progress".to_string())
+    } else if canonical_archive_corrupt {
+        Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION.to_string())
     } else if not_initialized {
         Some(cass_not_initialized_recommended_action())
     } else if !db_exists {
         Some("Run 'cass index --full' to create the database".to_string())
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
+    } else if ingest_quarantine_critical {
+        state
+            .pointer("/ingest_quarantine/recommended_action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
     } else if !index_exists {
         Some("Run 'cass index --full' to rebuild the search index".to_string())
     } else if index_engine_incompatible {
@@ -86058,6 +91901,7 @@ fn run_triage(
         "root_cause": root_cause,
         "readiness": {
             "index": state.get("index").cloned().unwrap_or(serde_json::Value::Null),
+            "source_scan": state.get("source_scan").cloned().unwrap_or(serde_json::Value::Null),
             "database": state.get("database").cloned().unwrap_or(serde_json::Value::Null),
             "pending": state.get("pending").cloned().unwrap_or(serde_json::Value::Null),
             "rebuild": state.get("rebuild").cloned().unwrap_or(serde_json::Value::Null),
@@ -86123,6 +91967,7 @@ fn run_triage(
         print_human_readiness_section(
             &state,
             crate::search::readiness_projection::SurfaceKind::Triage,
+            canonical_archive_corrupt,
         );
     }
 
@@ -86392,12 +92237,40 @@ fn run_selftest(output_format: Option<RobotFormat>) -> CliResult<()> {
     }
 }
 
+/// `errors[]` entry on `cass health` for a wedged rebuild. It names no issue
+/// number: reports belong in a new issue, not a closed thread (#382).
+const REBUILD_STALLED_HEALTH_ERROR: &str =
+    "index rebuild stalled — indexing thread is not making forward progress";
+
 /// GH #457: `errors[]` entry for a hollow lexical generation on `cass health`.
 const HOLLOW_INDEX_HEALTH_ERROR: &str = "index hollow — the published lexical generation serves far fewer documents than its completed rebuild checkpoint certified; run 'cass index' to rebuild it from the canonical database";
 
 /// GH #457: `recommended_action` shared by `cass health` and `cass status`
 /// for a hollow lexical generation.
 const HOLLOW_INDEX_RECOMMENDED_ACTION: &str = "Run 'cass index' to rebuild the hollow search index from the canonical database (the published generation serves far fewer documents than its completed checkpoint certified; the pre-scan repair rebuilds it, and 'cass index --full' does the same after a full rescan).";
+
+/// mknmt: `errors[]` entry on `cass health` when readers serve `MANIFEST.prev`
+/// because the current MANIFEST is corrupt.
+const CORRUPT_MANIFEST_HEALTH_ERROR: &str = "index MANIFEST corrupt — search serves the previous lexical generation (MANIFEST.prev), which lacks the newest publish; run 'cass index' to rebuild it from the canonical database";
+
+/// mknmt: `recommended_action` shared by `cass health` and `cass status` for
+/// a corrupt current MANIFEST.
+const CORRUPT_MANIFEST_RECOMMENDED_ACTION: &str = "Run 'cass index' to rebuild the search index from the canonical database (its current MANIFEST is corrupt, so search serves the previous generation from MANIFEST.prev, which lacks the newest publish; 'cass index --full' does the same after a full rescan).";
+
+/// mknmt: readers serve `MANIFEST.prev` because the current slot is corrupt.
+fn state_index_manifest_corrupt(state: &serde_json::Value) -> bool {
+    state
+        .get("index")
+        .and_then(|index| index.get("manifest_source"))
+        .and_then(serde_json::Value::as_str)
+        == Some(
+            crate::search::quill_bridge::QuillManifestSource::PreviousAfterCorruptCurrent.as_str(),
+        )
+}
+
+fn state_index_status(state: &serde_json::Value) -> Option<&str> {
+    state.get("index")?.get("status")?.as_str()
+}
 
 /// Minimal health check (<50ms). Exit 0=healthy, 1=unhealthy.
 /// Designed for agent pre-flight checks before complex operations.
@@ -86417,6 +92290,8 @@ fn run_health(
     let start = Instant::now();
     let data_dir = resolve_data_dir(data_dir_override, db_override.as_ref());
     let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
+    let raw_mirror_capture = crate::raw_mirror::capture_status(&data_dir);
+    let raw_mirror_warning = crate::raw_mirror::capture_status_warning(&raw_mirror_capture);
     // [coding_agent_session_search-d0rmo + gi4oy] health is the
     // documented <50ms fast surface; force-skip BOTH the canonical-DB
     // COUNT(*) (d0rmo) AND the FrankenStorage open (gi4oy). The
@@ -86512,21 +92387,46 @@ fn run_health(
         ));
     } else if quarantined_conversations > 0 {
         warnings.push(format!(
-            "{quarantined_conversations} conversation(s) are quarantined after irreducible ingest OOM; lexical search remains usable for non-quarantined sessions"
+            "{quarantined_conversations} conversation(s) are excluded from search after ingest quarantine; lexical search remains usable for the rest, and `cass quarantine list --json` names them and says whether a retry can help"
         ));
+    }
+    let deferred_conversations = state
+        .get("ingest_quarantine")
+        .and_then(|q| q.get("deferred_conversations"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if deferred_conversations > 0 {
+        warnings.push(watch_nomem_deferral_warning(deferred_conversations));
+    }
+
+    if let Some(warning) = &raw_mirror_warning {
+        warnings.push(warning.clone());
     }
 
     let db_degraded = db_exists && !db_opened;
     let lexical_index_initialized = cass_lexical_index_initialized(&data_dir);
     let not_initialized =
         cass_not_initialized(db_exists, lexical_index_initialized, rebuild_active);
+    let canonical_archive_corrupt = state
+        .pointer("/database/integrity")
+        .and_then(serde_json::Value::as_str)
+        == Some("corrupt")
+        || (db_exists
+            && crate::search::storage_integrity::load_matching_integrity_attestation(
+                &data_dir, &db_path,
+            )
+            .is_some_and(|attestation| {
+                attestation.verdict
+                    == crate::search::storage_integrity::IntegrityAttestationVerdict::Fail
+            }));
     let healthy = db_exists
         && db_opened
         && index_exists
         && index_fresh
         && !rebuild_active
         && !index_empty_with_messages
-        && !ingest_quarantine_critical;
+        && !ingest_quarantine_critical
+        && !canonical_archive_corrupt;
     let explanation = if not_initialized {
         Some(cass_not_initialized_explanation(&data_dir))
     } else {
@@ -86541,10 +92441,14 @@ fn run_health(
         // recommendation text (src/lib.rs::run_status) so cass health and cass
         // status agree on the same operator-facing advice.
         Some("Index rebuild is already in progress".to_string())
+    } else if canonical_archive_corrupt {
+        Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION.to_string())
     } else if not_initialized {
         Some(cass_not_initialized_recommended_action())
     } else if db_degraded {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database.".to_string())
+    } else if ingest_quarantine_critical {
+        ingest_quarantine_recommended_action
     } else if index_engine_incompatible {
         // b4uax: mirror run_status — a legacy Tantivy generation needs the
         // one-time full rebuild, and an incremental refresh cannot help.
@@ -86553,7 +92457,9 @@ fn run_health(
         // GH #457: mirror run_status — name the repair, not the generic
         // stale advice, so the operator knows why the run will rebuild.
         Some(HOLLOW_INDEX_RECOMMENDED_ACTION.to_string())
-    } else if ingest_quarantine_critical || (healthy && quarantined_conversations > 0) {
+    } else if state_index_manifest_corrupt(&state) {
+        Some(CORRUPT_MANIFEST_RECOMMENDED_ACTION.to_string())
+    } else if healthy && (quarantined_conversations > 0 || deferred_conversations > 0) {
         ingest_quarantine_recommended_action
     } else if !healthy {
         Some("Run 'cass status --json' for the exact readiness gap; run 'cass index --full' only for missing or stale derived search assets.".to_string())
@@ -86582,19 +92488,37 @@ fn run_health(
     }
     if index_hollow {
         errors.push(HOLLOW_INDEX_HEALTH_ERROR.to_string());
+    } else if state_index_manifest_corrupt(&state) {
+        errors.push(CORRUPT_MANIFEST_HEALTH_ERROR.to_string());
+    } else if state_index_status(&state) == Some("incompatible") {
+        errors
+            .push("index archive identity or projection configuration is incompatible".to_string());
+    } else if state_index_status(&state) == Some("unverified") {
+        errors.push(
+            "index source freshness is unverified; the published generation remains searchable"
+                .to_string(),
+        );
     } else if index_exists && !index_fresh && !not_initialized {
         errors.push("index stale".to_string());
     }
     if rebuild_stalled {
-        errors.push(
-            "index rebuild stalled — indexing thread is not making forward progress (issue #258)"
-                .to_string(),
-        );
+        errors.push(REBUILD_STALLED_HEALTH_ERROR.to_string());
     } else if rebuild_active {
         errors.push("index rebuild in progress".to_string());
     }
     if index_empty_with_messages {
-        errors.push("index empty but database has messages — run 'cass index --full'".to_string());
+        errors.push(if canonical_archive_corrupt {
+            "index empty but database has messages — inspect the canonical archive before rebuilding".to_string()
+        } else if ingest_quarantine_critical {
+            "index empty but database has messages — inspect ingest quarantine before rebuilding".to_string()
+        } else {
+            "index empty but database has messages — run 'cass index --full'".to_string()
+        });
+    }
+    if canonical_archive_corrupt {
+        errors.push(
+            "canonical archive failed integrity validation; inspect before any repair".to_string(),
+        );
     }
     if ingest_quarantine_critical {
         errors.push("ingest quarantine circuit breaker active".to_string());
@@ -86605,7 +92529,7 @@ fn run_health(
         "stalled"
     } else if rebuild_active {
         "rebuilding"
-    } else if ingest_quarantine_critical {
+    } else if ingest_quarantine_critical || canonical_archive_corrupt {
         "unhealthy"
     } else if healthy {
         "healthy"
@@ -86721,6 +92645,7 @@ fn run_health(
             "doctor_summary": doctor_summary,
             "remote_source_sync": remote_source_sync_summary,
             "coverage_risk": coverage_risk,
+            "raw_mirror_capture": raw_mirror_capture,
             "policy_registry": policy_registry,
             "ingest_quarantine": state.get("ingest_quarantine").cloned().unwrap_or(serde_json::Value::Null),
             // uojcg.3.3: same compact search-completeness verdict as `cass status`
@@ -86787,6 +92712,8 @@ fn run_health(
         }
         if index_hollow {
             println!("  - {HOLLOW_INDEX_HEALTH_ERROR}");
+        } else if state_index_manifest_corrupt(&state) {
+            println!("  - {CORRUPT_MANIFEST_HEALTH_ERROR}");
         } else if index_exists && !index_fresh {
             println!("  - index stale");
         }
@@ -86805,9 +92732,13 @@ fn run_health(
     // Health surface renders a compact partial — the projection is pure over
     // the snapshot already built above, so health stays the <50ms fast surface.
     if structured_format.is_none() {
+        if let Some(warning) = &raw_mirror_warning {
+            println!("  Raw capture: {warning}");
+        }
         print_human_readiness_section(
             &state,
             crate::search::readiness_projection::SurfaceKind::Health,
+            canonical_archive_corrupt,
         );
     }
 
@@ -87635,6 +93566,7 @@ mod cli_read_db_tests {
         assert!(snapshot.opened, "state probe should open the database");
         assert_eq!(snapshot.last_indexed_at, Some(1_733_000_000_000));
         assert_eq!(snapshot.last_scan_ts, Some(1_732_999_999_000));
+        assert_eq!(snapshot.watch_lexical_replay_pending, Some(false));
         assert!(snapshot.counts_skipped, "count scan should remain disabled");
         assert_eq!(snapshot.conversation_count, 0);
         assert_eq!(snapshot.message_count, 0);
@@ -87915,6 +93847,139 @@ mod cli_read_db_tests {
     }
 
     #[test]
+    fn gh538_watch_replay_debt_overrides_recent_publication_and_live_lease() {
+        let (temp, db_path) = seed_cli_db();
+        let now = FrankenStorage::now_millis();
+        {
+            let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
+            storage
+                .set_last_indexed_at(now)
+                .expect("recent publication");
+            storage
+                .set_last_scan_ts(now.saturating_sub(1_000))
+                .expect("scan covered by publication");
+            // Prefix neighbors must not count as watch debt.
+            storage
+                .raw()
+                .execute_batch(
+                    "INSERT INTO meta(key, value) VALUES \
+                     ('watch_lexical_replay_v0:old', '{}'), \
+                     ('watch_lexical_replay_v1;neighbor', '{}');",
+                )
+                .expect("insert unrelated metadata");
+        }
+        let index_path = crate::search::tantivy::expected_index_dir(temp.path());
+        let mut index = crate::search::tantivy::TantivyIndex::open_or_create(&index_path)
+            .expect("create real lexical generation");
+        index.commit().expect("publish lexical generation");
+        drop(index);
+
+        let lock_path = temp.path().join("index-run.lock");
+        let mut lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open watch lease");
+        lock_file.try_lock_exclusive().expect("hold watch lease");
+        write_index_lock_metadata(
+            &lock_path,
+            &mut lock_file,
+            &format!(
+                "pid={}\nstarted_at_ms={now}\nupdated_at_ms={now}\ndb_path={}\nmode=watch\n",
+                std::process::id(),
+                db_path.display()
+            ),
+        );
+
+        let clean = state_meta_json_for_health(temp.path(), &db_path, 3600);
+        assert_eq!(clean["index"]["status"], "ready", "{clean}");
+        assert_eq!(clean["pending"]["lexical_replay"], false);
+        assert_eq!(clean["pending"]["watch_active"], true);
+
+        {
+            let storage = FrankenStorage::open(&db_path).expect("open debt writer");
+            // A corrupt payload is still outstanding work. Health must not
+            // parse it away, count its roots as sessions, or certify readiness.
+            storage
+                .raw()
+                .execute_batch(
+                    "INSERT INTO meta(key, value) \
+                     VALUES('watch_lexical_replay_v1:pending-source', 'malformed debt');",
+                )
+                .expect("persist unresolved replay");
+        }
+        let before = std::fs::read(&db_path).expect("snapshot canonical bytes");
+        for state in [
+            state_meta_json_for_status(temp.path(), &db_path, 3600),
+            state_meta_json_for_health(temp.path(), &db_path, 3600),
+        ] {
+            assert_eq!(state["pending"]["lexical_replay"], true, "{state}");
+            assert_eq!(state["pending"]["watch_active"], true);
+            assert_eq!(state["pending"]["sessions"], 0);
+            assert_eq!(state["index"]["status"], "stale");
+            assert_eq!(state["index"]["fresh"], false);
+            assert_eq!(state["index"]["partial"], true);
+            assert_eq!(
+                state["index"]["last_indexed_at"],
+                clean["index"]["last_indexed_at"]
+            );
+            assert!(
+                state["index"]["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("durable watch"))
+            );
+        }
+        assert_eq!(
+            std::fs::read(&db_path).expect("canonical bytes after readiness reads"),
+            before,
+            "readiness probes cannot discharge or rewrite recovery debt"
+        );
+
+        {
+            let storage = FrankenStorage::open(&db_path).expect("open completion writer");
+            storage
+                .raw()
+                .execute_batch(
+                    "DELETE FROM meta WHERE key = 'watch_lexical_replay_v1:pending-source';",
+                )
+                .expect("complete exact replay debt");
+        }
+        let recovered = state_meta_json_for_health(temp.path(), &db_path, 3600);
+        assert_eq!(recovered["pending"]["lexical_replay"], false);
+        assert_eq!(recovered["index"]["status"], "ready", "{recovered}");
+        assert_eq!(recovered["index"]["partial"], false);
+    }
+
+    #[test]
+    fn gh538_failed_watch_replay_probe_is_unknown_and_cannot_report_ready() {
+        let temp = TempDir::new().expect("tempdir");
+        let db_path = temp.path().join("agent_search.db");
+        {
+            let conn = crate::franken_sync::Connection::open(db_path.to_string_lossy().as_ref())
+                .expect("open malformed metadata fixture");
+            conn.execute_batch("CREATE TABLE meta (unexpected TEXT);")
+                .expect("create metadata without its key column");
+        }
+        let index_path = crate::search::tantivy::expected_index_dir(temp.path());
+        let mut index = crate::search::tantivy::TantivyIndex::open_or_create(&index_path)
+            .expect("create real lexical generation");
+        index.commit().expect("publish lexical generation");
+        drop(index);
+
+        let state = state_meta_json_for_health(temp.path(), &db_path, 3600);
+        assert!(state["pending"]["lexical_replay"].is_null(), "{state}");
+        assert_eq!(state["index"]["fresh"], false);
+        assert_eq!(state["index"]["status"], "stale", "{state}");
+        assert!(
+            state["index"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("could not be checked"))
+        );
+    }
+
+    #[test]
     fn status_state_still_probes_malformed_non_file_db_path() {
         let temp = TempDir::new().expect("tempdir");
         let db_path = temp.path().join("agent_search.db");
@@ -88169,6 +94234,52 @@ mod cli_read_db_tests {
         assert_eq!(resolve_semantic_index_embedder(Some("hash")), "hash");
     }
 
+    /// GH #381 (ntxs1): status shows where an interrupted expected-docs scan
+    /// stopped, from the position file such a run leaves beside the index,
+    /// and nothing for a position file that belongs to another archive.
+    #[test]
+    #[serial]
+    fn state_meta_json_reports_interrupted_expected_docs_scan_position() {
+        let (temp, db_path) = seed_cli_db();
+        let index_root = temp.path().join("index");
+        std::fs::create_dir_all(&index_root).expect("index root");
+        let partial_path = index_root.join(".expected-lexical-docs.partial.json");
+        // The on-disk shape an interrupted scan saves (memo schema 2).
+        let write_partial = |db: &Path| {
+            let partial = serde_json::json!({
+                "schema_version": 2,
+                "db_path": db.display().to_string(),
+                "identity": {
+                    "total_conversations": 9,
+                    "max_conversation_id": 9,
+                    "max_message_id": 40,
+                    "total_messages": 40,
+                    "content_cap_bytes": 8_388_608
+                },
+                "last_conversation_id": 4,
+                "expected_docs": 17
+            });
+            std::fs::write(&partial_path, serde_json::to_vec(&partial).unwrap())
+                .expect("write scan position");
+        };
+
+        write_partial(&db_path);
+        let state = state_meta_json(temp.path(), &db_path, 60, true);
+        let scan = &state["rebuild"]["expected_docs_scan"];
+        assert_eq!(scan["last_conversation_id"].as_i64(), Some(4), "{scan}");
+        assert_eq!(scan["max_conversation_id"].as_i64(), Some(9), "{scan}");
+        assert_eq!(scan["expected_docs_so_far"].as_u64(), Some(17), "{scan}");
+        assert!(scan["saved_at"].is_string(), "{scan}");
+
+        write_partial(&temp.path().join("another-archive.db"));
+        let state = state_meta_json(temp.path(), &db_path, 60, true);
+        assert!(
+            state["rebuild"]["expected_docs_scan"].is_null(),
+            "{}",
+            state["rebuild"]
+        );
+    }
+
     #[test]
     #[serial]
     fn state_meta_json_reports_lexical_rebuild_pipeline_settings() {
@@ -88293,6 +94404,18 @@ mod cli_read_db_tests {
         assert_eq!(
             pipeline["pipeline_max_message_bytes_in_flight"].as_u64(),
             Some(888888)
+        );
+        // GH #496: a page holds at most an equal share of the in-flight
+        // budget across the channel slots plus the sink (888888 / 5): the
+        // steady 610000-byte commit interval is clamped, the 61000-byte
+        // startup one is not.
+        assert_eq!(
+            pipeline["startup_page_fetch_message_bytes"].as_u64(),
+            Some(61000)
+        );
+        assert_eq!(
+            pipeline["steady_page_fetch_message_bytes"].as_u64(),
+            Some(888888 / 5)
         );
         assert_eq!(pipeline["runtime"], serde_json::Value::Null);
     }
@@ -88785,6 +94908,52 @@ mod cli_read_db_tests {
             normalize_path_identity(&via_real_dir)
         );
         assert!(path_identities_match(&via_symlink, &via_real_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_path_identity_resolves_symlinks_before_parent_components() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let physical = temp.path().join("physical");
+        std::fs::create_dir_all(physical.join("nested"))?;
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(physical.join("nested"), &alias)?;
+        let decoy = temp.path().join("archive.db");
+        std::fs::write(&decoy, b"distinct archive")?;
+
+        for tail in [
+            "archive.db",
+            "missing/../archive.db",
+            "missing/deeper/archive.db",
+        ] {
+            let spelling = alias.join("..").join(tail);
+            let expected = physical.join(tail);
+            assert!(path_identities_match(&spelling, &expected));
+            assert!(!path_identities_match(&spelling, &decoy));
+            assert!(stored_path_identity_matches(
+                &spelling.to_string_lossy(),
+                &expected
+            ));
+            assert!(
+                !expected.exists(),
+                "identity lookup must not create its target"
+            );
+        }
+
+        let archive = physical.join("archive.db");
+        let spelling = alias.join("../archive.db");
+        let before_creation = normalize_path_identity(&spelling);
+        std::fs::write(&archive, b"canonical archive")?;
+        assert_eq!(before_creation, dunce::canonicalize(&archive)?);
+        assert_eq!(normalize_path_identity(&spelling), before_creation);
+        assert!(!path_identities_match(&spelling, &decoy));
+        assert_eq!(std::fs::read(&archive)?, b"canonical archive");
+        assert_eq!(std::fs::read(&decoy)?, b"distinct archive");
+        assert_eq!(
+            normalize_path_identity(Path::new("/../../")),
+            Path::new("/")
+        );
+        Ok(())
     }
 
     #[test]
@@ -89592,6 +95761,18 @@ mod cli_read_db_tests {
         assert_eq!(target.argv[0], "gemini");
         assert_eq!(target.argv[1], "session");
         assert_eq!(target.argv[2], "restore");
+        // The path is handed to an external tool: absolute, but never in
+        // Windows' \\?\ verbatim form (txc9h; std canonicalize produced it).
+        let expected = dunce::canonicalize(&session_file)
+            .expect("canonical session path")
+            .display()
+            .to_string();
+        assert_eq!(target.argv[3], expected);
+        assert!(
+            !target.argv[3].starts_with(r"\\?\"),
+            "gemini restore argv must not carry the verbatim prefix: {}",
+            target.argv[3]
+        );
     }
 
     #[test]
@@ -90354,6 +96535,88 @@ fn doctor_archive_wide_collectors_deferred_reason(
     Some(format!(
         "archive_wide_collectors_deferred: {cause}; source inventory, message-level raw-mirror backfill, coverage, and repair authority remain unchecked"
     ))
+}
+
+/// zp0fp: while archive-wide collectors are deferred, the recommended action
+/// names the command that moves recovery forward for the cause doctor
+/// observed. A staged reconstruct candidate goes to the repair dry-run, a
+/// buildable one to `doctor --fix`, a held archive waits, and a timed-out or
+/// size-deferred probe reruns with the setting that lets it finish.
+fn doctor_deferred_archive_recommended_action(
+    reason: &str,
+    candidate_staged: bool,
+    candidate_buildable: bool,
+    busy_or_locked: bool,
+    probe_timed_out: bool,
+    full_page_probe_deferred: bool,
+) -> String {
+    let next = if candidate_staged {
+        "An isolated reconstruct candidate is staged: review its promotion plan with 'cass doctor repair --dry-run --json', then run the apply command that plan prints."
+    } else if candidate_buildable {
+        "Run 'cass doctor --fix --json' to build an isolated reconstruct candidate from the checksum-verified raw mirror (the live archive is not changed), then review its promotion plan with 'cass doctor repair --dry-run --json'."
+    } else if busy_or_locked {
+        "Another process holds the archive (an index run, the daemon, or another doctor): wait for it to finish, then rerun 'cass doctor check --json'."
+    } else if probe_timed_out {
+        "Rerun 'cass doctor check --json' when the machine is idle, with a larger CASS_DOCTOR_DB_PROBE_TIMEOUT_SECS."
+    } else if full_page_probe_deferred {
+        "Rerun 'cass doctor check --json' with CASS_DOCTOR_FULL_PAGE_INTEGRITY_PROBE=1 and a larger CASS_DOCTOR_DB_PROBE_TIMEOUT_SECS."
+    } else {
+        "Run process-isolated archive coverage probes before archive repair."
+    };
+    format!("{reason}. {next}")
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_deferred_archive_recommended_action_names_the_next_command_for_each_cause() {
+    let reason =
+        "archive_wide_collectors_deferred: archive database open did not complete successfully";
+    let action = |staged, buildable, busy, timed_out, deferred| {
+        doctor_deferred_archive_recommended_action(
+            reason, staged, buildable, busy, timed_out, deferred,
+        )
+    };
+    assert!(action(false, false, false, false, false).starts_with(reason));
+    // A staged candidate outranks building another one, which outranks
+    // waiting on a holder; the cause-specific reruns come after both.
+    let staged = action(true, true, true, true, true);
+    assert!(
+        staged.contains("'cass doctor repair --dry-run --json'"),
+        "{staged}"
+    );
+    assert!(!staged.contains("'cass doctor --fix --json'"), "{staged}");
+    let buildable = action(false, true, true, true, true);
+    assert!(
+        buildable.contains("'cass doctor --fix --json'"),
+        "{buildable}"
+    );
+    assert!(
+        buildable.contains("'cass doctor repair --dry-run --json'"),
+        "{buildable}"
+    );
+    let busy = action(false, false, true, true, true);
+    assert!(busy.contains("holds the archive"), "{busy}");
+    assert!(busy.contains("'cass doctor check --json'"), "{busy}");
+    let timed_out = action(false, false, false, true, true);
+    assert!(
+        timed_out.contains("CASS_DOCTOR_DB_PROBE_TIMEOUT_SECS"),
+        "{timed_out}"
+    );
+    assert!(
+        !timed_out.contains("CASS_DOCTOR_FULL_PAGE_INTEGRITY_PROBE"),
+        "{timed_out}"
+    );
+    let deferred = action(false, false, false, false, true);
+    assert!(
+        deferred.contains("CASS_DOCTOR_FULL_PAGE_INTEGRITY_PROBE=1"),
+        "{deferred}"
+    );
+    // With no repair authority and no transient cause there is no command to
+    // name yet; the previous guidance stays.
+    assert!(
+        action(false, false, false, false, false)
+            .ends_with("Run process-isolated archive coverage probes before archive repair.")
+    );
 }
 
 #[cfg(test)]
@@ -91575,13 +97838,16 @@ pub(crate) fn run_doctor_impl(
             not_initialized,
             storage_integrity_failed,
         );
+    // Kept for the deferred-archive recommendation; the probe itself is
+    // consumed by the storage report below.
+    let storage_busy_or_locked = dedicated_storage_probe.busy_or_locked;
     let archive_wide_collectors_deferred_reason = doctor_archive_wide_collectors_deferred_reason(
         storage_integrity_skipped_reason.as_deref(),
         storage_probe_timed_out,
         storage_db_open_failed,
         storage_integrity_unverified,
         storage_integrity_failed,
-        dedicated_storage_probe.busy_or_locked,
+        storage_busy_or_locked,
     );
     let archive_wide_collectors_complete = archive_wide_collectors_deferred_reason.is_none();
 
@@ -92306,7 +98572,7 @@ pub(crate) fn run_doctor_impl(
             &sole_copy_warnings,
         )
     };
-    let coverage_risk = if let Some(reason) = recovery_evidence_deferred_reason.as_deref() {
+    let mut coverage_risk = if let Some(reason) = recovery_evidence_deferred_reason.as_deref() {
         let mut risk = doctor_fast_coverage_risk_unchecked(db_path.exists());
         risk.recommended_action = format!(
             "{reason}. Run process-isolated archive coverage probes before archive repair."
@@ -92434,6 +98700,9 @@ pub(crate) fn run_doctor_impl(
         }
     }
     let candidate_staging_started = Instant::now();
+    // Set when this run built an isolated reconstruct candidate, which by
+    // design leaves every live asset untouched (see the post-repair probes).
+    let mut isolated_candidate_built = false;
     let mut candidate_staging =
         collect_doctor_candidate_staging_report(&data_dir, &db_path, &index_path);
     if candidate_repair_authority_complete
@@ -92456,6 +98725,7 @@ pub(crate) fn run_doctor_impl(
         );
         if build_report.status == "completed" {
             auto_fix_applied = true;
+            isolated_candidate_built = true;
             if let Some(candidate_id) = build_report.candidate_id.as_deref() {
                 auto_fix_actions.push(format!(
                     "Built isolated reconstruct candidate {candidate_id} without changing live archive inventory"
@@ -92522,21 +98792,32 @@ pub(crate) fn run_doctor_impl(
             false,
         )
     };
+    let candidate_buildable = candidate_staging.total_candidate_count == 0
+        && candidate_repair_authority_complete
+        && doctor_candidate_build_should_run(
+            !fix && operation_state.mutating_doctor_allowed,
+            archive_queryable_for_non_destructive_derived_rebuild,
+            needs_rebuild,
+            &coverage_risk,
+            &source_authority,
+        );
     checks.push(Check {
         name: "candidate_staging".to_string(),
         status: candidate_check_status.to_string(),
         message: candidate_check_message,
-        fix_available: candidate_staging.total_candidate_count == 0
-            && candidate_repair_authority_complete
-            && doctor_candidate_build_should_run(
-                !fix && operation_state.mutating_doctor_allowed,
-                archive_queryable_for_non_destructive_derived_rebuild,
-                needs_rebuild,
-                &coverage_risk,
-                &source_authority,
-            ),
+        fix_available: candidate_buildable,
         fix_applied: candidate_fix_applied,
     });
+    if let Some(reason) = recovery_evidence_deferred_reason.as_deref() {
+        coverage_risk.recommended_action = doctor_deferred_archive_recommended_action(
+            reason,
+            candidate_repair_authority_complete && candidate_staging.completed_candidate_count > 0,
+            candidate_buildable,
+            storage_busy_or_locked,
+            storage_probe_timed_out,
+            storage_integrity_skipped_reason.is_some(),
+        );
+    }
     if let Some(build) = candidate_staging.latest_build.as_ref()
         && !build.coverage_gate.promote_allowed
     {
@@ -93537,13 +99818,22 @@ pub(crate) fn run_doctor_impl(
     );
 
     let post_repair_probes_started = Instant::now();
+    // zp0fp (GH #374): the post-repair probes verify live assets after a
+    // mutation. When the run's only action built an isolated reconstruct
+    // candidate, no live asset changed, so probing an unreadable archive
+    // measured its pre-existing damage, reported the build as a failed repair
+    // and left the failure marker that then blocked promoting that very
+    // candidate. Every other action (each one pushes to `auto_fix_actions`),
+    // filesystem mutation receipt or cleanup still runs every probe.
+    let live_assets_mutated =
+        auto_fix_applied && !(isolated_candidate_built && auto_fix_actions.len() == 1);
     let post_repair_probes = collect_doctor_post_repair_probes(DoctorPostRepairProbeRunContext {
         data_dir: &data_dir,
         db_path: &db_path,
         index_path: &index_path,
         readiness_snapshot: &readiness_snapshot,
         fix_can_mutate,
-        auto_fix_applied,
+        auto_fix_applied: live_assets_mutated,
         fs_mutation_receipts: &fs_mutation_receipts,
         cleanup_apply_result: cleanup_apply_result.as_ref(),
     });
@@ -93842,12 +100132,14 @@ pub(crate) fn run_doctor_impl(
         }
     });
 
+    let rebuild_quarantine = crate::search::lexical_quarantine_diagnostics::collect(&data_dir);
     if let Some(fmt) = structured_format {
-        let quarantine_report = if command_surface == doctor::DoctorCommandSurface::Check {
+        let mut quarantine_report = if command_surface == doctor::DoctorCommandSurface::Check {
             collect_diag_quarantine_report_without_cleanup_plan(&data_dir, &index_path)
         } else {
             collect_diag_quarantine_report(&data_dir, &index_path)
         };
+        quarantine_report.lexical_rebuild_quarantine = Some(rebuild_quarantine);
         // uojcg.9.2/9.5: attribute a likely root-cause family from the live
         // doctor signals (storage open failure, derived truth-table mismatch,
         // semantic load failure). Complements the per-incident `incidents[]`
@@ -94006,6 +100298,17 @@ pub(crate) fn run_doctor_impl(
         // Human-readable output
         print_doctor_human_line(wrap, "CASS Doctor".bold().to_string());
         println!();
+        if !rebuild_quarantine.complete
+            || rebuild_quarantine
+                .inventory
+                .as_ref()
+                .is_some_and(|inventory| !inventory.artifacts.is_empty())
+        {
+            for line in rebuild_quarantine.human_lines() {
+                print_doctor_human_line(wrap, line);
+            }
+            println!();
+        }
 
         for check in &checks {
             let icon = match check.status.as_str() {
@@ -94307,12 +100610,14 @@ fn normalize_session_filter_path(path: &Path) -> CliResult<PathBuf> {
             .map_err(|e| CliError::unknown(format!("current directory: {e}")))?
             .join(path)
     };
-    Ok(std::fs::canonicalize(&absolute).unwrap_or(absolute))
+    // dunce: the plain `C:\...` spelling stored workspaces use, so a stored
+    // workspace that no longer exists still matches on Windows (9v9xi).
+    Ok(dunce::canonicalize(&absolute).unwrap_or(absolute))
 }
 
 fn workspace_match_distance(candidate: Option<&Path>, target: &Path) -> Option<usize> {
     let candidate = candidate?;
-    let candidate = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let candidate = dunce::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
 
     if candidate == target {
         return Some(0);
@@ -94330,6 +100635,48 @@ fn workspace_match_distance(candidate: Option<&Path>, target: &Path) -> Option<u
     }
 }
 
+/// 9v9xi: a path that does not exist cannot be canonicalized, so it must still
+/// compare with an existing one in the same spelling (Windows `\\?\` prefix,
+/// macOS `/var` -> `/private/var`).
+#[cfg(test)]
+mod path_spelling_tests {
+    use super::*;
+
+    #[test]
+    fn session_workspace_filter_matches_a_stored_workspace_that_no_longer_exists() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        // Resolve the temp dir's own symlinks first, so only the spelling the
+        // filter produces can differ.
+        let base = dunce::canonicalize(temp.path()).expect("resolve temp dir");
+        let target = normalize_session_filter_path(&base).expect("filter target");
+        let deleted = base.join("deleted-project");
+        assert!(!deleted.exists());
+        assert_eq!(workspace_match_distance(Some(&base), &target), Some(0));
+        assert_eq!(workspace_match_distance(Some(&deleted), &target), Some(1));
+        let sibling = PathBuf::from(format!("{}-sibling", base.display()));
+        assert_eq!(workspace_match_distance(Some(&sibling), &target), None);
+    }
+
+    #[test]
+    fn scratch_data_dir_is_recognized_before_it_exists() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path().join("not-created-yet").join("cass-data");
+        assert!(!data_dir.exists());
+        assert!(auto_refresh_is_scratch_data_dir(&data_dir));
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        assert!(auto_refresh_is_scratch_data_dir(&data_dir));
+        // The root of the temp dir's filesystem is not scratch space.
+        let root = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .expect("temp dir root")
+            .to_path_buf();
+        let outside = root.join(format!("cass-not-scratch-{}", std::process::id()));
+        assert!(!outside.exists());
+        assert!(!auto_refresh_is_scratch_data_dir(&outside));
+    }
+}
+
 fn run_sessions(
     workspace: Option<&PathBuf>,
     current: bool,
@@ -94341,6 +100688,12 @@ fn run_sessions(
 ) -> CliResult<()> {
     use crate::franken_sync::compat::{ConnectionExt, ParamValue, RowExt};
 
+    // Parse flags before opening anything, so a bad value is a usage error
+    // even where no archive exists.
+    let since_ms: Option<i64> = match since {
+        None => None,
+        Some(raw) => Some(parse_search_time_bound("--since", raw, TimeBound::Since)?),
+    };
     let conn = open_franken_analytics_db(data_dir_override, db_override.as_ref())?;
     let target_workspace = match (workspace, current) {
         (Some(path), _) => Some(normalize_session_filter_path(path)?),
@@ -94358,19 +100711,6 @@ fn run_sessions(
         Some(n) => Some(n),
         None if current_determined_workspace => Some(1),
         None => Some(10),
-    };
-    let since_ms: Option<i64> = match since {
-        None => None,
-        Some(raw) => Some(parse_datetime_flexible(raw).ok_or_else(|| CliError {
-            code: 2,
-            kind: CliErrorKind::Usage.kind_str(),
-            message: format!(
-                "Invalid --since value '{raw}'. Use YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS, \
-                 'today', 'yesterday', or a relative offset like -7d / -24h."
-            ),
-            hint: Some("Example: cass sessions --since -7d".into()),
-            retryable: false,
-        })?),
     };
 
     // cass#323: enumerate conversations WITHOUT joining messages. The old
@@ -95072,6 +101412,45 @@ fn run_context(
     Ok(())
 }
 
+/// The binary's compiled completed-source reuse policy (GH#426). Reuse is
+/// compiled in only when every dependency in the build's `Cargo.lock` has a
+/// registry or git source: a local path dependency or `[patch]` can change a
+/// parser without changing the lockfile, so such a build reparses every
+/// source on every incremental run. Release binaries have it enabled.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SourceIngestReuseCapability {
+    pub enabled: bool,
+    /// The first unpinned package that disabled reuse; `None` when enabled.
+    pub disabled_by: Option<String>,
+}
+
+impl SourceIngestReuseCapability {
+    fn compiled() -> Self {
+        let blocker = env!("CASS_SOURCE_INGEST_REUSE_BLOCKER");
+        Self {
+            enabled: env!("CASS_SOURCE_INGEST_REUSE") == "true",
+            disabled_by: (!blocker.is_empty()).then(|| blocker.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod source_ingest_reuse_capability_tests {
+    use super::SourceIngestReuseCapability;
+
+    /// The compiled policy and its reason never disagree: reuse is on exactly
+    /// when build.rs found no unpinned package to blame, and the reason field
+    /// is always present so agents can branch on it.
+    #[test]
+    fn compiled_reuse_policy_names_a_blocker_exactly_when_disabled() {
+        let policy = SourceIngestReuseCapability::compiled();
+        assert_eq!(policy.enabled, policy.disabled_by.is_none(), "{policy:?}");
+        let json = serde_json::to_value(&policy).unwrap();
+        assert!(json.get("disabled_by").is_some(), "{json}");
+        assert_eq!(json["enabled"], policy.enabled);
+    }
+}
+
 /// Capabilities response for agent introspection.
 /// Provides static information about CLI features, versions, and limits.
 #[derive(Debug, Clone, Serialize)]
@@ -95087,6 +101466,9 @@ pub struct CapabilitiesResponse {
     /// Commit date (`YYYY-MM-DD`) of `build_commit`; `"unknown"` when built
     /// without git metadata.
     pub build_commit_date: String,
+    /// Whether this binary skips re-parsing sources it already ingested
+    /// completely (GH#426). Decided at build time.
+    pub source_ingest_reuse: SourceIngestReuseCapability,
     /// API contract version (bumped on breaking changes)
     pub api_version: u32,
     /// Human-readable contract identifier
@@ -95525,6 +101907,16 @@ fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
         env_var_capability("CASS_DATA_DIR", None, "Override the cass data directory."),
         env_var_capability("CASS_DB_PATH", None, "Override the SQLite database path."),
         env_var_capability(
+            "CASS_EXCLUDE_PATHS",
+            None,
+            "Comma/newline-separated source files or directory prefixes to exclude from future ingestion and raw capture. Holds scan/watch watermarks; existing archived history remains searchable. Use cass forget to remove indexed copies.",
+        ),
+        env_var_capability(
+            "CASS_EXCLUDE_WORKSPACES",
+            None,
+            "Comma/newline-separated workspace globs to exclude from future ingestion. Scan watermarks advance; changing the policy revisits sources. Existing history and shared raw-store captures remain; use cass forget --workspace-glob and cass mirror prune for explicit cleanup.",
+        ),
+        env_var_capability(
             "CASS_OUTPUT_FORMAT",
             None,
             "Default structured output format: json, jsonl, compact, sessions, or toon.",
@@ -95663,7 +102055,12 @@ fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
         env_var_capability(
             "CASS_AUTO_REFRESH",
             Some("1"),
-            "Stale-on-read catch-up: search/pack/TUI may spawn a detached low-priority `cass index --background` when the index is stale, partial, or behind. Set 0 to disable globally; `search --no-maintenance` always disables it for that request.",
+            "Read-triggered catch-up: search/pack/TUI may spawn a detached low-priority `cass index --background` when the index is stale, partial, behind, or its source scan is overdue. Set 0 to disable globally; `search --no-maintenance` always disables it for that request.",
+        ),
+        env_var_capability(
+            "CASS_AUTO_REFRESH_SOURCE_SCAN_SECS",
+            Some("300"),
+            "Source-scan age in seconds before an eligible read requests incremental catch-up, including for a healthy lexical index. Set 0 to disable only this cadence; stale/partial/pending catch-up and the daemon timer remain enabled. The spawn cooldown, archive lock and failed-run breaker still apply. This is an on-demand check, not a timer or an indexing-completion deadline.",
         ),
         env_var_capability(
             "CASS_AUTO_REFRESH_COOLDOWN_SECS",
@@ -95718,7 +102115,57 @@ fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
         env_var_capability(
             "CASS_SEMANTIC_EMBEDDER",
             None,
-            "Select the semantic embedder/model implementation when configured.",
+            "Select hash, minilm, multilingual-minilm, or external; external also requires CASS_EXTERNAL_EMBEDDINGS=1.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDINGS",
+            Some("0"),
+            "Explicit consent to send text outside the process when external is selected. Accepts 0/false or 1/true; endpoint configuration alone sends nothing.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_URL",
+            None,
+            "Required external endpoint ending in /v1/embeddings. HTTPS, or HTTP on loopback only; credentials, query and fragment are refused. Configured values are not emitted by discovery.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_MODEL",
+            None,
+            "Required provider model, at most 512 bytes without control characters. Every response must identify this model; configured values are not emitted by discovery.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_DIMENSION",
+            None,
+            "Required provider output dimension, 1..16384. Vectors must be finite, unit-normalized and match this dimension.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_REVISION",
+            Some("1"),
+            "Operator model revision, nonempty and at most 512 bytes without control characters. Endpoint, model, dimension and revision identify a separate vector space.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_API_KEY",
+            None,
+            "Optional bearer credential. Never emitted by discovery or provider diagnostics; rotating it does not change the embedding-space identity.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_BATCH_SIZE",
+            Some("64"),
+            "Maximum inputs per external request, 1..128; the encoded request byte cap also applies.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES",
+            Some("262144"),
+            "Maximum encoded JSON request bytes, 1024..4194304. Oversized inputs are refused before text from that call is sent.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_TIMEOUT_MS",
+            Some("30000"),
+            "Per-request deadline in milliseconds, 1..120000. In-flight cancellation remains bounded by this deadline.",
+        ),
+        env_var_capability(
+            "CASS_EXTERNAL_EMBEDDING_MAX_RETRIES",
+            Some("0"),
+            "Explicit retries for transient external request failures, 0..5. Redirects are refused; implicit protocol retries are disabled.",
         ),
         env_var_capability(
             "CASS_SEMANTIC_BATCH_SIZE",
@@ -95769,6 +102216,21 @@ fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
             "CASS_AIDER_DATA_ROOT",
             None,
             "Override Aider session discovery root.",
+        ),
+        env_var_capability(
+            "ZCODE_SESSION_DB_PATH",
+            None,
+            "Override the ZCode CLI/Desktop session database; takes precedence over ZCODE_SESSION_DB and storage configuration.",
+        ),
+        env_var_capability(
+            "ZCODE_SESSION_DB",
+            None,
+            "Fallback ZCode session database override when ZCODE_SESSION_DB_PATH is unset.",
+        ),
+        env_var_capability(
+            "ZCODE_STORAGE_DIR",
+            Some("~/.zcode"),
+            "ZCode storage base. cli/config.json storage.sessionDbPath takes precedence over the default cli/db/db.sqlite beneath this base.",
         ),
         env_var_capability(
             "CASS_OMP_DATA_ROOT",
@@ -96258,6 +102720,7 @@ fn run_capabilities(output_format: Option<RobotFormat>) -> CliResult<()> {
         build_commit_date: option_env!("CASS_BUILD_COMMIT_DATE")
             .unwrap_or("unknown")
             .to_string(),
+        source_ingest_reuse: SourceIngestReuseCapability::compiled(),
         api_version: 1,
         contract_version: CONTRACT_VERSION.to_string(),
         features: vec![
@@ -96274,6 +102737,11 @@ fn run_capabilities(output_format: Option<RobotFormat>) -> CliResult<()> {
             "request_id".to_string(),
             "answer_pack_command".to_string(),
             "dry_run".to_string(),
+            "session_retention_selectors".to_string(),
+            "durable_session_exclusions".to_string(),
+            "exclusion_listing".to_string(),
+            "explicit_session_reinclusion".to_string(),
+            "raw_capture_session_exclusions".to_string(),
             "query_explain".to_string(),
             "view_command".to_string(),
             "status_command".to_string(),
@@ -96334,6 +102802,10 @@ fn run_capabilities(output_format: Option<RobotFormat>) -> CliResult<()> {
             "Build commit: {} ({})",
             response.build_commit, response.build_commit_date
         );
+    }
+    match &response.source_ingest_reuse.disabled_by {
+        None => println!("Completed-source reuse: on"),
+        Some(blocker) => println!("Completed-source reuse: off ({blocker})"),
     }
     println!();
     println!("Features:");
@@ -97173,14 +103645,47 @@ fn extract_formula_version(body: &str) -> Option<String> {
     None
 }
 
+/// Builds the clap trees of the subcommands the `cass` binary dispatches
+/// before [`parse_cli`] (`serve`, `archive`; see src/main.rs).
+static EXTERNAL_SUBCOMMANDS: std::sync::OnceLock<fn() -> Vec<Command>> = std::sync::OnceLock::new();
+
+/// Called by the `cass` binary so help, completions, the man page,
+/// `capabilities` and `introspect` describe the subcommands it parses itself.
+/// Parsing is unchanged: the binary still dispatches them first.
+pub fn register_external_subcommands(build: fn() -> Vec<Command>) {
+    let _ = EXTERNAL_SUBCOMMANDS.set(build);
+}
+
+fn external_subcommands() -> Vec<Command> {
+    EXTERNAL_SUBCOMMANDS
+        .get()
+        .map(|build| build())
+        .unwrap_or_default()
+}
+
+/// The whole `cass` command tree: this crate's CLI plus the registered
+/// binary-dispatched subcommands.
+fn cli_command() -> Command {
+    Cli::command().subcommands(external_subcommands())
+}
+
 /// Build command schemas for all CLI commands
 fn build_command_schemas() -> Vec<CommandSchema> {
     let root = Cli::command();
     let global_robot_format = root
         .get_arguments()
         .find(|arg| arg.get_id().as_str() == "robot_format");
+    // The binary parses its registered subcommands with their own parsers,
+    // which do not accept this CLI's global --robot-format: list only their
+    // own arguments.
+    let external = external_subcommands();
     root.get_subcommands()
         .map(|cmd| command_schema_from_clap(cmd, global_robot_format))
+        .chain(
+            external
+                .iter()
+                .map(|cmd| command_schema_from_clap(cmd, None)),
+        )
         .collect()
 }
 
@@ -97362,6 +103867,10 @@ fn response_schema_index_state() -> serde_json::Value {
             "documents": { "type": ["integer", "null"] },
             "live_documents": { "type": ["integer", "null"] },
             "hollow": { "type": "boolean" },
+            "manifest_source": {
+                "type": ["string", "null"],
+                "enum": ["current", "previous_after_missing_current", "previous_after_corrupt_current", null]
+            },
             "segment_files": { "type": ["integer", "null"] },
             "empty_with_messages": { "type": "boolean" },
             "quarantined_conversations": { "type": "integer" },
@@ -97388,6 +103897,23 @@ fn response_schema_index_state() -> serde_json::Value {
     })
 }
 
+fn response_schema_source_scan() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Source discovery currency, independent of lexical index freshness and archive health. A null overdue value means no completed scan is known; interval_seconds=0 disables the age check.",
+        "required": ["last_completed_at_ms", "age_seconds", "interval_seconds", "overdue"],
+        "properties": {
+            "last_completed_at_ms": {
+                "type": ["integer", "null"], "minimum": 1,
+                "description": "Canonical last_scan_ts watermark in Unix milliseconds: the start time of the last successfully completed source scan, not its finish time."
+            },
+            "age_seconds": { "type": ["integer", "null"], "minimum": 0 },
+            "interval_seconds": { "type": "integer", "minimum": 0 },
+            "overdue": { "type": ["boolean", "null"] }
+        }
+    })
+}
+
 fn response_schema_ingest_quarantine() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -97395,6 +103921,7 @@ fn response_schema_ingest_quarantine() -> serde_json::Value {
             "schema_version": { "type": "integer" },
             "status": { "type": "string" },
             "quarantined_conversations": { "type": "integer" },
+            "deferred_conversations": { "type": "integer" },
             "recent_quarantined_conversations": { "type": "integer" },
             "recent_window_seconds": { "type": "integer" },
             "circuit_breaker_limit": { "type": "integer" },
@@ -97491,6 +104018,7 @@ fn response_schema_pending_state() -> serde_json::Value {
         "type": "object",
         "properties": {
             "sessions": { "type": "integer" },
+            "lexical_replay": { "type": ["boolean", "null"] },
             "watch_active": { "type": "boolean" },
             "orphaned": { "type": "boolean" }
         }
@@ -97521,6 +104049,16 @@ fn response_schema_rebuild_state() -> serde_json::Value {
                 "type": "object",
                 "description": "Lexical rebuild pipeline settings plus optional runtime telemetry.",
                 "additionalProperties": true
+            },
+            "expected_docs_scan": {
+                "type": ["object", "null"],
+                "description": "Saved position of a running or interrupted full expected-docs scan; the next index run resumes it when the archive is unchanged or only grew.",
+                "properties": {
+                    "last_conversation_id": { "type": "integer" },
+                    "max_conversation_id": { "type": "integer" },
+                    "expected_docs_so_far": { "type": "integer" },
+                    "saved_at": { "type": ["string", "null"] }
+                }
             }
         }
     })
@@ -97601,7 +104139,8 @@ fn response_schema_semantic_state() -> serde_json::Value {
                     "model_revision": { "type": ["string", "null"] },
                     "completed_at": { "type": ["string", "null"] },
                     "size_bytes": { "type": ["integer", "null"] },
-                    "shard_count": { "type": ["integer", "null"] }
+                    "shard_count": { "type": ["integer", "null"] },
+                    "coverage": response_schema_semantic_coverage()
                 }
             },
             "quality_tier": {
@@ -97616,7 +104155,8 @@ fn response_schema_semantic_state() -> serde_json::Value {
                     "model_revision": { "type": ["string", "null"] },
                     "completed_at": { "type": ["string", "null"] },
                     "size_bytes": { "type": ["integer", "null"] },
-                    "shard_count": { "type": ["integer", "null"] }
+                    "shard_count": { "type": ["integer", "null"] },
+                    "coverage": response_schema_semantic_coverage()
                 }
             },
             "backlog": {
@@ -97767,8 +104307,10 @@ fn response_schema_topology_budget() -> serde_json::Value {
                     "numa_nodes": { "type": "integer" },
                     "llc_groups": { "type": "integer" },
                     "smt_threads_per_core": { "type": "integer" },
-                    "memory_total_bytes": { "type": ["integer", "null"] },
-                    "memory_available_bytes": { "type": ["integer", "null"] }
+                    "memory_total_bytes": { "type": ["integer", "null"], "description": "Memory budgets are sized from: the host total clamped to the tightest cgroup limit on this process's chain" },
+                    "memory_available_bytes": { "type": ["integer", "null"] },
+                    "host_memory_total_bytes": { "type": ["integer", "null"], "description": "The host's own total before any cgroup limit" },
+                    "memory_limit_source": { "type": ["string", "null"], "description": "What set memory_total_bytes: host, or cgroup_v2:/<path> / cgroup_v1:/<path> for the level whose limit is below the host total" }
                 }
             },
             "reserved_core_policy": {
@@ -97824,6 +104366,7 @@ fn response_schema_state_meta() -> serde_json::Value {
         "type": "object",
         "properties": {
             "index": response_schema_index_state(),
+            "source_scan": response_schema_source_scan(),
             "database": response_schema_state_database(),
             "pending": response_schema_pending_state(),
             "rebuild": response_schema_rebuild_state(),
@@ -97857,6 +104400,10 @@ fn response_schema_index_freshness() -> serde_json::Value {
             "stale": { "type": "boolean" },
             "stale_threshold_seconds": { "type": "integer" },
             "engine_incompatible": { "type": "boolean" },
+            "manifest_source": {
+                "type": ["string", "null"],
+                "enum": ["current", "previous_after_missing_current", "previous_after_corrupt_current", null]
+            },
             "rebuilding": { "type": "boolean" },
             "pending_sessions": { "type": "integer" },
             "auto_refresh": {
@@ -99601,6 +106148,7 @@ fn response_schema_doctor_coverage_summary() -> serde_json::Value {
             "db_without_raw_mirror_count": { "type": "integer" },
             "db_projection_only_count": { "type": "integer" },
             "mirror_without_db_link_count": { "type": "integer" },
+            "mirror_alias_of_linked_count": { "type": "integer" },
             "missing_current_source_count": { "type": "integer" },
             "sole_copy_candidate_count": { "type": "integer" },
             "current_source_newer_than_archive_count": { "type": "integer" },
@@ -99612,6 +106160,76 @@ fn response_schema_doctor_coverage_summary() -> serde_json::Value {
             "recommended_action": { "type": "string" },
             "notes": { "type": "array", "items": { "type": "string" } }
         }
+    })
+}
+
+fn response_schema_raw_mirror_capture() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Bounded raw-capture receipt. Current configuration is separate from the last observed index run; this does not scan raw coverage or prove that a new capture would be admitted.",
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": ["capture_disabled", "configuration_invalid", "unknown", "last_run_paused", "last_run_no_pause_observed", "last_run_incomplete"]
+            },
+            "capture_enabled": { "type": "boolean" },
+            "configuration": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["valid", "invalid"] },
+                    "max_bytes": { "type": ["integer", "null"] },
+                    "min_free_bytes": { "type": ["integer", "null"] }
+                },
+                "required": ["status", "max_bytes", "min_free_bytes"]
+            },
+            "receipt_status": {
+                "type": "string",
+                "enum": ["recorded", "missing", "invalid", "unreadable"]
+            },
+            "last_run": {
+                "type": ["object", "null"],
+                "properties": {
+                    "schema_version": { "type": "integer", "const": 1 },
+                    "run_id": { "type": "string" },
+                    "started_at_ms": { "type": "integer" },
+                    "updated_at_ms": { "type": "integer" },
+                    "finished_at_ms": { "type": ["integer", "null"] },
+                    "completed": {
+                        "type": "boolean",
+                        "description": "Capture accounting finalized; this is not a verdict on index success. False can describe an active or interrupted run."
+                    },
+                    "capture_enabled": { "type": "boolean" },
+                    "capture_paused": { "type": "boolean" },
+                    "max_bytes": { "type": ["integer", "null"] },
+                    "min_free_bytes": { "type": ["integer", "null"] },
+                    "pause_attempts": { "type": "integer" },
+                    "skipped_sources": {
+                        "type": "integer",
+                        "description": "Distinct source identities with at least one refused capture attempt in this run; later retries may have succeeded."
+                    },
+                    "skipped_sources_exact": { "type": "boolean" },
+                    "requested_reservation_bytes": {
+                        "type": "integer",
+                        "description": "Sum of denied storage reservations, including retries and overhead; not a count of unique source-content bytes."
+                    },
+                    "counters_exact": { "type": "boolean" },
+                    "last_pause": {
+                        "type": ["object", "null"],
+                        "description": "Budget and filesystem values observed at the last capture refusal, not a live disk probe.",
+                        "properties": {
+                            "used_bytes": { "type": "integer" },
+                            "max_bytes": { "type": "integer" },
+                            "available_bytes": { "type": "integer" },
+                            "min_free_bytes": { "type": "integer" },
+                            "requested_bytes": { "type": "integer" }
+                        },
+                        "required": ["used_bytes", "max_bytes", "available_bytes", "min_free_bytes", "requested_bytes"]
+                    }
+                },
+                "required": ["schema_version", "run_id", "started_at_ms", "updated_at_ms", "finished_at_ms", "completed", "capture_enabled", "capture_paused", "max_bytes", "min_free_bytes", "pause_attempts", "skipped_sources", "skipped_sources_exact", "requested_reservation_bytes", "counters_exact", "last_pause"]
+            }
+        },
+        "required": ["status", "capture_enabled", "configuration", "receipt_status", "last_run"]
     })
 }
 
@@ -100379,7 +106997,8 @@ fn response_schema_cursor_manifest() -> serde_json::Value {
                     "realized_search_mode": { "type": "string" },
                     "fallback_tier": { "type": ["string", "null"] },
                     "fallback_reason": { "type": ["string", "null"] },
-                    "semantic_refinement": { "type": "boolean" }
+                    "semantic_refinement": { "type": "boolean" },
+                    "semantic_coverage": response_schema_semantic_coverage()
                 }
             }
         },
@@ -100511,6 +107130,7 @@ fn response_schema_triage_readiness() -> serde_json::Value {
     database["properties"]["exists"]["type"] = serde_json::json!(["boolean", "null"]);
     response_schema_object([
         ("index", index),
+        ("source_scan", response_schema_source_scan()),
         ("database", database),
         (
             "pending",
@@ -100607,6 +107227,30 @@ fn response_schema_search_effective() -> serde_json::Value {
     })
 }
 
+fn response_schema_semantic_coverage() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Coverage of the retained semantic generation in this request's canonical read snapshot. A partial generation remains searchable; changed or missing identities are excluded. Passage counts and message-ID bounds are not percentages or exact message counts.",
+        "properties": {
+            "status": {"type": "string", "enum": ["complete", "partial"]},
+            "generation": {"type": "string"},
+            "published_at_ms": {"type": "integer"},
+            "published_mutation_seq": {"type": "integer", "minimum": 0},
+            "current_mutation_seq": {"type": "integer", "minimum": 0},
+            "published_max_message_id": {"type": "integer", "minimum": 0},
+            "current_max_message_id": {"type": "integer", "minimum": 0},
+            "indexed_passages": {"type": "integer", "minimum": 0},
+            "excluded_candidates": {"type": "integer", "minimum": 0},
+            "candidate_window_limited": {"type": "boolean"},
+            "stale_reason": {"type": "string"}
+        },
+        "required": ["status", "generation", "published_at_ms", "published_mutation_seq",
+            "current_mutation_seq", "published_max_message_id", "current_max_message_id",
+            "indexed_passages", "excluded_candidates", "candidate_window_limited"],
+        "additionalProperties": false
+    })
+}
+
 fn response_schema_search_meta() -> serde_json::Value {
     response_schema_object([
         ("elapsed_ms", serde_json::json!({ "type": "integer" })),
@@ -100636,6 +107280,8 @@ fn response_schema_search_meta() -> serde_json::Value {
         ),
         // Truthful refinement level + typed fallback reason (bead .5.4).
         ("refinement_level", serde_json::json!({ "type": "string" })),
+        ("semantic_coverage", response_schema_semantic_coverage()),
+        ("title_search", response_schema_opaque_object()),
         (
             "semantic_fallback_reason",
             serde_json::json!({ "type": ["string", "null"] }),
@@ -100660,6 +107306,8 @@ fn response_schema_search_meta() -> serde_json::Value {
                     "index_over_automatic_limit",
                     "automatic_retry_disabled",
                     "long_query_term",
+                    "query_normalization",
+                    "query_fuel_exhausted",
                     null
                 ],
             }),
@@ -100846,7 +107494,7 @@ fn response_schema_pack() -> serde_json::Value {
                     "fallback_mode": { "type": ["string", "null"] },
                     "fallback_reason": {
                         "type": ["string", "null"],
-                        "description": "Why the pack's search fell back to fallback_mode, as the executor recorded it (the typed codes of search's _meta.semantic_fallback_reason; pack_enrichment_unavailable means pack itself selects evidence lexically). Null when there was no fallback, or when none was supplied, which also adds the warning semantic_fallback_reason_unreported."
+                        "description": "Why the pack's search fell back to fallback_mode, as the executor recorded it (the typed codes of search's _meta.semantic_fallback_reason). Null when there was no fallback, or when none was supplied, which also adds the warning semantic_fallback_reason_unreported."
                     },
                     "semantic_joined": { "type": "boolean" },
                     "candidate_count": { "type": "integer" },
@@ -101233,6 +107881,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "recommended_commands": response_schema_recommended_commands(),
                 "index": response_schema_index_state(),
                 "database": response_schema_status_database(),
+                "source_scan": response_schema_source_scan(),
                 "pending": response_schema_pending_state(),
                 "rebuild": response_schema_rebuild_state(),
                 "rebuild_progress": response_schema_rebuild_progress(),
@@ -101244,6 +107893,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "doctor_summary": response_schema_doctor_v2_summary("status-summary"),
                 "remote_source_sync": response_schema_doctor_remote_source_sync_runtime_summary(),
                 "coverage_risk": response_schema_doctor_coverage_risk(),
+                "raw_mirror_capture": response_schema_raw_mirror_capture(),
                 "quarantine": response_schema_opaque_object(),
                 "search_completeness": response_schema_search_completeness(),
                 "root_cause": response_schema_root_cause_attribution(),
@@ -101386,6 +108036,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "recommended_commands": response_schema_recommended_commands(),
                 "index": response_schema_index_state(),
                 "database": response_schema_status_database(),
+                "source_scan": response_schema_source_scan(),
                 "pending": response_schema_pending_state(),
                 "rebuild": response_schema_rebuild_state(),
                 "rebuild_progress": response_schema_rebuild_progress(),
@@ -101396,6 +108047,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "doctor_summary": response_schema_doctor_v2_summary("status-summary"),
                 "remote_source_sync": response_schema_doctor_remote_source_sync_runtime_summary(),
                 "coverage_risk": response_schema_doctor_coverage_risk(),
+                "raw_mirror_capture": response_schema_raw_mirror_capture(),
                 "quarantine": response_schema_opaque_object(),
                 "daemon_runtime": response_schema_opaque_object(),
                 "budget": response_schema_budget_block(),
@@ -101423,6 +108075,13 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "crate_version": { "type": "string" },
                 "build_commit": { "type": "string" },
                 "build_commit_date": { "type": "string" },
+                "source_ingest_reuse": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "disabled_by": { "type": ["string", "null"] }
+                    }
+                },
                 "api_version": { "type": "integer" },
                 "contract_version": { "type": "string" },
                 "features": { "type": "array", "items": { "type": "string" } },
@@ -101625,6 +108284,38 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "quarantined_conversations": { "type": "integer" },
                 "lexical_update_deferred": { "type": "boolean" },
                 "indexing_stats": response_schema_opaque_object(),
+                "rebuild_profile": {
+                    "type": "object",
+                    "description": "--rebuild-profile echo (GH #483): the selected preset, where each of its knobs came from, and the lexical-rebuild settings this process would use after the responsiveness governor at report time",
+                    "properties": {
+                        "name": { "type": "string", "description": "default | bounded" },
+                        "settings": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "env": { "type": "string" },
+                                    "value": { "type": "integer" },
+                                    "source": { "type": "string", "description": "profile, or env when an explicit environment value overrides the preset" }
+                                }
+                            }
+                        },
+                        "effective": {
+                            "type": "object",
+                            "properties": {
+                                "workers": { "type": "integer" },
+                                "page_prep_workers": { "type": "integer" },
+                                "staged_shard_builders": { "type": "integer" },
+                                "staged_merge_workers": { "type": "integer" },
+                                "tantivy_writer_threads": { "type": "integer" },
+                                "pipeline_channel_size": { "type": "integer" },
+                                "steady_batch_fetch_conversations": { "type": "integer" },
+                                "steady_commit_every_message_bytes": { "type": "integer" },
+                                "pipeline_max_message_bytes_in_flight": { "type": "integer" }
+                            }
+                        }
+                    }
+                },
                 "error": { "type": ["string", "null"] }
             }
         }),
@@ -101858,6 +108549,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "doctor_summary": response_schema_doctor_v2_summary("health-summary"),
                 "remote_source_sync": response_schema_doctor_remote_source_sync_runtime_summary(),
                 "coverage_risk": response_schema_doctor_coverage_risk(),
+                "raw_mirror_capture": response_schema_raw_mirror_capture(),
                 "policy_registry": response_schema_policy_registry(),
                 "ingest_quarantine": response_schema_ingest_quarantine(),
                 "search_completeness": response_schema_search_completeness(),
@@ -102643,7 +109335,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "model_acquisition": {
                     "type": "object",
                     "additionalProperties": true,
-                    "description": "Hardened acquisition contract: state (absent|partial_download|ready|checksum_mismatch|quarantined_corrupt|budget_blocked|offline_blocked|disabled_by_policy|baseline_no_semantic|incompatible_runtime|runtime_load_failed), runtime, source, cost_class, expected_download_bytes, fallback_mode, next_step, next_command, state_detail, rollback_guidance, fingerprint{revision,content_digest,marker_token}, and skipped_network_reason (the typed proof cass never auto-downloads outside `cass models install`)."
+                    "description": "Hardened acquisition contract: state (absent|partial_download|ready|checksum_mismatch|incompatible_version|quarantined_corrupt|budget_blocked|offline_blocked|disabled_by_policy|baseline_no_semantic|incompatible_runtime|runtime_load_failed), runtime, source, cost_class, expected_download_bytes, fallback_mode, next_step, next_command, state_detail, rollback_guidance, fingerprint{revision,content_digest,marker_token}, and skipped_network_reason (the typed proof cass never auto-downloads outside `cass models install`)."
                 },
                 "files": response_schema_opaque_object_array()
             },
@@ -102939,6 +109631,37 @@ mod response_schema_tests {
         assert_eq!(
             meta["explanation_cards"]["items"]["properties"]["fallback_contract"]["type"],
             serde_json::json!(["object", "null"])
+        );
+    }
+
+    #[test]
+    fn search_schema_accepts_emitted_wildcard_fallback_skip_reasons() {
+        use crate::search::query::{
+            WILDCARD_FALLBACK_SKIPPED_DISABLED, WILDCARD_FALLBACK_SKIPPED_LARGE_INDEX,
+            WILDCARD_FALLBACK_SKIPPED_LONG_TERM, WILDCARD_FALLBACK_SKIPPED_QUERY_FUEL_EXHAUSTED,
+            WILDCARD_FALLBACK_SKIPPED_QUERY_NORMALIZATION,
+        };
+
+        let schemas = build_response_schemas();
+        let meta = &schemas["search"]["properties"]["_meta"]["properties"];
+        let published = meta["wildcard_fallback_skipped"]["enum"]
+            .as_array()
+            .expect("public search schema enumerates wildcard fallback skip reasons");
+        for reason in [
+            WILDCARD_FALLBACK_SKIPPED_DISABLED,
+            WILDCARD_FALLBACK_SKIPPED_LARGE_INDEX,
+            WILDCARD_FALLBACK_SKIPPED_LONG_TERM,
+            WILDCARD_FALLBACK_SKIPPED_QUERY_FUEL_EXHAUSTED,
+            WILDCARD_FALLBACK_SKIPPED_QUERY_NORMALIZATION,
+        ] {
+            assert!(
+                published.contains(&serde_json::json!(reason)),
+                "public search schema rejects emitted skip reason {reason:?}"
+            );
+        }
+        assert!(
+            published.contains(&serde_json::Value::Null),
+            "a search without a skipped retry must remain valid"
         );
     }
 
@@ -103546,10 +110269,12 @@ mod response_schema_tests {
         );
     }
 
-    /// GH#442 reproduction shape: a 100 GiB (sparse) archive projects a
-    /// 200 GiB requirement, and doctor reports it blocked against the free
-    /// space the indexer's refusal named, even though the 1 GiB general
-    /// pressure floor is satisfied.
+    /// GH#442 reproduction shape: a 100 GiB (sparse) archive with no engine
+    /// migration marker and no lexical index projects a 331.25 GiB
+    /// requirement (a rebuild sized as the bundle, 9/4 of it, plus one copy
+    /// for the pending migration repair and the 1/16 growth allowance; nw61n), and
+    /// doctor reports it blocked against the free space the indexer's refusal
+    /// named, even though the 1 GiB general pressure floor is satisfied.
     #[test]
     fn doctor_full_rebuild_readiness_reports_the_indexer_refusal_numbers() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -103561,7 +110286,13 @@ mod response_schema_tests {
         drop(db);
 
         let projection = crate::indexer::full_rebuild_headroom_projection(root, &db_path);
-        assert_eq!(projection.required_bytes, 214_748_364_800);
+        assert!(projection.migration_repair_pending);
+        assert_eq!(projection.lexical_index_bytes, 0);
+        assert_eq!(
+            projection.lexical_rebuild_basis_bytes,
+            projection.db_bundle_bytes
+        );
+        assert_eq!(projection.required_bytes, 355_676_979_200);
 
         let available = 45_252_415_488_u64;
         let report = build_doctor_storage_pressure_report(
@@ -103579,9 +110310,21 @@ mod response_schema_tests {
         assert_eq!(report.low_disk_risk, "none");
         let readiness = &report.full_rebuild_readiness;
         assert_eq!(readiness.status, "blocked");
-        assert_eq!(readiness.required_bytes, 214_748_364_800);
+        assert_eq!(readiness.required_bytes, 355_676_979_200);
         assert_eq!(readiness.available_bytes, Some(available));
-        assert_eq!(readiness.shortfall_bytes, 214_748_364_800 - available);
+        assert_eq!(readiness.shortfall_bytes, 355_676_979_200 - available);
+        assert_eq!(
+            readiness.lexical_rebuild_basis_bytes,
+            projection.db_bundle_bytes
+        );
+        assert!(
+            readiness
+                .notes
+                .iter()
+                .any(|note| note.starts_with("There is no live lexical generation")),
+            "{:?}",
+            readiness.notes
+        );
 
         let json = serde_json::to_value(&report).expect("serialize storage pressure");
         assert_eq!(json["schema_version"], 3);
@@ -103591,7 +110334,7 @@ mod response_schema_tests {
         );
         assert_eq!(
             json["full_rebuild_readiness"]["required_bytes"].as_u64(),
-            Some(214_748_364_800)
+            Some(355_676_979_200)
         );
         assert_eq!(
             json["full_rebuild_readiness"]["formula"].as_str(),
@@ -103609,10 +110352,15 @@ mod response_schema_tests {
             floor_bytes: 512 * 1024 * 1024,
             db_bundle_bytes: 11_900_000_000,
             lexical_index_bytes: 6_800_000_000,
+            lexical_rebuild_basis_bytes: 6_800_000_000,
             retired_segment_bytes: 4_200_000_000,
             retired_segment_files: 1_642,
             retained_backup_bytes: 6_400_000_000,
             rebuild_staging_bytes: 32_000_000_000,
+            quarantine_bytes: 34_600_000_000,
+            db_growth_allowance_bytes: 11_900_000_000 / 16,
+            migration_repair_pending: false,
+            migration_copy_bytes: 0,
         };
         let root = PathBuf::from("/probe");
         let blocked = build_doctor_full_rebuild_readiness(
@@ -103657,6 +110405,24 @@ mod response_schema_tests {
             staging_note.contains("subtracted from the requirement"),
             "{staging_note}"
         );
+        let quarantine_note = blocked
+            .notes
+            .iter()
+            .find(|note| note.contains("quarantine bundles"))
+            .expect("quarantine note (nw61n)");
+        assert!(
+            quarantine_note.contains("34600000000 bytes"),
+            "{quarantine_note}"
+        );
+        assert!(quarantine_note.contains("not charged"), "{quarantine_note}");
+        assert!(
+            blocked
+                .notes
+                .iter()
+                .all(|note| !note.starts_with("There is no live lexical generation")),
+            "a live index sizes the rebuild: {:?}",
+            blocked.notes
+        );
         assert!(
             blocked
                 .notes
@@ -103674,6 +110440,11 @@ mod response_schema_tests {
             Some(6_400_000_000)
         );
         assert_eq!(json["rebuild_staging_bytes"].as_u64(), Some(32_000_000_000));
+        assert_eq!(json["quarantine_bytes"].as_u64(), Some(34_600_000_000));
+        assert_eq!(
+            json["lexical_rebuild_basis_bytes"].as_u64(),
+            Some(6_800_000_000)
+        );
 
         // With nothing reclaimable the notes stay exactly the two-line shape
         // the robot goldens pin.
@@ -103683,6 +110454,7 @@ mod response_schema_tests {
                 retired_segment_files: 0,
                 retained_backup_bytes: 0,
                 rebuild_staging_bytes: 0,
+                quarantine_bytes: 0,
                 ..projection
             },
             vec![(root, Ok(37_000_000_000))],
@@ -103945,60 +110717,87 @@ fn role_to_export_string(role: &crate::model::types::MessageRole) -> String {
 fn conversation_view_to_raw_messages(
     view: &crate::ui::data::ConversationView,
 ) -> Vec<serde_json::Value> {
+    view.messages.iter().map(archived_export_message).collect()
+}
+
+fn archived_export_message(msg: &crate::model::types::Message) -> serde_json::Value {
+    let mut json_msg = serde_json::json!({
+        "role": role_to_export_string(&msg.role),
+        "content": msg.content,
+    });
+    if let Some(ts) = msg.created_at {
+        json_msg["timestamp"] = serde_json::json!(ts);
+    }
+    if let Some(author) = &msg.author {
+        json_msg["author"] = serde_json::json!(author);
+    }
+    json_msg
+}
+
+/// Prefer Pi-family source events for rendered exports. The archive's
+/// searchable text does not preserve the boundary of a tool argument.
+fn conversation_view_to_rendered_raw_messages(
+    view: &crate::ui::data::ConversationView,
+    include_tools: bool,
+) -> Vec<serde_json::Value> {
+    // The export selector receives the original archive rows alongside this
+    // projection, so keep them aligned by position here.
+    if !matches!(view.convo.agent_slug.as_str(), "pi_agent" | "omp") {
+        return conversation_view_to_raw_messages(view);
+    }
     view.messages
         .iter()
-        .map(|msg| {
-            let mut json_msg = serde_json::json!({
-                "role": role_to_export_string(&msg.role),
-                "content": msg.content,
-            });
-            if let Some(ts) = msg.created_at {
-                json_msg["timestamp"] = serde_json::json!(ts);
-            }
-            if let Some(author) = &msg.author {
-                json_msg["author"] = serde_json::json!(author);
-            }
-            json_msg
-        })
+        .map(|message| pi_archived_export_message(message, &view.convo.agent_slug, include_tools))
         .collect()
 }
 
-/// Rehydrate Pi-family source events for HTML export when the canonical
-/// archive still has their per-message envelope. The normalized message text
-/// is deliberately flattened for search, so it cannot retain full tool
-/// arguments, correlation ids, or result status on its own.
-fn conversation_view_to_html_raw_messages(
-    view: &crate::ui::data::ConversationView,
-) -> Vec<serde_json::Value> {
-    let mut messages = conversation_view_to_raw_messages(view);
-    if !matches!(view.convo.agent_slug.as_str(), "pi_agent" | "omp") {
-        return messages;
-    }
-
-    for (raw_message, archived_message) in messages.iter_mut().zip(&view.messages) {
-        let Some(source_line) = crate::storage::sqlite::message_extra_to_source_jsonl_line(
-            &archived_message.extra_json,
-        ) else {
-            continue;
-        };
-        let Ok(source_event) = serde_json::from_str::<serde_json::Value>(&source_line) else {
-            tracing::warn!(
+fn pi_archived_export_message(
+    archived_message: &crate::model::types::Message,
+    agent_slug: &str,
+    include_tools: bool,
+) -> serde_json::Value {
+    let mut raw_message = archived_export_message(archived_message);
+    if let Some(source_line) =
+        crate::storage::sqlite::message_extra_to_source_jsonl_line(&archived_message.extra_json)
+    {
+        match serde_json::from_str::<serde_json::Value>(&source_line) {
+            Ok(event) => {
+                if event.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                    && let Some(body) = event.get("message").filter(|body| body.is_object())
+                {
+                    if include_tools {
+                        return event;
+                    }
+                    let role = body
+                        .get("role")
+                        .and_then(serde_json::Value::as_str)
+                        .map(normalized_export_role);
+                    if role == raw_message.get("role").and_then(serde_json::Value::as_str)
+                        && let Some(content) = body.get("content").filter(|content| {
+                            content.is_array() || export_text_block(content).is_some()
+                        })
+                    {
+                        // Keep the canonical row's role, author and timestamp.
+                        raw_message["content"] = content.clone();
+                        return raw_message;
+                    }
+                }
+            }
+            Err(_) => tracing::warn!(
                 message_idx = archived_message.idx,
-                agent = %view.convo.agent_slug,
-                "pi-family HTML export could not decode the archived source event"
-            );
-            continue;
-        };
-        if source_event.get("type").and_then(serde_json::Value::as_str) == Some("message")
-            && source_event
-                .get("message")
-                .is_some_and(serde_json::Value::is_object)
-        {
-            *raw_message = source_event;
+                agent = %agent_slug,
+                "Could not decode Pi-family export source event"
+            ),
         }
     }
-
-    messages
+    if !include_tools && archived_message.role == crate::model::types::MessageRole::Agent {
+        let content = &archived_message.content;
+        let visible = without_flattened_tool_suffix(content);
+        if visible.len() != content.len() {
+            raw_message["content"] = serde_json::Value::String(visible.to_owned());
+        }
+    }
+    raw_message
 }
 
 fn canonical_followup_source_id(source_id: Option<&str>) -> Option<String> {
@@ -104246,51 +111045,91 @@ fn read_followup_file_lines(path: &Path) -> CliResult<Vec<String>> {
         })
 }
 
-/// One JSONL record that the direct-file export/view loader could not decode
-/// and therefore skipped (GH #427). `line_number` is 1-based.
+/// A malformed physical JSONL line encountered by the direct-file export
+/// loader (GH #427 / GH #553). Complete trailing records may still be
+/// recovered. Line numbers and discarded byte counts refer to the source;
+/// the source file is never rewritten.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SkippedJsonlLine {
     pub(crate) line_number: usize,
     pub(crate) error: String,
+    pub(crate) recovered_records: usize,
+    pub(crate) discarded_bytes: usize,
+    pub(crate) recovery_limited: bool,
+}
+
+/// Full damage totals with a bounded sample of physical-line diagnostics.
+/// Recovered messages are retained separately; sampling never drops records.
+#[derive(Debug, Default)]
+pub(crate) struct JsonlParseDiagnostics {
+    malformed_lines: usize,
+    recovered_records: usize,
+    discarded_bytes: usize,
+    details: Vec<SkippedJsonlLine>,
+}
+
+impl JsonlParseDiagnostics {
+    fn record(&mut self, line: SkippedJsonlLine) {
+        self.malformed_lines = self.malformed_lines.saturating_add(1);
+        self.recovered_records = self
+            .recovered_records
+            .saturating_add(line.recovered_records);
+        self.discarded_bytes = self.discarded_bytes.saturating_add(line.discarded_bytes);
+        if self.details.len() < MAX_REPORTED_SKIPPED_JSONL_LINES {
+            self.details.push(line);
+        }
+    }
 }
 
 type TolerantJsonlParse = (
     Vec<serde_json::Value>,
     Option<i64>,
     Option<i64>,
-    Vec<SkippedJsonlLine>,
+    JsonlParseDiagnostics,
 );
 
-/// How many skipped records are named individually on stderr before the
-/// remainder is summarised as a count.
+/// How many affected-line details are retained and named individually before
+/// the remainder is summarised as a count.
 const MAX_REPORTED_SKIPPED_JSONL_LINES: usize = 5;
 
-/// Parse a JSONL session file for export/view, applying the same per-line
-/// policy as the indexer (GH #427): a record that fails to decode is skipped
-/// and reported instead of aborting the whole session. Only when *no* record
-/// decodes is the file rejected, so a genuinely non-JSONL path still falls
-/// back to the indexed copy exactly as before.
+// Recovery only runs after the ordinary parser rejects a physical line.
+// Bound both the input and repeated parsing, so many opening braces cannot
+// turn one malformed line into unbounded quadratic work.
+use franken_agent_detection::connectors::jsonl::recover_jsonl_suffix as recover_followup_jsonl_suffix;
+#[cfg(test)]
+use franken_agent_detection::connectors::jsonl::{
+    MAX_JSONL_RECOVERY_ATTEMPTS as MAX_FOLLOWUP_JSONL_RECOVERY_ATTEMPTS,
+    MAX_JSONL_RECOVERY_LINE_BYTES as MAX_FOLLOWUP_JSONL_RECOVERY_LINE_BYTES,
+    MAX_JSONL_RECOVERY_RECORDS as MAX_FOLLOWUP_JSONL_RECOVERY_RECORDS,
+};
+
+/// Parse a JSONL session for export, retaining intact records around malformed
+/// lines, including invalid UTF-8 (GH #427), and conservatively recovering
+/// complete records appended after a torn prefix on the same line (GH #553).
+/// Only when no record decodes is the file rejected, preserving the existing
+/// indexed-copy fallback.
+///
+/// Connector ingestion and export share FAD's bounded suffix decoder; each
+/// interprets the resulting records for its own output. Export recovery alone
+/// does not prove that an archive has ingested those records.
 pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<TolerantJsonlParse> {
-    let lines = read_followup_file_lines(path)?;
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(path).map_err(|error| CliError {
+        code: 9,
+        kind: CliErrorKind::FileOpen.kind_str(),
+        message: format!("Failed to open file: {error}"),
+        hint: None,
+        retryable: false,
+    })?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut line_number = 0;
     let mut messages = Vec::new();
     let mut session_start = None;
     let mut session_end = None;
-    let mut skipped: Vec<SkippedJsonlLine> = Vec::new();
-
-    for (line_index, line) in lines.into_iter().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let msg = match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(msg) => msg,
-            Err(err) => {
-                skipped.push(SkippedJsonlLine {
-                    line_number: line_index + 1,
-                    error: err.to_string(),
-                });
-                continue;
-            }
-        };
+    let mut skipped = JsonlParseDiagnostics::default();
+    let mut append_message = |msg: serde_json::Value| {
         if let Some(ts) = extract_message_timestamp(&msg) {
             if session_start.is_none_or(|start| ts < start) {
                 session_start = Some(ts);
@@ -104300,10 +111139,70 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
             }
         }
         messages.push(msg);
+    };
+
+    loop {
+        raw_line.clear();
+        let bytes_read = reader
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|error| CliError {
+                code: 9,
+                kind: CliErrorKind::FileRead.kind_str(),
+                message: format!("Failed to read session file: {error}"),
+                hint: None,
+                retryable: false,
+            })?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_number += 1;
+        // Match std::io::Lines without conflating malformed UTF-8 with a
+        // genuine reader failure. Preserve a standalone CR on the final line.
+        if raw_line.last() == Some(&b'\n') {
+            raw_line.pop();
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+        }
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(line) => line,
+            Err(error) => {
+                skipped.record(SkippedJsonlLine {
+                    line_number,
+                    error: error.to_string(),
+                    recovered_records: 0,
+                    discarded_bytes: raw_line.len(),
+                    recovery_limited: false,
+                });
+                continue;
+            }
+        };
+        // FAD accepts an optional leading BOM on intact JSONL records. Keep
+        // the original line for malformed-suffix limits and byte offsets.
+        let ordinary_line = line.trim_start_matches('\u{feff}');
+        if ordinary_line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<serde_json::Value>(ordinary_line) {
+            Ok(msg) => append_message(msg),
+            Err(err) => {
+                let recovery = recover_followup_jsonl_suffix(line);
+                skipped.record(SkippedJsonlLine {
+                    line_number,
+                    error: err.to_string(),
+                    recovered_records: recovery.records.len(),
+                    discarded_bytes: recovery.discarded_bytes,
+                    recovery_limited: recovery.limited,
+                });
+                for msg in recovery.records {
+                    append_message(msg);
+                }
+            }
+        }
     }
 
     if messages.is_empty()
-        && let Some(first) = skipped.first()
+        && let Some(first) = skipped.details.first()
     {
         return Err(CliError {
             code: 9,
@@ -104314,7 +111213,7 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
             ),
             hint: Some(format!(
                 "None of the {} non-empty line(s) in {} decoded as JSON; use the indexed copy or repair the session file.",
-                skipped.len(),
+                skipped.malformed_lines,
                 path.display()
             )),
             retryable: false,
@@ -104324,33 +111223,73 @@ pub(crate) fn parse_followup_jsonl_messages_tolerant(path: &Path) -> CliResult<T
     Ok((messages, session_start, session_end, skipped))
 }
 
-/// Surface skipped records on stderr (stdout stays data-only) and in the
-/// trace log, mirroring the indexer's `malformed-json-line` diagnostic.
-fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &[SkippedJsonlLine]) {
-    if skipped.is_empty() {
-        return;
-    }
-    for line in skipped {
+/// Log the bounded sample of damaged physical lines for CLI and TUI exports.
+fn trace_skipped_jsonl_lines(path: &Path, skipped: &JsonlParseDiagnostics) {
+    for line in &skipped.details {
         tracing::warn!(
             source_path = %path.display(),
             line_no = line.line_number,
             error = %line.error,
-            "session JSONL line failed to parse; skipping (GH #427)"
+            recovered_records = line.recovered_records,
+            discarded_bytes = line.discarded_bytes,
+            recovery_limited = line.recovery_limited,
+            total_malformed_lines = skipped.malformed_lines,
+            total_recovered_records = skipped.recovered_records,
+            total_discarded_bytes = skipped.discarded_bytes,
+            omitted_line_diagnostics = skipped.malformed_lines.saturating_sub(MAX_REPORTED_SKIPPED_JSONL_LINES),
+            "session JSONL line failed to parse; retained complete records and skipped malformed bytes (GH #427 / GH #553)"
         );
     }
-    eprintln!(
-        "warning: skipped {} malformed JSONL record(s) in {}; rendered the remaining {} record(s) (cass index applies the same per-line policy)",
-        skipped.len(),
-        path.display(),
-        decoded
-    );
-    for line in skipped.iter().take(MAX_REPORTED_SKIPPED_JSONL_LINES) {
-        eprintln!("warning:   line {}: {}", line.line_number, line.error);
+}
+
+/// Report damaged lines and recovery on stderr while stdout stays data-only.
+/// Physical coordinates remain available when one line yields several records.
+fn report_skipped_jsonl_lines(path: &Path, decoded: usize, skipped: &JsonlParseDiagnostics) {
+    if skipped.malformed_lines == 0 {
+        return;
     }
-    if skipped.len() > MAX_REPORTED_SKIPPED_JSONL_LINES {
+    trace_skipped_jsonl_lines(path, skipped);
+    let recovered = skipped.recovered_records;
+    let discarded = skipped.discarded_bytes;
+    if recovered == 0 {
+        eprintln!(
+            "warning: skipped {} malformed JSONL record(s) in {}; rendered the remaining {} record(s)",
+            skipped.malformed_lines,
+            path.display(),
+            decoded
+        );
+    } else {
+        eprintln!(
+            "warning: recovered {} complete JSONL record(s) from {} malformed line(s) in {}; skipped {} byte(s) and rendered {} record(s)",
+            recovered,
+            skipped.malformed_lines,
+            path.display(),
+            discarded,
+            decoded
+        );
+    }
+    for line in skipped
+        .details
+        .iter()
+        .take(MAX_REPORTED_SKIPPED_JSONL_LINES)
+    {
+        eprintln!(
+            "warning:   line {}: {}; recovered {} record(s), skipped {} byte(s){}",
+            line.line_number,
+            line.error,
+            line.recovered_records,
+            line.discarded_bytes,
+            if line.recovery_limited {
+                "; bounded recovery limit reached"
+            } else {
+                ""
+            }
+        );
+    }
+    if skipped.malformed_lines > MAX_REPORTED_SKIPPED_JSONL_LINES {
         eprintln!(
             "warning:   ... and {} more",
-            skipped.len() - MAX_REPORTED_SKIPPED_JSONL_LINES
+            skipped.malformed_lines - MAX_REPORTED_SKIPPED_JSONL_LINES
         );
     }
 }
@@ -104394,10 +111333,13 @@ mod gh427_tolerant_jsonl_tests {
         assert_eq!(messages.len(), 2, "the surrounding valid records are kept");
         assert_eq!(messages[0]["content"], "first");
         assert_eq!(messages[1]["content"], "third");
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].line_number, 2, "line numbers are 1-based");
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(
+            skipped.details[0].line_number, 2,
+            "line numbers are 1-based"
+        );
         assert!(
-            !skipped[0].error.is_empty(),
+            !skipped.details[0].error.is_empty(),
             "the decode error is preserved for the warning"
         );
         assert!(start.is_some() && end.is_some() && start <= end);
@@ -104431,6 +111373,39 @@ mod gh427_tolerant_jsonl_tests {
     }
 
     #[test]
+    fn gh553_invalid_utf8_only_is_rejected_without_masking_file_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid-utf8.jsonl");
+        let bytes = b"\xff\r\n\xfe\r";
+        std::fs::write(&path, bytes).unwrap();
+        let error = parse_followup_jsonl_messages_tolerant(&path).unwrap_err();
+        assert_eq!(error.code, 9);
+        assert_eq!(error.kind, CliErrorKind::SessionParse.kind_str());
+        assert!(error.message.contains("at line 1"));
+        assert!(error.hint.unwrap().contains("None of the 2"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let empty = write_session(&dir, "empty.jsonl", "");
+        let (messages, start, end, skipped) =
+            parse_followup_jsonl_messages_tolerant(&empty).unwrap();
+        assert!(messages.is_empty() && skipped.malformed_lines == 0);
+        assert_eq!((start, end), (None, None));
+
+        let missing =
+            parse_followup_jsonl_messages_tolerant(&dir.path().join("missing.jsonl")).unwrap_err();
+        assert_eq!(missing.kind, CliErrorKind::FileOpen.kind_str());
+        let unreadable = parse_followup_jsonl_messages_tolerant(dir.path()).unwrap_err();
+        assert_eq!(unreadable.code, 9);
+        assert!(
+            [
+                CliErrorKind::FileOpen.kind_str(),
+                CliErrorKind::FileRead.kind_str()
+            ]
+            .contains(&unreadable.kind)
+        );
+    }
+
+    #[test]
     fn fully_valid_file_reports_no_skips() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_session(
@@ -104440,7 +111415,404 @@ mod gh427_tolerant_jsonl_tests {
         );
         let (messages, _, _, skipped) = parse_followup_jsonl_messages_tolerant(&path).unwrap();
         assert_eq!(messages.len(), 2);
-        assert!(skipped.is_empty());
+        assert_eq!(skipped.malformed_lines, 0);
+    }
+
+    #[test]
+    fn gh553_diagnostic_retention_is_bounded_after_mixed_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many-damaged-lines.jsonl");
+        let mut body = b"{\"id\":\"kept\",\"role\":\"user\",\"content\":\"intact\"}\n".to_vec();
+        for index in 0..4_000 {
+            body.extend_from_slice(b"\xff\nnot json\ntorn");
+            let record = serde_json::json!({
+                "id": format!("recovered-{index}"), "role": "tool", "content": "recovered"
+            });
+            body.extend_from_slice(format!("{record}\n").as_bytes());
+        }
+        std::fs::write(&path, &body).unwrap();
+        let (messages, start, end, skipped) =
+            parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(messages.len(), 4_001);
+        assert_eq!(messages[0]["id"], "kept");
+        for (index, record) in messages.iter().skip(1).enumerate() {
+            assert_eq!(record["id"], format!("recovered-{index}"));
+            assert_eq!(record["content"], "recovered");
+        }
+        assert_eq!((start, end), (None, None));
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert_eq!(
+            skipped.details.len(),
+            5,
+            "only the diagnostic sample may remain resident after parsing"
+        );
+        assert_eq!(skipped.malformed_lines, 12_000);
+        assert_eq!(skipped.recovered_records, 4_000);
+        assert_eq!(skipped.discarded_bytes, 52_000);
+        for (index, (discarded, recovered)) in [(1, 0), (8, 0), (4, 1), (1, 0), (8, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let detail = &skipped.details[index];
+            assert_eq!(detail.line_number, index + 2);
+            assert_eq!(detail.discarded_bytes, discarded);
+            assert_eq!(detail.recovered_records, recovered);
+            assert!(!detail.recovery_limited);
+        }
+        let only_bad = write_session(&dir, "only-damaged.jsonl", &"not json\n".repeat(17));
+        let error = parse_followup_jsonl_messages_tolerant(&only_bad).unwrap_err();
+        assert_eq!(error.kind, CliErrorKind::SessionParse.kind_str());
+        assert!(error.hint.unwrap().contains("None of the 17"));
+    }
+
+    fn gh553_torn_pi_session() -> (String, usize) {
+        let first = r#"{"type":"message","id":"a0000001","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"alpha marker one"}],"timestamp":1767225601000}}"#;
+        let prefix = r#"{"type":"message","id":"a0000002","parentId":"a0000001","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"delta marker thinking","thinkingSignature":"sigsigsigsig"#;
+        let tool = r#"{"type":"message","id":"a0000003","parentId":"a0000002","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"toolResult","toolCallId":"call_1","toolName":"bash","content":[{"type":"text","text":"bravo marker two"}],"details":{},"isError":false,"timestamp":1767225603000}}"#;
+        let last = r#"{"type":"message","id":"a0000004","parentId":"a0000003","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"charlie marker three"}],"timestamp":1767225604000}}"#;
+        (format!("{first}\n{prefix}{tool}\n{last}\n"), prefix.len())
+    }
+
+    #[test]
+    fn gh553_recovers_a_complete_pi_tool_result_after_a_torn_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let (body, prefix_bytes) = gh553_torn_pi_session();
+        let path = write_session(&dir, "torn.jsonl", &body);
+        let torn_line = body.lines().nth(1).unwrap();
+        let error = serde_json::from_str::<serde_json::Value>(torn_line).unwrap_err();
+        assert!(
+            error.column() > prefix_bytes,
+            "the error column lies after the recoverable record's start"
+        );
+
+        let (messages, start, end, skipped) =
+            parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["id"], "a0000001");
+        assert_eq!(messages[1]["id"], "a0000003");
+        assert_eq!(messages[1]["message"]["role"], "toolResult");
+        assert_eq!(
+            messages[1]["message"]["content"][0]["text"],
+            "bravo marker two"
+        );
+        assert_eq!(messages[2]["id"], "a0000004");
+        assert_eq!(start, Some(1767225601000));
+        assert_eq!(end, Some(1767225604000));
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(skipped.details[0].line_number, 2);
+        assert_eq!(skipped.details[0].recovered_records, 1);
+        assert_eq!(skipped.details[0].discarded_bytes, prefix_bytes);
+        assert!(!skipped.details[0].recovery_limited);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+    }
+
+    #[test]
+    fn gh553_exports_keep_tool_results_followed_by_pi_control_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let (original, prefix_bytes) = gh553_torn_pi_session();
+        let lines = original.lines().collect::<Vec<_>>();
+        let control = r#"{"type":"model_change","id":"model","modelId":"synthetic"}"#;
+        let body = format!("{}\n{}{control}\n{}\n", lines[0], lines[1], lines[2]);
+        let path = write_session(&dir, "control-after-torn.jsonl", &body);
+        let (records, _, _, skipped) = parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[1]["id"], "a0000003");
+        assert_eq!(records[2]["id"], "model");
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(skipped.details[0].recovered_records, 2);
+        assert_eq!(skipped.details[0].discarded_bytes, prefix_bytes);
+        let output = dir.path().join("recovered.json");
+        run_export(
+            &path,
+            Some(dir.path().join("unused.db")),
+            None,
+            ConvExportFormat::Json,
+            Some(&output),
+            false,
+            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false,
+            false,
+        )
+        .expect("export must retain tool results before Pi control records");
+        let exported: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        assert_eq!(exported.len(), 4);
+        assert_eq!(
+            exported[1]["message"]["content"][0]["text"],
+            "bravo marker two"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+    }
+
+    #[test]
+    fn gh553_json_and_text_exports_recover_the_complete_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let (body, _) = gh553_torn_pi_session();
+        let path = write_session(&dir, "torn.jsonl", &body);
+        let db_path = dir.path().join("unused.db");
+        let json_output = dir.path().join("recovered.json");
+        run_export(
+            &path,
+            Some(db_path.clone()),
+            None,
+            ConvExportFormat::Json,
+            Some(&json_output),
+            false,
+            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false,
+            false,
+        )
+        .expect("JSON export must retain the recovered complete tool result");
+        let exported: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(json_output).unwrap()).unwrap();
+        assert_eq!(exported.len(), 3);
+        assert_eq!(exported[0]["id"], "a0000001");
+        assert_eq!(exported[1]["id"], "a0000003");
+        assert_eq!(
+            exported[1]["message"]["content"][0]["text"],
+            "bravo marker two"
+        );
+        assert_eq!(exported[2]["id"], "a0000004");
+
+        let text_output = dir.path().join("recovered.txt");
+        run_export(
+            &path,
+            Some(db_path.clone()),
+            None,
+            ConvExportFormat::Text,
+            Some(&text_output),
+            false,
+            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false,
+            false,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(text_output).unwrap();
+        assert!(text.contains("alpha marker one"));
+        assert!(text.contains("bravo marker two"));
+        assert!(text.contains("charlie marker three"));
+        assert!(
+            !db_path.exists(),
+            "direct JSONL export must not create an archive"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+    }
+
+    #[test]
+    fn gh553_recovers_multiple_records_in_source_order_and_includes_their_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = r#"{"role":"assistant","content":"cut 🦀 mid-string"#;
+        let first =
+            r#"{"role":"assistant","content":"first appended","timestamp":"2026-01-01T00:00:04Z"}"#;
+        let second =
+            r#"{"role":"user","content":"second appended","timestamp":"2026-01-01T00:00:02Z"}"#;
+        let path = write_session(
+            &dir,
+            "multiple.jsonl",
+            &format!("{prefix}{first} \t{second}\r\n"),
+        );
+        let (messages, start, end, skipped) =
+            parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["content"], "first appended");
+        assert_eq!(messages[1]["content"], "second appended");
+        assert_eq!(start, Some(1767225602000));
+        assert_eq!(end, Some(1767225604000));
+        assert_eq!(skipped.details[0].line_number, 1);
+        assert_eq!(skipped.details[0].recovered_records, 2);
+        assert_eq!(skipped.details[0].discarded_bytes, prefix.len());
+        assert!(!skipped.details[0].recovery_limited);
+    }
+
+    #[test]
+    fn gh553_concatenated_records_do_not_discard_a_complete_first_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = r#"{"role":"user","content":"one"}"#;
+        let second = r#"{"role":"assistant","content":"two"}"#;
+        let path = write_session(&dir, "concatenated.jsonl", &format!("{first}{second}\n"));
+        let (messages, _, _, skipped) = parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["content"], "one");
+        assert_eq!(messages[1]["content"], "two");
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(skipped.details[0].recovered_records, 2);
+        assert_eq!(skipped.details[0].discarded_bytes, 0);
+    }
+
+    #[test]
+    fn gh553_recovery_recognises_native_envelopes_without_assuming_field_order() {
+        let examples = [
+            serde_json::json!({"type": "session", "id": "session-1"}),
+            serde_json::json!({
+                "type": "message", "id": "pi-1",
+                "message": {"role": "toolResult", "content": [{"type": "text", "text": "result"}]}
+            }),
+            serde_json::json!({
+                "type": "assistant", "uuid": "claude-1",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "reply"}]}
+            }),
+            serde_json::json!({
+                "type": "session_meta", "timestamp": "2026-01-01T00:00:00Z",
+                "payload": {"id": "codex-1", "cwd": "/tmp/repro"}
+            }),
+            serde_json::json!({
+                "type": "response_item", "timestamp": "2026-01-01T00:00:01Z",
+                "payload": {"type": "message", "role": "user", "content": []}
+            }),
+            serde_json::json!({
+                "type": "event_msg", "timestamp": "2026-01-01T00:00:02Z",
+                "payload": {"type": "agent_message", "message": "reply"}
+            }),
+            serde_json::json!({
+                "type": "turn_context", "timestamp": "2026-01-01T00:00:03Z",
+                "payload": {"cwd": "/tmp/repro"}
+            }),
+            serde_json::json!({"role": "user", "content": "plain message"}),
+        ];
+        for expected in examples {
+            let line = format!("torn-prefix{expected}");
+            let recovery = recover_followup_jsonl_suffix(&line);
+            assert_eq!(recovery.records, vec![expected]);
+            assert_eq!(recovery.discarded_bytes, "torn-prefix".len());
+            assert!(!recovery.limited);
+        }
+    }
+
+    #[test]
+    fn gh553_never_promotes_nested_values_or_accepts_an_incomplete_suffix() {
+        for line in [
+            r#"{"message":{"role":"user","content":"nested"}"#,
+            r#"{"message":   {"role":"user","content":"nested"}"#,
+            r#"[{"role":"user","content":"nested"}"#,
+            r#"[null, {"role":"user","content":"nested"}"#,
+            r#"torn{"type":"text","text":"not a session record"}"#,
+            r#"torn{"type":"toolCall","name":"bash","arguments":{}}"#,
+            r#"torn{"role":"user","content":"complete"}trailing garbage"#,
+            r#"torn{"role":"user","content":"complete"}42"#,
+            r#"torn{"role":"user","content":"complete"}[]"#,
+            r#"torn{"role":"user","content":"complete"}{"unknown":1}"#,
+        ] {
+            let recovery = recover_followup_jsonl_suffix(line);
+            assert!(
+                recovery.records.is_empty(),
+                "must refuse ambiguous source: {line}"
+            );
+            assert_eq!(recovery.discarded_bytes, line.len());
+            assert!(!recovery.limited);
+        }
+    }
+
+    #[test]
+    fn gh553_intact_nested_objects_keep_the_original_parser_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"{"wrapper":{"role":"user","content":"nested"}}"#;
+        let path = write_session(&dir, "intact.jsonl", body);
+        let (messages, _, _, skipped) = parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(
+            messages,
+            vec![serde_json::from_str::<serde_json::Value>(body).unwrap()]
+        );
+        assert_eq!(skipped.malformed_lines, 0);
+    }
+
+    #[test]
+    fn gh553_intact_bom_records_keep_ordinary_json_parser_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = concat!(
+            "\u{feff}{\"type\":\"context_edit\",\"id\":\"ce\",\"replacement\":null}\r\n",
+            "\u{feff}\u{feff}{\"wrapper\":{\"role\":\"user\",\"content\":\"nested\"}}\n",
+            "\u{feff} \t\r\n",
+        );
+        let path = write_session(&dir, "intact-bom.jsonl", body);
+        let (messages, _, _, skipped) = parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(
+            messages,
+            vec![
+                serde_json::json!({"type":"context_edit","id":"ce","replacement":null}),
+                serde_json::json!({"wrapper":{"role":"user","content":"nested"}}),
+            ]
+        );
+        assert_eq!(skipped.malformed_lines, 0);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+    }
+
+    #[test]
+    fn gh553_recovery_bounds_input_size_candidate_attempts_and_total_parse_bytes() {
+        let record = r#"{"role":"user","content":"complete"}"#;
+        let oversized = format!(
+            "{}{record}",
+            "x".repeat(MAX_FOLLOWUP_JSONL_RECOVERY_LINE_BYTES)
+        );
+        let recovery = recover_followup_jsonl_suffix(&oversized);
+        assert!(recovery.records.is_empty());
+        assert!(recovery.limited);
+        assert_eq!(recovery.discarded_bytes, oversized.len());
+
+        // Each object is complete but is not a session record. The last one
+        // is admissible only when it falls within the candidate-attempt cap.
+        let unknown = r#"{"unknown":true}"#;
+        let within_limit = format!(
+            "{}{record}",
+            unknown.repeat(MAX_FOLLOWUP_JSONL_RECOVERY_ATTEMPTS - 1)
+        );
+        let recovery = recover_followup_jsonl_suffix(&within_limit);
+        assert_eq!(recovery.records.len(), 1);
+        assert!(!recovery.limited);
+        let over_limit = format!(
+            "{}{record}",
+            unknown.repeat(MAX_FOLLOWUP_JSONL_RECOVERY_ATTEMPTS)
+        );
+        let recovery = recover_followup_jsonl_suffix(&over_limit);
+        assert!(recovery.records.is_empty());
+        assert!(recovery.limited);
+
+        // Stay below the line and attempt caps, but make the sum of suffixes
+        // exceed the independent parsing-work budget.
+        let parse_budget = format!("{}{}{record}", unknown.repeat(17), "x".repeat(1024 * 1024));
+        assert!(parse_budget.len() < MAX_FOLLOWUP_JSONL_RECOVERY_LINE_BYTES);
+        let recovery = recover_followup_jsonl_suffix(&parse_budget);
+        assert!(recovery.records.is_empty());
+        assert!(recovery.limited);
+
+        // Ordinary BOM normalization must not admit an oversized damaged
+        // physical line by removing its BOM before the recovery byte check.
+        let dir = tempfile::tempdir().unwrap();
+        let damaged = format!(
+            "\u{feff}{}{record}",
+            "x".repeat(MAX_FOLLOWUP_JSONL_RECOVERY_LINE_BYTES - record.len())
+        );
+        let body = format!("{{\"type\":\"session\",\"id\":\"control\"}}\n{damaged}\n");
+        let path = write_session(&dir, "oversized-bom.jsonl", &body);
+        let (messages, _, _, skipped) = parse_followup_jsonl_messages_tolerant(&path).unwrap();
+        assert_eq!(
+            messages,
+            vec![serde_json::json!({"type":"session","id":"control"})]
+        );
+        assert_eq!(skipped.malformed_lines, 1);
+        assert_eq!(skipped.details[0].line_number, 2);
+        assert_eq!(skipped.details[0].recovered_records, 0);
+        assert_eq!(skipped.details[0].discarded_bytes, damaged.len());
+        assert!(skipped.details[0].recovery_limited);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+    }
+
+    #[test]
+    fn gh553_recovery_bounds_the_number_of_concatenated_records() {
+        let record = r#"{"role":"user","content":"complete"}"#;
+        let within_limit = record.repeat(MAX_FOLLOWUP_JSONL_RECOVERY_RECORDS);
+        let recovery = recover_followup_jsonl_suffix(&within_limit);
+        assert_eq!(recovery.records.len(), MAX_FOLLOWUP_JSONL_RECOVERY_RECORDS);
+        assert_eq!(recovery.discarded_bytes, 0);
+        assert!(!recovery.limited);
+
+        let over_limit = record.repeat(MAX_FOLLOWUP_JSONL_RECOVERY_RECORDS + 1);
+        let recovery = recover_followup_jsonl_suffix(&over_limit);
+        assert!(recovery.records.is_empty());
+        assert!(recovery.limited);
+        assert_eq!(recovery.discarded_bytes, over_limit.len());
     }
 }
 
@@ -105421,12 +112793,18 @@ fn index_worker_thread_builder() -> std::thread::Builder {
         .stack_size(INDEX_WORKER_STACK_SIZE_BYTES)
 }
 
+/// Maximum time for an indexing worker to reach a safe boundary after a signal.
+const INDEX_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Poll cancel-safe Asupersync signal streams from the existing CLI progress
-/// loop. Signal delivery only requests a stop; the index worker owns draining
-/// the current batch, durable completion records and its indexing lock.
+/// loop. The first signal lets the index worker drain its current batch; a
+/// repeated signal or an expired grace period ends a worker that cannot reach
+/// a cancellation checkpoint (GH #515).
 struct IndexShutdownSignals {
     streams: Vec<(asupersync::signal::Signal, i32)>,
     received: Option<i32>,
+    received_at: Option<Instant>,
+    repeated: bool,
 }
 
 impl IndexShutdownSignals {
@@ -105443,6 +112821,8 @@ impl IndexShutdownSignals {
         Ok(Self {
             streams,
             received: None,
+            received_at: None,
+            repeated: false,
         })
     }
 
@@ -105453,16 +112833,71 @@ impl IndexShutdownSignals {
         for (signal, code) in &mut self.streams {
             let mut receive = std::pin::pin!(signal.recv());
             if matches!(receive.as_mut().poll(&mut context), Poll::Ready(Some(()))) {
-                self.received.get_or_insert(*code);
+                if self.received.is_some() {
+                    self.repeated = true;
+                } else {
+                    self.received = Some(*code);
+                    self.received_at = Some(Instant::now());
+                }
             }
         }
         self.received
     }
 
     fn poll(&mut self, progress: &indexer::IndexingProgress) {
-        if self.poll_exit_code().is_some() {
+        let already_received = self.received.is_some();
+        if let Some(code) = self.poll_exit_code() {
             progress.request_stop();
+            if !already_received {
+                tracing::info!(
+                    exit_code = code,
+                    grace_secs = INDEX_SHUTDOWN_GRACE.as_secs(),
+                    "index shutdown requested; draining current work before exit"
+                );
+            }
         }
+    }
+
+    /// Only call while the worker is still running. A worker that drained in
+    /// time follows the ordinary joined-result path, which also preserves the
+    /// signal's exit code when its last batch happened to finish successfully.
+    fn abort_if_needed(&self, elapsed_ms: u128) {
+        let (Some(code), Some(received_at)) = (self.received, self.received_at) else {
+            return;
+        };
+        let reason = if self.repeated {
+            "a second shutdown signal was received".to_string()
+        } else if received_at.elapsed() >= INDEX_SHUTDOWN_GRACE {
+            format!(
+                "the index worker did not stop within {} seconds",
+                INDEX_SHUTDOWN_GRACE.as_secs()
+            )
+        } else {
+            return;
+        };
+        let error = CliError {
+            code,
+            kind: CliErrorKind::Index.kind_str(),
+            message: format!("index interrupted: {reason}; exiting without waiting for the worker"),
+            hint: Some(
+                "Committed work and the database WAL are retained. Rerun the same index command to resume from committed source observations."
+                    .to_string(),
+            ),
+            retryable: true,
+        };
+        // A closed stderr must not panic and divert forced cancellation into
+        // unwinding before the process exit releases the worker's locks.
+        {
+            use std::io::Write as _;
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{}", cli_error_json_payload(&error, elapsed_ms));
+            let _ = stderr.flush();
+        }
+        // The worker may be blocked inside a storage operation. Opening a new
+        // connection or waiting for destructors here can block on that same
+        // operation and swallow SIGTERM again. Exit releases its OS locks;
+        // committed WAL frames remain available to the next indexing run.
+        std::process::exit(code);
     }
 }
 
@@ -105590,11 +113025,10 @@ fn refresh_index_inline(db_override: Option<PathBuf>, data_dir_override: Option<
     }
 }
 
-/// Collect forensic context for a stalled `cass index` run so the JSON stall
-/// event carries enough on-disk state for issue triage without requiring the
-/// reporter to run secondary commands. All lookups are best-effort: if a path
-/// is missing or unreadable, we record the failure but never propagate an
-/// error out of the watchdog emitter.
+/// Collect optional on-disk forensic context on a separate thread. Even a
+/// metadata lookup can block in the kernel on the filesystem being diagnosed
+/// (GH #538), so the watchdog must never call this function synchronously.
+/// Missing or unreadable paths remain best-effort diagnostic failures.
 fn collect_stall_diagnostics(data_dir: &Path) -> serde_json::Value {
     // Keep the snapshot compact — this is an observability event on stderr,
     // not a full forensic bundle. If the reporter needs more, the event hint
@@ -105602,7 +113036,6 @@ fn collect_stall_diagnostics(data_dir: &Path) -> serde_json::Value {
     const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024;
 
     let mut out = serde_json::Map::new();
-
     let index_dir = data_dir.join("index");
     out.insert(
         "index_dir".into(),
@@ -105640,7 +113073,7 @@ fn collect_stall_diagnostics(data_dir: &Path) -> serde_json::Value {
             entry.insert("modified_ms".into(), serde_json::json!(ms));
         }
         if size <= MAX_CHECKPOINT_BYTES {
-            match std::fs::read_to_string(&path) {
+            match read_bounded_stall_diagnostic(&path, MAX_CHECKPOINT_BYTES) {
                 Ok(contents) => {
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) {
                         entry.insert("content".into(), parsed);
@@ -105711,7 +113144,7 @@ fn collect_stall_diagnostics(data_dir: &Path) -> serde_json::Value {
                 );
             }
         }
-        if let Ok(contents) = std::fs::read_to_string(&lock_path) {
+        if let Ok(contents) = read_bounded_stall_diagnostic(&lock_path, MAX_CHECKPOINT_BYTES) {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) {
                 lock.insert("content".into(), parsed);
             } else {
@@ -105724,8 +113157,138 @@ fn collect_stall_diagnostics(data_dir: &Path) -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
+fn read_bounded_stall_diagnostic(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+
+    // A pre-read metadata length is not a bound: the file can grow or be
+    // replaced between stat and open. Keep the diagnostic worker's allocation
+    // bounded as well as keeping its I/O off the watchdog thread.
+    let mut contents = String::new();
+    std::fs::File::open(path)?
+        .take(max_bytes.saturating_add(1))
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > max_bytes {
+        return Err(std::io::Error::other("diagnostic file exceeds byte limit"));
+    }
+    Ok(contents)
+}
+
+/// At most one filesystem probe belongs to a watchdog, even if an earlier
+/// probe is kernel-blocked and indexing later resumes. Its receiver is only
+/// polled: diagnostic collection never delays a warning or the abort deadline.
+#[derive(Default)]
+enum IndexStallFilesystemProbe {
+    #[default]
+    NotStarted,
+    Pending {
+        receiver: std::sync::mpsc::Receiver<(serde_json::Value, i64)>,
+        started: std::time::Instant,
+        started_at_ms: i64,
+    },
+    Complete {
+        diagnostics: serde_json::Value,
+        started_at_ms: i64,
+        completed_at_ms: i64,
+    },
+    Failed(String),
+}
+
+impl IndexStallFilesystemProbe {
+    fn reset_after_progress(&mut self) {
+        // Never abandon an in-flight worker and spawn another: a stuck volume
+        // must not accumulate diagnostic threads over repeated watch cycles.
+        // A result already buffered in the channel belongs to the old stall;
+        // discard it now so a later stall starts a fresh filesystem snapshot.
+        let still_running = matches!(
+            self,
+            Self::Pending { receiver, .. }
+                if matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+        );
+        if !still_running {
+            *self = Self::NotStarted;
+        }
+    }
+
+    fn snapshot(&mut self, data_dir: &Path) -> serde_json::Value {
+        if matches!(self, Self::NotStarted) {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let probe_dir = data_dir.to_path_buf();
+            let started = std::time::Instant::now();
+            let started_at_ms = chrono::Utc::now().timestamp_millis();
+            *self = match std::thread::Builder::new()
+                .name("cass-stall-diagnostics".to_string())
+                .spawn(move || {
+                    let diagnostics = collect_stall_diagnostics(&probe_dir);
+                    let _ = sender.send((diagnostics, chrono::Utc::now().timestamp_millis()));
+                }) {
+                Ok(_worker) => Self::Pending {
+                    receiver,
+                    started,
+                    started_at_ms,
+                },
+                Err(error) => Self::Failed(error.to_string()),
+            };
+        }
+
+        if let Self::Pending {
+            receiver,
+            started_at_ms,
+            ..
+        } = self
+        {
+            match receiver.try_recv() {
+                Ok((diagnostics, completed_at_ms)) => {
+                    *self = Self::Complete {
+                        diagnostics,
+                        started_at_ms: *started_at_ms,
+                        completed_at_ms,
+                    };
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *self = Self::Failed("diagnostic worker exited without a result".to_string());
+                }
+            }
+        }
+
+        let mut diagnostics = match self {
+            Self::Complete { diagnostics, .. } => diagnostics.clone(),
+            _ => serde_json::json!({"index_dir": data_dir.join("index").display().to_string()}),
+        };
+        diagnostics["filesystem_probe"] = match self {
+            Self::Pending {
+                started,
+                started_at_ms,
+                ..
+            } => serde_json::json!({
+                "status": "pending",
+                "started_at_ms": *started_at_ms,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }),
+            Self::Complete {
+                started_at_ms,
+                completed_at_ms,
+                ..
+            } => serde_json::json!({
+                "status": "complete",
+                "started_at_ms": *started_at_ms,
+                "completed_at_ms": *completed_at_ms,
+            }),
+            Self::Failed(error) => serde_json::json!({"status": "failed", "error": error}),
+            Self::NotStarted => serde_json::json!({"status": "not_started"}),
+        };
+        // Always take this in-memory snapshot now, independently of the
+        // optional filesystem result. No stat or debug symbols are needed to
+        // identify the operation that is still blocking the indexing thread.
+        diagnostics["raw_mirror_io"] = crate::raw_mirror::raw_mirror_io_snapshot();
+        diagnostics
+    }
+}
+
 const INDEX_STALL_HINT: &str = concat!(
     "Indexer made no forward progress for the configured stall window. ",
+    "For raw-mirror stalls, diagnostics.raw_mirror_io names the in-flight filesystem operation, path and elapsed_ms. ",
+    "Filesystem diagnostics run separately: filesystem_probe.status=pending means the probe has not completed, not that assets are absent. ",
     "Capture a stack trace with `sudo cat /proc/$(pgrep -f 'cass index')/stack` ",
     "and/or `sudo gdb -batch -ex 'thread apply all bt' -p $(pgrep -f 'cass index') 2>/dev/null | head -200` ",
     "and attach it to a new GitHub issue (say whether it is an indexing-phase wedge or a watch_startup wedge ",
@@ -105758,12 +113321,63 @@ const INDEX_STALL_HINT_PERSIST: &str = concat!(
     "(default 1800s) and per-message heartbeats normally keep it from even ",
     "reporting. If this stall repeats with no `activity` movement at all, ",
     "capture a stack trace (`sudo gdb -batch -ex 'thread apply all bt' -p ",
-    "$(pgrep -f 'cass index')`) and attach it to issue #373. Memory pressure ",
+    "$(pgrep -f 'cass index')`) and attach it to a new GitHub issue. Memory pressure ",
     "multiplies redaction time on giant conversations; re-running on a ",
     "quieter machine is the fastest operational fix. ",
     "CASS_INDEX_STALL_DETECT_SECS / CASS_INDEX_STALL_ABORT_SECS tune or ",
     "disable detection/abort."
 );
+
+/// #496: a stall seen while the lexical rebuild controller is held below its
+/// memory reserve is the reduced startup budget at work, and the stack-trace
+/// advice in the generic hint points the wrong way. Under a cgroup limit the
+/// "available" figure also counts the headroom below `memory.max`, so it can
+/// be low on an idle host. The note names that limit and the knobs that help.
+/// `controller_reason` is the controller's own reason string, e.g.
+/// `host_available_memory_bytes_<n>_below_reserve_<m>`; any other reason
+/// yields `None`.
+fn index_stall_memory_reserve_note(
+    controller_reason: &str,
+    memory_limit_source: Option<&str>,
+) -> Option<String> {
+    let rest = controller_reason.strip_prefix("host_available_memory_bytes_")?;
+    let (available, kind, reserve) = [
+        ("_below_emergency_reserve_", "emergency memory reserve"),
+        ("_below_reserve_", "memory reserve"),
+    ]
+    .into_iter()
+    .find_map(|(marker, kind)| {
+        let (available, tail) = rest.split_once(marker)?;
+        let digits = tail
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or_default();
+        Some((
+            available.parse::<u64>().ok()?,
+            kind,
+            digits.parse::<u64>().ok()?,
+        ))
+    })?;
+    let knobs = "CASS_TANTIVY_REBUILD_STAGED_SHARD_BUILD_MEMORY_RESERVE_BYTES (and \
+                 CASS_TANTIVY_REBUILD_STAGED_SHARD_BUILD_EMERGENCY_MEMORY_RESERVE_BYTES), in bytes";
+    let cgroup_source = memory_limit_source.filter(|source| source.starts_with("cgroup"));
+    let note = match cgroup_source {
+        Some(source) => format!(
+            "Available memory ({available} bytes) is at or below the lexical rebuild's {kind} \
+             ({reserve} bytes). That figure is the smaller of free host memory and the headroom \
+             under the cgroup memory limit at {source}, so it can be low while the host has \
+             plenty free. The rebuild is held on its reduced startup budget and can stay there \
+             for the whole run. Leave more room between that limit and the working set, or \
+             lower {knobs}."
+        ),
+        None => format!(
+            "Available memory ({available} bytes) is at or below the lexical rebuild's {kind} \
+             ({reserve} bytes), so the rebuild is held on its reduced startup budget until \
+             memory frees up. Free memory on the host, or lower {knobs}."
+        ),
+    };
+    Some(note)
+}
 
 fn index_stall_threshold(progress_interval: Duration) -> Option<Duration> {
     let stall_threshold_secs = dotenvy::var("CASS_INDEX_STALL_DETECT_SECS")
@@ -105951,6 +113565,7 @@ enum IndexStallAbortPolicy {
 
 struct IndexStallWatchdog {
     data_dir: PathBuf,
+    filesystem_probe: IndexStallFilesystemProbe,
     threshold: Option<Duration>,
     abort_threshold: Option<Duration>,
     /// Larger abort grace used only while `IndexingProgress::finalizing` is set
@@ -105958,10 +113573,9 @@ struct IndexStallWatchdog {
     /// finalize (report-only). See `index_finalize_abort_threshold` (#319/#321).
     finalize_abort_threshold: Option<Duration>,
     abort_policy: IndexStallAbortPolicy,
-    /// True when supervising a long-lived `cass index --watch` daemon. In
-    /// watch mode the post-publish quiescent resting state (phase 0,
-    /// `current >= total`) is normal idle between rescans, not a wedge, so the
-    /// finalize-wedge detect/abort is suppressed (cass #311).
+    /// True when supervising a long-lived `cass index --watch` daemon. Only
+    /// its explicitly marked event wait is healthy idle. Cumulative counters
+    /// cannot distinguish recovered work from an active blocked callback.
     is_watch: bool,
     /// True when this run is building semantic (vector) assets. Semantic work
     /// now publishes honest per-phase counters; this flag keeps those phases
@@ -106016,11 +113630,9 @@ impl IndexStallWatchdog {
     }
 
     /// Mark this watchdog as supervising a long-lived `cass index --watch`
-    /// daemon. In watch mode the post-publish, fully-quiescent resting state
-    /// (phase 0 "preparing", `current >= total`) is the NORMAL idle between
-    /// rescans — it is not a wedge. Without this flag the #297 finalize-wedge
-    /// abort fires after `abort_threshold` of that normal idle and crash-loops
-    /// the daemon with exit(70) (cass #311). Set on the watch path only.
+    /// daemon. Its explicit `watch_idle` scope distinguishes normal event
+    /// waits from active callbacks, including work that blocks before it can
+    /// update phase or counters. Set on the watch path only.
     fn watch_aware(mut self, is_watch: bool) -> Self {
         self.is_watch = is_watch;
         self
@@ -106050,6 +113662,7 @@ impl IndexStallWatchdog {
         let finalize_abort_threshold = index_finalize_abort_threshold(abort_threshold);
         Self {
             data_dir,
+            filesystem_probe: IndexStallFilesystemProbe::default(),
             threshold,
             abort_threshold,
             finalize_abort_threshold,
@@ -106085,6 +113698,7 @@ impl IndexStallWatchdog {
             .load(std::sync::atomic::Ordering::Relaxed);
 
         if phase_code != self.last_phase {
+            self.filesystem_probe.reset_after_progress();
             self.last_phase = phase_code;
             self.last_current = current;
             self.last_activity = activity;
@@ -106095,6 +113709,7 @@ impl IndexStallWatchdog {
         }
 
         if current != self.last_current {
+            self.filesystem_probe.reset_after_progress();
             self.last_progress_advance = std::time::Instant::now();
             self.last_current = current;
             self.last_activity = activity;
@@ -106108,6 +113723,7 @@ impl IndexStallWatchdog {
         // for minutes while ticking the activity counter per parsed
         // conversation — that is forward progress, not a stall.
         if activity != self.last_activity {
+            self.filesystem_probe.reset_after_progress();
             self.last_progress_advance = std::time::Instant::now();
             self.last_activity = activity;
             self.stall_reported_for_phase = None;
@@ -106142,18 +113758,29 @@ impl IndexStallWatchdog {
 
         let threshold = self.threshold?;
         let stall_elapsed = self.last_progress_advance.elapsed();
-        // cass #311: in `--watch` mode the daemon legitimately rests in a
-        // quiescent, fully-published state (phase 0 "preparing",
-        // `current >= total`) between rescans. That resting state matches the
-        // #297 finalize-wedge shape, so the watchdog used to emit a spurious
-        // `stall_detected` and then abort the long-lived watch process with
-        // exit(70) after `abort_threshold` of perfectly normal idle — a
-        // crash-loop (systemd restart -> repeat). Treat the quiescent resting
-        // state as healthy idle in watch mode (no detect, no abort). A genuine
-        // watch wedge in active work — phase 2, or phase 0 with `current < total`
-        // or a non-quiescent rebuild pipeline — does not match and is still
-        // detected and aborted below.
-        //
+        // GH #538 / #311: only the owner's actual event/cooldown wait is idle.
+        // A failed batch followed by a successful retry leaves cumulative
+        // current < total; equal counters can also precede a blocked classify
+        // or optimize call. Neither count shape proves whether work is active.
+        if self.is_watch
+            && phase_code == 0
+            && index_progress
+                .watch_idle
+                .load(std::sync::atomic::Ordering::Acquire)
+            && index_progress.rebuild_pipeline_is_quiescent()
+        {
+            // Pause the deadline during a genuine wait so a long quiet night
+            // is not charged against the first syscall of the next callback.
+            // This does not tick activity or advance any completion counter.
+            // A callback can also return to idle without changing counters.
+            // Retire its completed probe, keeping any blocked worker owned.
+            self.filesystem_probe.reset_after_progress();
+            self.last_progress_advance = std::time::Instant::now();
+            self.stall_reported_for_phase = None;
+            self.stall_abort_reported_for_phase = None;
+            return None;
+        }
+
         // cass #315: a one-shot `cass index --semantic` build has the same
         // healthy-idle shape here for the entire semantic pass. The lexical
         // rebuild finishes and parks progress at phase 0 / `current == total` /
@@ -106164,7 +113791,7 @@ impl IndexStallWatchdog {
         // the quiescent finalize state as healthy active work for semantic
         // builds too, so the embed/publish runs to completion. A genuine phase-2
         // lexical wedge does not match (phase_code != 0) and is still caught.
-        if (self.is_watch || self.semantic_build) && phase_code == 0 {
+        if self.semantic_build && phase_code == 0 {
             let total = index_progress
                 .total
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -106349,7 +113976,7 @@ impl IndexStallWatchdog {
     }
 
     fn stall_payload(
-        &self,
+        &mut self,
         index_progress: &indexer::IndexingProgress,
         elapsed_ms: u128,
         stall_elapsed: Duration,
@@ -106383,7 +114010,7 @@ impl IndexStallWatchdog {
             }
             m.insert(
                 "diagnostics".into(),
-                collect_stall_diagnostics(&self.data_dir),
+                self.filesystem_probe.snapshot(&self.data_dir),
             );
             // gh373/oeu5a: phase-aware hint. A phase-2 stall with an active
             // batched persist is the giant-conversation window; the generic
@@ -106398,6 +114025,28 @@ impl IndexStallWatchdog {
                 INDEX_STALL_HINT_PERSIST
             } else {
                 INDEX_STALL_HINT
+            };
+            // #496: name what set the memory figures (host or a cgroup
+            // level, as `status --json` does), and say so in the hint when
+            // the rebuild is held below its memory reserve.
+            let memory_limit_source =
+                crate::indexer::responsiveness::memory_total().map(|total| total.limit_source);
+            let reserve_note = m
+                .get("rebuild_pipeline")
+                .and_then(|pipeline| pipeline.get("controller_reason"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|reason| {
+                    index_stall_memory_reserve_note(reason, memory_limit_source.as_deref())
+                });
+            if let Some(serde_json::Value::Object(pipeline)) = m.get_mut("rebuild_pipeline") {
+                pipeline.insert(
+                    "memory_limit_source".into(),
+                    serde_json::json!(memory_limit_source),
+                );
+            }
+            let hint = match reserve_note {
+                Some(note) => format!("{hint} {note}"),
+                None => hint.to_string(),
             };
             m.insert("hint".into(), serde_json::json!(hint));
             // fr7wp / gh#413: pre-index stall with recently-advancing block
@@ -106492,8 +114141,28 @@ fn abort_after_index_stall_if_requested(payload: &serde_json::Value, data_dir: &
         // DB instead of a multi-GB orphaned WAL. Stale locks are reaped by the
         // next startup's flock-based recovery.
         crate::indexer::best_effort_abort_wal_checkpoint(data_dir);
-        std::process::exit(70);
+        exit_without_this_threads_tls_destructors(70);
     }
+}
+
+/// Exit with `code` without running the calling thread's thread-local
+/// destructors. On Windows, `std::process::exit` terminates every other thread
+/// and then runs the calling thread's TLS destructors; one that joins a worker
+/// thread the exit already killed panics ("threads should not terminate
+/// unexpectedly"), and a panic in a TLS destructor aborts the process with
+/// 0xC0000409 instead of `code`. A fresh thread owns no such state, so exiting
+/// from it keeps the documented code. Elsewhere this is `std::process::exit`.
+fn exit_without_this_threads_tls_destructors(code: i32) -> ! {
+    #[cfg(windows)]
+    {
+        // The spawned thread ends the process; join only returns if the spawn
+        // itself failed, and then the direct exit below still runs.
+        let _ = std::thread::Builder::new()
+            .name("cass-exit".to_string())
+            .spawn(move || std::process::exit(code))
+            .map(std::thread::JoinHandle::join);
+    }
+    std::process::exit(code)
 }
 
 #[cfg(test)]
@@ -106638,6 +114307,75 @@ mod stall_diagnostics_tests {
         assert!(entry.contains_key("content_omitted"));
         assert!(!entry.contains_key("content"));
         assert_eq!(entry["size_bytes"], serde_json::json!(big.len() as u64));
+    }
+
+    #[test]
+    fn gh538_stall_diagnostic_reads_enforce_the_limit_on_actual_bytes() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let path = temp.path().join("diagnostic.json");
+        std::fs::write(&path, b"12345")?;
+        assert_eq!(super::read_bounded_stall_diagnostic(&path, 5)?, "12345");
+        assert!(super::read_bounded_stall_diagnostic(&path, 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gh538_pending_diagnostics_cannot_delay_a_watchdog_abort() -> anyhow::Result<()> {
+        use super::{IndexStallFilesystemProbe, IndexStallWatchdog};
+        use crate::indexer::{INDEX_PHASE_LEXICAL_INDEXING, IndexingProgress};
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let temp = TempDir::new()?;
+        let mut watchdog = IndexStallWatchdog::aborting_lexical_phases(
+            temp.path().to_path_buf(),
+            Duration::from_millis(50),
+        )
+        .watch_aware(true);
+        // Withhold a probe's result through the actual channel protocol. The
+        // live Unix regression separately blocks a real diagnostic file read
+        // and verifies process exit 70 while the raw mirror lease is held.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let started = Instant::now();
+        watchdog.filesystem_probe = IndexStallFilesystemProbe::Pending {
+            receiver,
+            started,
+            started_at_ms: 1,
+        };
+        watchdog.threshold = Some(Duration::from_millis(1));
+        watchdog.abort_threshold = Some(Duration::from_millis(2));
+        watchdog.last_phase = INDEX_PHASE_LEXICAL_INDEXING;
+        watchdog.last_progress_advance = started - Duration::from_millis(100);
+        let progress = IndexingProgress::default();
+        progress
+            .phase
+            .store(INDEX_PHASE_LEXICAL_INDEXING, Ordering::Relaxed);
+        progress.total.store(1, Ordering::Relaxed);
+
+        let warning = watchdog.observe(&progress, 100).expect("stall warning");
+        let abort = watchdog.observe(&progress, 200).expect("stall abort");
+        assert_eq!(warning["event"], "stall_detected");
+        assert_eq!(abort["event"], "stall_aborting");
+        assert_eq!(abort["exit_code"], 70);
+        assert_eq!(
+            abort["diagnostics"]["filesystem_probe"]["status"],
+            "pending"
+        );
+        assert!(abort["diagnostics"]["raw_mirror_io"].is_array());
+        assert_eq!(progress.current.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.activity.load(Ordering::Relaxed), 0);
+
+        // Genuine progress may reset stall detection, but cannot spawn more
+        // workers while an earlier filesystem probe is still blocked.
+        watchdog.filesystem_probe.reset_after_progress();
+        let pending = watchdog.filesystem_probe.snapshot(temp.path());
+        assert_eq!(pending["filesystem_probe"]["started_at_ms"], 1);
+        sender.send((serde_json::json!({"index_dir_exists": true}), 2))?;
+        let completed = watchdog.filesystem_probe.snapshot(temp.path());
+        assert_eq!(completed["filesystem_probe"]["status"], "complete");
+        assert_eq!(completed["filesystem_probe"]["completed_at_ms"], 2);
+        assert_eq!(completed["index_dir_exists"], true);
+        Ok(())
     }
 
     /// Regression for #258: `IndexStallWatchdog` previously short-
@@ -107205,6 +114943,12 @@ mod stall_diagnostics_tests {
             !hint.contains("WAL_AUTOCHECKPOINT"),
             "the finalize-WAL decoy guidance must not appear in the persist hint"
         );
+        // Like the generic hint, the persist hint must send the stack trace
+        // to a new issue, not to a closed one (#382 follow-up).
+        assert!(
+            hint.contains("attach it to a new GitHub issue") && !hint.contains("issue #"),
+            "the persist hint must not route reports to a numbered (closed) issue, got: {hint}"
+        );
         assert!(
             watchdog.observe(&progress, 200).is_none(),
             "an active giant-batch persist must get the finalize grace, not exit(70)"
@@ -107249,6 +114993,170 @@ mod stall_diagnostics_tests {
         Ok(())
     }
 
+    /// #382: `cass health` must not point operators at a closed issue.
+    #[test]
+    fn stalled_rebuild_health_error_names_no_closed_issue() {
+        let error = super::REBUILD_STALLED_HEALTH_ERROR;
+        assert!(
+            error.contains("rebuild stalled") && !error.contains("issue #"),
+            "{error}"
+        );
+    }
+
+    /// #496: a rebuild held below its memory reserve under a 12 GiB cgroup
+    /// aborted with exit 70 behind a hint that only asked for stack traces.
+    /// The stall record must say the rebuild is held by the reserve (the
+    /// exit-70 envelope copies the hint), name the knob, and report what set
+    /// the memory figures. A stall with any other controller reason keeps the
+    /// plain hint.
+    #[test]
+    fn stall_hint_explains_a_rebuild_held_below_its_memory_reserve() -> anyhow::Result<()> {
+        use super::{IndexStallAbortPolicy, IndexStallWatchdog, index_stall_abort_envelope};
+        use crate::indexer::IndexingProgress;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        // A mid-run phase-2 stall with no persist or rebuild grace: the shape
+        // that aborts at the ordinary threshold.
+        let report_for = |tmp: &TempDir,
+                          controller_reason: &str|
+         -> anyhow::Result<serde_json::Value> {
+            let mut watchdog = IndexStallWatchdog::with_abort_policy(
+                tmp.path().to_path_buf(),
+                Duration::from_millis(50),
+                IndexStallAbortPolicy::AbortLexicalPhases,
+            );
+            watchdog.threshold = Some(Duration::from_millis(1));
+            watchdog.abort_threshold = Some(Duration::from_millis(2));
+            watchdog.last_phase = 2;
+            watchdog.last_current = 26_268;
+            watchdog.last_progress_advance = std::time::Instant::now() - Duration::from_millis(100);
+            let progress = Arc::new(IndexingProgress::default());
+            progress.phase.store(2, Ordering::Relaxed);
+            progress.total.store(33_641, Ordering::Relaxed);
+            progress.current.store(26_268, Ordering::Relaxed);
+            *progress
+                .rebuild_pipeline_controller_reason
+                .lock()
+                .map_err(|_| anyhow::anyhow!("controller reason lock poisoned"))? =
+                controller_reason.to_string();
+            let detected = watchdog
+                .observe(&progress, 100)
+                .ok_or_else(|| anyhow::anyhow!("rebuild stall did not report"))?;
+            assert_eq!(detected["event"], serde_json::json!("stall_detected"));
+            watchdog
+                .observe(&progress, 200)
+                .ok_or_else(|| anyhow::anyhow!("rebuild stall did not abort"))
+        };
+
+        let tmp = TempDir::new()?;
+        let abort = report_for(
+            &tmp,
+            "host_available_memory_bytes_1931636736_below_reserve_4294967296",
+        )?;
+        assert_eq!(abort["event"], serde_json::json!("stall_aborting"));
+        let hint = abort["hint"].as_str().unwrap_or_default();
+        assert!(
+            hint.contains("memory reserve (4294967296 bytes)")
+                && hint.contains("Available memory (1931636736 bytes)")
+                && hint.contains("CASS_TANTIVY_REBUILD_STAGED_SHARD_BUILD_MEMORY_RESERVE_BYTES"),
+            "a reserve-held rebuild stall must explain the reserve, got: {hint}"
+        );
+        assert!(
+            hint.starts_with("Indexer made no forward progress"),
+            "the note is appended to the phase hint, not a replacement: {hint}"
+        );
+        let envelope = index_stall_abort_envelope(&abort)
+            .ok_or_else(|| anyhow::anyhow!("aborting stall produced no envelope"))?;
+        assert_eq!(envelope["hint"].as_str(), Some(hint));
+        let pipeline = &abort["rebuild_pipeline"];
+        assert!(
+            pipeline
+                .as_object()
+                .is_some_and(|fields| fields.contains_key("memory_limit_source")),
+            "the stall record must report what set the memory figures: {pipeline}"
+        );
+        let expected_source =
+            crate::indexer::responsiveness::memory_total().map(|total| total.limit_source);
+        assert_eq!(
+            pipeline["memory_limit_source"],
+            serde_json::json!(expected_source)
+        );
+
+        // Control: a stall for any other reason keeps the plain hint.
+        let tmp2 = TempDir::new()?;
+        let plain = report_for(&tmp2, "steady_budget_with_headroom")?;
+        let plain_hint = plain["hint"].as_str().unwrap_or_default();
+        assert!(
+            !plain_hint.contains("memory reserve"),
+            "an unrelated controller reason must not add the reserve note: {plain_hint}"
+        );
+        Ok(())
+    }
+
+    /// #496: the reserve note names a cgroup limit when one set the figures,
+    /// parses both reserve reasons, and stays silent for anything else.
+    #[test]
+    fn stall_memory_reserve_note_names_the_cgroup_limit_and_ignores_other_reasons() {
+        use super::index_stall_memory_reserve_note;
+
+        let cgroup = index_stall_memory_reserve_note(
+            "host_available_memory_bytes_1931636736_below_reserve_4294967296",
+            Some("cgroup_v2:/user.slice/cass-rebuild.service"),
+        )
+        .unwrap_or_default();
+        assert!(
+            cgroup.contains("cgroup memory limit at cgroup_v2:/user.slice/cass-rebuild.service")
+                && cgroup.contains("smaller of free host memory")
+                && cgroup.contains("memory reserve (4294967296 bytes)"),
+            "{cgroup}"
+        );
+
+        let host = index_stall_memory_reserve_note(
+            "host_available_memory_bytes_1931636736_below_reserve_4294967296",
+            Some("host"),
+        )
+        .unwrap_or_default();
+        assert!(
+            host.contains("until memory frees up") && !host.contains("cgroup"),
+            "{host}"
+        );
+        assert_eq!(
+            index_stall_memory_reserve_note(
+                "host_available_memory_bytes_1931636736_below_reserve_4294967296",
+                None,
+            ),
+            Some(host)
+        );
+
+        let emergency = index_stall_memory_reserve_note(
+            "host_available_memory_bytes_805306368_below_emergency_reserve_1073741824",
+            Some("host"),
+        )
+        .unwrap_or_default();
+        assert!(
+            emergency.contains("emergency memory reserve (1073741824 bytes)")
+                && emergency.contains("Available memory (805306368 bytes)"),
+            "{emergency}"
+        );
+
+        for other in [
+            "",
+            "steady_budget_with_headroom",
+            "host_loadavg_1m_12.50_reached_high_watermark_8.00",
+            "holding_conservative_budget_after_pressure_demote_for_30000ms",
+            "host_available_memory_bytes_x_below_reserve_4294967296",
+            "host_available_memory_bytes_1931636736_below_reserve_",
+        ] {
+            assert_eq!(
+                index_stall_memory_reserve_note(other, Some("host")),
+                None,
+                "{other}"
+            );
+        }
+    }
+
     /// Regression for #311: in `cass index --watch` mode the post-publish
     /// quiescent resting state (phase 0, `current == total`, pipeline idle) is
     /// NORMAL idle between rescans, not a wedge. A watch-aware watchdog must
@@ -107277,11 +115185,12 @@ mod stall_diagnostics_tests {
         watchdog.last_progress_advance = std::time::Instant::now() - Duration::from_millis(100);
 
         let progress = Arc::new(IndexingProgress::default());
-        // Identical state to the #297 finalize-wedge test, but in watch mode
-        // this is healthy idle: the daemon published and awaits the next rescan.
+        // The owner has explicitly entered its event wait. Counts alone
+        // cannot distinguish this from an active phase-zero filesystem call.
         progress.phase.store(0, Ordering::Relaxed);
         progress.total.store(100, Ordering::Relaxed);
         progress.current.store(100, Ordering::Relaxed);
+        progress.watch_idle.store(true, Ordering::Release);
         assert!(progress.rebuild_pipeline_is_quiescent());
 
         // Well past both detect and abort thresholds: a non-watch watchdog
@@ -107297,6 +115206,7 @@ mod stall_diagnostics_tests {
         );
 
         // A genuine phase-2 wedge in watch mode is still aborted.
+        progress.watch_idle.store(false, Ordering::Release);
         progress.phase.store(2, Ordering::Relaxed);
         // The phase change resets the watchdog's progress clock; re-arm it.
         let _ = watchdog.observe(&progress, 250);
@@ -107310,6 +115220,96 @@ mod stall_diagnostics_tests {
             .ok_or_else(|| anyhow::anyhow!("phase-2 watch stall did not abort"))?;
         assert_eq!(abort["event"], serde_json::json!("stall_aborting"));
         assert_eq!(abort["exit_code"], serde_json::json!(70));
+        Ok(())
+    }
+
+    #[test]
+    fn gh538_watchdog_idle_preserves_counts_and_rearms_for_active_work() -> anyhow::Result<()> {
+        use super::{IndexStallAbortPolicy, IndexStallFilesystemProbe, IndexStallWatchdog};
+        use crate::indexer::IndexingProgress;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        for (current, total) in [(0, 0), (1, 2), (100, 100)] {
+            let tmp = TempDir::new()?;
+            let mut watchdog = IndexStallWatchdog::with_abort_policy(
+                tmp.path().to_path_buf(),
+                Duration::from_millis(50),
+                IndexStallAbortPolicy::AbortLexicalPhases,
+            )
+            .watch_aware(true);
+            watchdog.io_probe = || None;
+            watchdog.threshold = Some(Duration::from_secs(1));
+            watchdog.abort_threshold = Some(Duration::from_secs(2));
+            watchdog.last_phase = 0;
+            watchdog.last_current = current;
+            watchdog.last_progress_advance = std::time::Instant::now() - Duration::from_secs(600);
+            let progress = Arc::new(IndexingProgress::default());
+            progress.current.store(current, Ordering::Relaxed);
+            progress.total.store(total, Ordering::Relaxed);
+            progress.watch_idle.store(true, Ordering::Release);
+
+            watchdog.filesystem_probe = IndexStallFilesystemProbe::Complete {
+                diagnostics: serde_json::json!({"stale_checkpoint": true}),
+                started_at_ms: 1,
+                completed_at_ms: 2,
+            };
+            assert!(watchdog.observe(&progress, 600_000).is_none());
+            assert!(matches!(
+                watchdog.filesystem_probe,
+                IndexStallFilesystemProbe::NotStarted
+            ));
+
+            // Idle alone must retire old diagnostics, even with unchanged
+            // phase/current/activity. An unresolved worker must instead stay
+            // owned, so repeated idle observations cannot spawn duplicates.
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            watchdog.filesystem_probe = IndexStallFilesystemProbe::Pending {
+                receiver,
+                started: std::time::Instant::now(),
+                started_at_ms: 3,
+            };
+            for _ in 0..2 {
+                assert!(watchdog.observe(&progress, 600_000).is_none());
+                assert!(matches!(
+                    watchdog.filesystem_probe,
+                    IndexStallFilesystemProbe::Pending {
+                        started_at_ms: 3,
+                        ..
+                    }
+                ));
+                let pending = watchdog.filesystem_probe.snapshot(tmp.path());
+                assert_eq!(pending["filesystem_probe"]["status"], "pending");
+                assert_eq!(pending["filesystem_probe"]["started_at_ms"], 3);
+            }
+            sender.send((serde_json::json!({"stale_checkpoint": true}), 4))?;
+            assert!(watchdog.observe(&progress, 600_000).is_none());
+            assert!(matches!(
+                watchdog.filesystem_probe,
+                IndexStallFilesystemProbe::NotStarted
+            ));
+            assert_eq!(progress.current.load(Ordering::Relaxed), current);
+            assert_eq!(progress.total.load(Ordering::Relaxed), total);
+            assert_eq!(progress.activity.load(Ordering::Relaxed), 0);
+
+            // Returning from a long event wait has not used the new callback's
+            // stall budget. Then park a phase-zero syscall without any work
+            // progress: it must report and abort, even with completed counts.
+            progress.watch_idle.store(false, Ordering::Release);
+            assert!(watchdog.observe(&progress, 600_001).is_none());
+            watchdog.last_progress_advance = std::time::Instant::now() - Duration::from_secs(3);
+            let report = watchdog
+                .observe(&progress, 603_000)
+                .ok_or_else(|| anyhow::anyhow!("active watch syscall did not report"))?;
+            assert_eq!(report["event"], serde_json::json!("stall_detected"));
+            assert!(report["diagnostics"].get("stale_checkpoint").is_none());
+            let abort = watchdog
+                .observe(&progress, 603_001)
+                .ok_or_else(|| anyhow::anyhow!("active watch syscall did not abort"))?;
+            assert_eq!(abort["event"], serde_json::json!("stall_aborting"));
+            assert_eq!(abort["exit_code"], serde_json::json!(70));
+        }
         Ok(())
     }
 
@@ -107959,6 +115959,81 @@ fn cached_index_payload(result_json: &str, key: &str) -> Option<serde_json::Valu
     Some(serde_json::Value::Object(payload))
 }
 
+fn read_index_idempotency_cache(
+    db_path: &Path,
+    key: &str,
+    now_ms: i64,
+) -> Option<(String, String)> {
+    // Lookup precedes index admission. A missing or unavailable cache is a
+    // miss: never create its table, expire rows, repair storage, or wait for
+    // another archive owner before the indexer can report typed contention.
+    let storage = crate::storage::sqlite::FrankenStorage::open_strict_readonly_with_timeout(
+        db_path,
+        Duration::ZERO,
+    )
+    .ok()?;
+    let conn = storage.into_raw();
+    let cached = conn
+        .execute("PRAGMA busy_timeout = 0;")
+        .and_then(|_| conn.query_row_map(
+            "SELECT params_hash, result_json FROM idempotency_keys WHERE key = ?1 AND expires_at > ?2",
+            crate::franken_sync::params![key, now_ms],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        ))
+        .ok();
+    let _ = close_franken_cli_read_db_without_checkpoint(
+        conn,
+        db_path,
+        "checking index idempotency cache",
+    );
+    cached
+}
+
+fn store_index_idempotency_result(
+    data_dir: &Path,
+    db_path: &Path,
+    key: &str,
+    params_hash: u64,
+    payload: &serde_json::Value,
+    now_ms: i64,
+) -> Result<()> {
+    use crate::franken_sync::compat::TransactionExt;
+
+    let result_json = serde_json::to_string(payload)?;
+    let hash_str = params_hash.to_string();
+    let expires_ms = now_ms + 24 * 60 * 60 * 1000;
+    // The indexing worker has already joined and released its ownership.
+    // Reacquire both asset and archive admission for this short cache write;
+    // a newly admitted daemon/indexer must keep its ownership undisturbed.
+    let _mutation_guard = crate::indexer::acquire_search_maintenance_mutation_lock(
+        data_dir,
+        db_path,
+        crate::search::asset_state::SearchMaintenanceJobKind::LexicalRefresh,
+    )?;
+    with_frankensqlite_connection(db_path, "storing index idempotency result", |conn| {
+        let mut transaction = conn.transaction()?;
+        transaction.execute(
+            "CREATE TABLE IF NOT EXISTS idempotency_keys (
+                key TEXT PRIMARY KEY,
+                params_hash TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            )",
+        )?;
+        transaction.execute_compat(
+            "DELETE FROM idempotency_keys WHERE expires_at <= ?1",
+            crate::franken_sync::params![now_ms],
+        )?;
+        transaction.execute_compat(
+            "INSERT OR REPLACE INTO idempotency_keys (key, params_hash, result_json, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            crate::franken_sync::params![key, hash_str.as_str(), result_json.as_str(), now_ms, expires_ms],
+        )?;
+        transaction.commit()
+    })?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_index_with_data(
     db_override: Option<PathBuf>,
@@ -107981,7 +116056,6 @@ fn run_index_with_data(
     mut captured_result: Option<&mut Option<serde_json::Value>>,
     mirror_source_ids: Option<Vec<String>>,
 ) -> CliResult<()> {
-    use crate::franken_sync::compat::{ConnectionExt, RowExt};
     use std::time::Instant;
 
     if background {
@@ -108030,6 +116104,9 @@ fn run_index_with_data(
     });
     let structured_output = structured_format.is_some();
     let capture_output = captured_result.is_some();
+    // Internal callers need completion diagnostics in human mode too. Keep
+    // presentation tied to the requested format; capture alone prints no JSON.
+    let result_format = structured_format.or(capture_output.then_some(RobotFormat::Compact));
     let mut emit_result = |payload: serde_json::Value, format: RobotFormat| {
         if let Some(result) = captured_result.as_deref_mut() {
             *result = Some(payload);
@@ -108053,52 +116130,26 @@ fn run_index_with_data(
         robot_trace_ingest.hash(&mut hasher);
         mirror_source_ids.hash(&mut hasher);
         format!("{}", data_dir.display()).hash(&mut hasher);
+        // Only a non-default profile enters the hash, so keys cached before
+        // --rebuild-profile existed keep matching their default-profile runs.
+        let rebuild_profile = indexer::lexical_rebuild_profile();
+        if rebuild_profile != indexer::LexicalRebuildProfile::Default {
+            rebuild_profile.as_str().hash(&mut hasher);
+        }
         hasher.finish()
     };
 
     // Check for cached idempotency result
     if let Some(key) = &idempotency_key {
-        let cached = with_frankensqlite_connection(
-            &db_path,
-            "checking index idempotency cache",
-            |conn| {
-                if let Err(e) = conn.execute(
-                    "CREATE TABLE IF NOT EXISTS idempotency_keys (
-                        key TEXT PRIMARY KEY,
-                        params_hash TEXT NOT NULL,
-                        result_json TEXT NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        expires_at INTEGER NOT NULL
-                    )",
-                ) {
-                    tracing::warn!("Failed to create idempotency_keys table: {e}");
-                }
+        let cached =
+            read_index_idempotency_cache(&db_path, key, chrono::Utc::now().timestamp_millis());
 
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                if let Err(e) = conn.execute_compat(
-                    "DELETE FROM idempotency_keys WHERE expires_at < ?1",
-                    crate::franken_sync::params![now_ms],
-                ) {
-                    tracing::warn!("Failed to clean expired idempotency keys: {e}");
-                }
-
-                let cached: Option<(String, String)> = conn
-                    .query_row_map(
-                        "SELECT params_hash, result_json FROM idempotency_keys WHERE key = ?1 AND expires_at > ?2",
-                        crate::franken_sync::params![key.as_str(), now_ms],
-                        |r: &crate::franken_sync::Row| Ok((r.get_typed(0)?, r.get_typed(1)?)),
-                    )
-                    .ok();
-                Ok(cached)
-            },
-        );
-
-        if let Ok(Some((stored_hash, result_json))) = cached {
+        if let Some((stored_hash, result_json)) = cached {
             if stored_hash == params_hash.to_string() {
                 // A syntactically valid scalar or array is not an index result.
                 // Treat damaged cache entries as misses in every output mode.
                 if let Some(val) = cached_index_payload(&result_json, key) {
-                    if let Some(fmt) = structured_format {
+                    if let Some(fmt) = result_format {
                         emit_result(val, fmt)?;
                     } else {
                         eprintln!(
@@ -108208,7 +116259,7 @@ fn run_index_with_data(
 
     if let Some(active_index) = active_index_run_details(&data_dir, &db_path) {
         let err = active_index.to_cli_error();
-        if let Some(fmt) = structured_format {
+        if let Some(fmt) = result_format {
             let mut payload = cli_error_json_payload(&err, 0);
             payload["active_index"] = active_index.to_json();
             if emit_progress_events {
@@ -108223,7 +116274,9 @@ fn run_index_with_data(
                 emit_event(event);
             }
             emit_result(payload, fmt)?;
-            return Err(CliError::already_reported_from(&err));
+            if !capture_output {
+                return Err(CliError::already_reported_from(&err));
+            }
         }
         return Err(err);
     }
@@ -108275,11 +116328,13 @@ fn run_index_with_data(
     let opts_clone = opts.clone();
     let previous_robot_trace_ingest =
         robot_trace_ingest.then(|| indexer::set_robot_trace_ingest_enabled(true));
+    // Background catch-up keeps an existing semantic index current by the
+    // delta it just ingested (bead 962e8); an explicit `--semantic` run keeps
+    // its own full semantic phase.
+    let previous_background_semantic_delta =
+        (background && !semantic).then(|| indexer::set_background_semantic_delta_enabled(true));
     let index_handle = index_worker_thread_builder()
-        .spawn(move || match mirror_source_ids {
-            Some(source_ids) => indexer::run_index_for_mirror_sources(opts_clone, source_ids),
-            None => indexer::run_index(opts_clone, None),
-        })
+        .spawn(move || indexer::run_cli_index(opts_clone, mirror_source_ids))
         .map_err(|error| CliError {
             code: 9,
             kind: CliErrorKind::Index.kind_str(),
@@ -108323,6 +116378,7 @@ fn run_index_with_data(
             if index_handle.is_finished() {
                 break;
             }
+            shutdown_signals.abort_if_needed(start.elapsed().as_millis());
 
             let phase = index_progress.phase.load(Ordering::Relaxed);
             let total = index_progress.total.load(Ordering::Relaxed);
@@ -108458,6 +116514,7 @@ fn run_index_with_data(
             if index_handle.is_finished() {
                 break;
             }
+            shutdown_signals.abort_if_needed(start.elapsed().as_millis());
 
             let phase = index_progress.phase.load(Ordering::Relaxed);
             let total = index_progress.total.load(Ordering::Relaxed);
@@ -108570,6 +116627,7 @@ fn run_index_with_data(
             if index_handle.is_finished() {
                 break;
             }
+            shutdown_signals.abort_if_needed(start.elapsed().as_millis());
 
             let phase_code = index_progress.phase.load(Ordering::Relaxed);
             let elapsed_ms = start.elapsed().as_millis();
@@ -108618,6 +116676,10 @@ fn run_index_with_data(
                 .semantic_aware(semantic);
         while !index_handle.is_finished() {
             shutdown_signals.poll(&index_progress);
+            if index_handle.is_finished() {
+                break;
+            }
+            shutdown_signals.abort_if_needed(start.elapsed().as_millis());
             if let Some(payload) =
                 stall_watchdog.observe(&index_progress, start.elapsed().as_millis())
             {
@@ -108647,6 +116709,13 @@ fn run_index_with_data(
                     retryable: true,
                 };
             }
+            if e.downcast_ref::<indexer::ConnectorScanFailure>().is_some()
+                && let Err(error) = index_result::require_complete_scan(true, &[])
+            {
+                // The source error and its path remain in connector stats.
+                // A project named "busy" is not canonical-storage contention.
+                return error;
+            }
             let chain = e
                 .chain()
                 .map(std::string::ToString::to_string)
@@ -108661,6 +116730,9 @@ fn run_index_with_data(
             }
             if error_chain_indicates_index_disk_headroom_blocked(&chain) {
                 return index_disk_headroom_cli_error(&chain);
+            }
+            if error_chain_indicates_lexical_rebuild_disk_stop(&chain) {
+                return lexical_rebuild_disk_stop_cli_error(&chain);
             }
             if error_chain_indicates_orphan_fk_cleanup_blocked(&chain) {
                 return index_orphan_fk_cleanup_cli_error(&chain);
@@ -108707,6 +116779,9 @@ fn run_index_with_data(
     if let Some(previous) = previous_robot_trace_ingest {
         let _ = indexer::set_robot_trace_ingest_enabled(previous);
     }
+    if let Some(previous) = previous_background_semantic_delta {
+        let _ = indexer::set_background_semantic_delta_enabled(previous);
+    }
     // Persisted neighbors are useful, but a failed source scan is not a
     // complete index invocation. Decide before success progress, completion
     // events and idempotency writes; do not reopen the archive to find out.
@@ -108750,7 +116825,7 @@ fn run_index_with_data(
             err.code,
             err.message
         );
-        if let Some(fmt) = structured_format {
+        if let Some(fmt) = result_format {
             let mut payload = cli_error_json_payload(err, elapsed_ms);
             if let Ok(stats) = index_progress.stats.lock()
                 && index_result::annotate_partial_scan(
@@ -108766,6 +116841,8 @@ fn run_index_with_data(
             if let Some(active_index) = &active_index_error {
                 payload["active_index"] = active_index.to_json();
             }
+            // A stalled or failed bounded run should still say what it used.
+            payload["rebuild_profile"] = indexer::lexical_rebuild_profile_report();
             if emit_progress_events {
                 let mut event = payload.clone();
                 if let serde_json::Value::Object(ref mut m) = event {
@@ -108779,7 +116856,7 @@ fn run_index_with_data(
             }
             emit_result(payload, fmt)?;
         }
-    } else if structured_format.is_some() || idempotency_key.is_some() {
+    } else if result_format.is_some() || idempotency_key.is_some() {
         // Derive result counts from the indexer's own progress tracking rather
         // than reopening the live DB after the lexical checkpoint has already
         // been written (CASS #192). A post-checkpoint reopen through
@@ -108824,6 +116901,7 @@ fn run_index_with_data(
             "messages": messages,
             "quarantined_conversations": quarantined_conversations,
             "lexical_update_deferred": lexical_update_deferred,
+            "rebuild_profile": indexer::lexical_rebuild_profile_report(),
         });
 
         // Add structured indexing stats if available (T7.4)
@@ -108841,34 +116919,17 @@ fn run_index_with_data(
             payload["idempotency_key"] = serde_json::json!(key);
             payload["cached"] = serde_json::json!(false);
 
-            if let Err(e) = with_frankensqlite_connection(
+            if let Err(e) = store_index_idempotency_result(
+                &data_dir,
                 &db_path,
-                "storing index idempotency result",
-                |conn| {
-                    // On a first run the data directory may not exist when
-                    // cache lookup runs. Indexing creates it, so initialize
-                    // the cache here as well before persisting the result.
-                    conn.execute(
-                        "CREATE TABLE IF NOT EXISTS idempotency_keys (
-                            key TEXT PRIMARY KEY,
-                            params_hash TEXT NOT NULL,
-                            result_json TEXT NOT NULL,
-                            created_at INTEGER NOT NULL,
-                            expires_at INTEGER NOT NULL
-                        )",
-                    )?;
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    let expires_ms = now_ms + 24 * 60 * 60 * 1000; // 24 hours
-                    let result_json = serde_json::to_string(&payload).unwrap_or_default();
-                    let hash_str = params_hash.to_string();
-                    conn.execute_compat(
-                        "INSERT OR REPLACE INTO idempotency_keys (key, params_hash, result_json, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                        crate::franken_sync::params![key.as_str(), hash_str.as_str(), result_json.as_str(), now_ms, expires_ms],
-                    )?;
-                    Ok(())
-                },
+                key,
+                params_hash,
+                &payload,
+                chrono::Utc::now().timestamp_millis(),
             ) {
-                tracing::warn!("Failed to store idempotency key: {e}");
+                // Persistence is best-effort, including typed index-busy when
+                // a new writer starts after the completed indexing worker.
+                tracing::warn!("Failed to store idempotency key: {e:#}");
             }
         }
 
@@ -108884,7 +116945,7 @@ fn run_index_with_data(
             emit_event(event);
         }
 
-        if let Some(fmt) = structured_format {
+        if let Some(fmt) = result_format {
             emit_result(payload, fmt)?;
         }
     }
@@ -108892,7 +116953,7 @@ fn run_index_with_data(
     // gh359: `res.is_ok()` — the plain completion line used to print even
     // after the error arm above had already reported a failed run, so a
     // failing `cass index` ended its stderr with "index completed".
-    if show_plain && res.is_ok() {
+    if show_plain && res.is_ok() && !capture_output {
         // gh359: "index completed" after a run that deferred the
         // authoritative lexical repair (and therefore made nothing new
         // searchable) was the worst possible signal for a large archive.
@@ -108921,7 +116982,9 @@ fn run_index_with_data(
     }
 
     match res {
-        Err(err) if structured_format.is_some() => Err(CliError::already_reported_from(&err)),
+        Err(err) if structured_format.is_some() && !capture_output => {
+            Err(CliError::already_reported_from(&err))
+        }
         other => other,
     }
 }
@@ -109429,6 +117492,7 @@ fn path_exists_or_virtual_opencode_sqlite_session(path: &Path, allow_direct_file
 #[allow(clippy::type_complexity)]
 fn load_opencode_sqlite_session_for_export(
     path: &Path,
+    messages_only: bool,
 ) -> anyhow::Result<(
     Option<String>,
     Option<i64>,
@@ -109453,13 +117517,17 @@ fn load_opencode_sqlite_session_for_export(
     );
     let convs = connector.scan(&scan_ctx)?;
 
-    // Find the conversation matching the session id
+    // The connector also discovers default stores and skips unreadable ones.
+    // An export must not substitute a same-ID session from another database.
     let conv = convs
         .into_iter()
-        .find(|c| c.external_id.as_deref() == Some(session_id.as_ref()))
+        .find(|conversation| {
+            conversation.external_id.as_deref() == Some(session_id.as_ref())
+                && conversation.source_path.parent() == Some(db_path)
+        })
         .with_context(|| {
             format!(
-                "session '{}' not found in OpenCode database at {}",
+                "session '{}' not found or unreadable in OpenCode database at {}",
                 session_id,
                 db_path.display()
             )
@@ -109477,6 +117545,9 @@ fn load_opencode_sqlite_session_for_export(
         if let Some(author) = &msg.author {
             msg_json["model"] = serde_json::Value::from(author.clone());
         }
+        if messages_only && let Some(id) = msg.extra.get("message_id") {
+            msg_json["id"] = id.clone();
+        }
         messages.push(msg_json);
     }
 
@@ -109488,6 +117559,7 @@ fn load_opencode_sqlite_session_for_export(
 #[allow(clippy::type_complexity)]
 fn load_opencode_session_for_export(
     session_path: &Path,
+    messages_only: bool,
 ) -> anyhow::Result<(
     Option<String>,
     Option<i64>,
@@ -109726,12 +117798,35 @@ fn load_opencode_session_for_export(
             message_ts_max = Some(message_ts_max.map_or(ts, |current| current.max(ts)));
         }
 
+        // Retain part boundaries for the prose-only view. Flattening first
+        // would make tool output indistinguishable from a normal reply and
+        // could discard prose that follows a tool or reasoning block.
+        let export_content = if messages_only {
+            serde_json::Value::Array(
+                parts
+                    .iter()
+                    .map(|part| {
+                        if part.part_type.as_deref() == Some("text") {
+                            serde_json::json!({"type": "text", "text": part.text})
+                        } else {
+                            serde_json::json!({"type": part.part_type})
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            serde_json::Value::String(assembled_content)
+        };
+
         // Build JSON value matching expected format for formatters
         let mut msg_json = serde_json::json!({
             "role": role,
-            "content": assembled_content,
+            "content": export_content,
             "model": msg_info.model_id,
         });
+        if messages_only {
+            msg_json["id"] = serde_json::Value::from(msg_info.id);
+        }
         if let Some(ts) = timestamp {
             msg_json["timestamp"] = serde_json::Value::from(ts);
         }
@@ -110427,8 +118522,9 @@ fn resolve_resume_target(path: &Path, agent_override: Option<&str>) -> CliResult
         "gemini" => {
             // Gemini resumes by path rather than by id. Use the
             // absolute path to avoid cwd ambiguity when `cass resume`
-            // is piped through another process.
-            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            // is piped through another process. dunce keeps Windows' \\?\
+            // verbatim prefix out of the argv handed to gemini.
+            let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             let path_str = canonical.display().to_string();
             Ok(ResumeTarget {
                 agent: "gemini",
@@ -110767,11 +118863,14 @@ fn run_export(
     output: Option<&Path>,
     clipboard: bool,
     include_tools: bool,
-    include_skills: bool,
+    injections: crate::export::ExportInjections,
+    include_secrets: bool,
+    messages_only: bool,
 ) -> CliResult<()> {
     use std::fs::File;
     use std::io::Write;
 
+    let include_tools = include_tools && !messages_only;
     if let Some(source_id) = source_id {
         validate_followup_source_id(source_id, "cass export")?;
     }
@@ -110800,6 +118899,8 @@ fn run_export(
     }
 
     let mut messages: Vec<serde_json::Value>;
+    let mut archived_messages = None;
+    let mut flattened_direct_content = false;
     let indexed_title = indexed_view
         .as_ref()
         .and_then(|view| view.convo.title.clone());
@@ -110807,6 +118908,13 @@ fn run_export(
     let session_start: Option<i64>;
     let mut _session_end: Option<i64>;
     let prefer_direct_file = prefers_direct_jsonl_file(path, source_id);
+    let project_archive = |view: &crate::ui::data::ConversationView| {
+        if include_tools || (format == ConvExportFormat::Json && !messages_only) {
+            conversation_view_to_raw_messages(view)
+        } else {
+            conversation_view_to_rendered_raw_messages(view, false)
+        }
+    };
 
     if prefer_direct_file {
         match parse_followup_jsonl_messages(path) {
@@ -110825,7 +118933,8 @@ fn run_export(
                     session_title = view.convo.title.clone();
                     session_start = view.convo.started_at;
                     _session_end = view.convo.ended_at;
-                    messages = conversation_view_to_raw_messages(view);
+                    messages = project_archive(view);
+                    archived_messages = Some(view.messages.as_slice());
                 } else {
                     return Err(err);
                 }
@@ -110835,15 +118944,17 @@ fn run_export(
         session_title = view.convo.title.clone();
         session_start = view.convo.started_at;
         _session_end = view.convo.ended_at;
-        messages = conversation_view_to_raw_messages(view);
+        messages = project_archive(view);
+        archived_messages = Some(view.messages.as_slice());
     } else if allow_direct_file && detect_opencode_sqlite_session(path) {
         // OpenCode SQLite-backed session: path is db_path/session_id (#149)
-        match load_opencode_sqlite_session_for_export(path) {
+        match load_opencode_sqlite_session_for_export(path, messages_only) {
             Ok((title, start, end, msgs)) => {
                 session_title = title;
                 session_start = start;
                 _session_end = end;
                 messages = msgs;
+                flattened_direct_content = true;
             }
             Err(e) => {
                 return Err(CliError {
@@ -110858,7 +118969,7 @@ fn run_export(
             }
         }
     } else if allow_direct_file && detect_opencode_session(path) {
-        match load_opencode_session_for_export(path) {
+        match load_opencode_session_for_export(path, messages_only) {
             Ok((title, start, end, msgs)) => {
                 session_title = title;
                 session_start = start;
@@ -110922,14 +119033,57 @@ fn run_export(
         });
     }
 
-    if !include_skills {
-        messages.retain(|msg| {
-            let content = extract_text_content(msg);
-            !crate::export::is_skill_injection(&content)
-        });
+    let archived_title_context = indexed_view
+        .as_ref()
+        .map(|view| view.messages.as_slice())
+        .unwrap_or_default();
+    if messages_only
+        || session_title.as_deref().is_some_and(|title| {
+            injections.excludes_title(title, &messages, archived_title_context)
+                || (!include_tools
+                    && format != ConvExportFormat::Json
+                    && archived_messages.is_some()
+                    && indexed_view.as_ref().is_some_and(|view| {
+                        crate::export::archived_title_has_hidden_pi_tools(title, view, &messages)
+                    }))
+        })
+    {
+        session_title = None;
     }
+    let input_records = messages.len();
+    let mut messages: Vec<_> =
+        crate::export::select_export_records(&mut messages, archived_messages, injections)
+            .filter_map(|(index, record)| {
+                if messages_only {
+                    if flattened_direct_content {
+                        crate::export::messages_only_flattened_record(index, record)
+                    } else {
+                        crate::export::messages_only_record(
+                            index,
+                            record,
+                            archived_messages.and_then(|messages| messages.get(index)),
+                        )
+                    }
+                } else {
+                    Some(std::mem::take(record))
+                }
+            })
+            .collect();
+    let projection = messages_only.then(|| {
+        serde_json::json!({
+            "mode": "messages-only",
+            "canonical_history_preserved": true,
+            "input_records": input_records,
+            "retained_messages": messages.len(),
+            "omitted_records": input_records.saturating_sub(messages.len()),
+        })
+    });
 
-    if messages.is_empty() {
+    let mut privacy = crate::export::ExportPrivacy::new(include_secrets);
+    privacy.redact_messages(&mut messages);
+    privacy.redact_optional_text(&mut session_title);
+
+    if messages.is_empty() && !messages_only {
         return Err(CliError {
             code: 9,
             kind: CliErrorKind::EmptySession.kind_str(),
@@ -110949,7 +119103,7 @@ fn run_export(
         for msg in &messages {
             let role = extract_role(msg);
             if role == "user" {
-                let content = extract_text_content(msg);
+                let content = export_rendered_text(msg, include_tools);
                 if !content.is_empty() {
                     let first_line = content.lines().next().unwrap_or("Untitled Session");
                     session_title = Some(smart_truncate(first_line, 80));
@@ -110959,12 +119113,26 @@ fn run_export(
         }
     }
 
+    privacy.announce();
+    if let Some(projection) = &projection {
+        eprintln!("note: export projection: {projection}");
+    }
     let formatted = match format {
         ConvExportFormat::Markdown => {
             format_as_markdown(&messages, &session_title, session_start, include_tools)
         }
         ConvExportFormat::Text => format_as_text(&messages, include_tools),
-        ConvExportFormat::Json => serde_json::to_string_pretty(&messages).unwrap_or_default(),
+        ConvExportFormat::Json => {
+            if let Some(projection) = projection {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "projection": projection,
+                    "messages": messages,
+                }))
+                .unwrap_or_default()
+            } else {
+                serde_json::to_string_pretty(&messages).unwrap_or_default()
+            }
+        }
         ConvExportFormat::Html => {
             format_as_html(&messages, &session_title, session_start, include_tools)
         }
@@ -111074,11 +119242,15 @@ fn write_clipboard_command(
     use std::io::Write;
     use std::process::Stdio;
 
-    // Unlike a ChildStdin pipe, UnixStream::write suppresses SIGPIPE even
-    // when main has restored SIG_DFL for stdout. The unnamed pair keeps
-    // clipboard bytes off disk and delivers ordinary readable stdin.
+    // Unlike a ChildStdin pipe, a socket write can be kept from raising
+    // SIGPIPE even when main has restored SIG_DFL for stdout: std sends with
+    // MSG_NOSIGNAL on Linux, and macOS, which lacks that flag, needs
+    // SO_NOSIGPIPE on our end. The unnamed pair keeps clipboard bytes off
+    // disk and delivers ordinary readable stdin.
     #[cfg(unix)]
     let (mut stdin, child_stdin) = std::os::unix::net::UnixStream::pair()?;
+    #[cfg(target_os = "macos")]
+    socket2::SockRef::from(&stdin).set_nosigpipe(true)?;
     #[cfg(unix)]
     command.stdin(Stdio::from(std::os::fd::OwnedFd::from(child_stdin)));
     #[cfg(not(unix))]
@@ -111218,7 +119390,7 @@ mod export_html_password_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod clipboard_helper_tests {
     use super::copy_to_system_clipboard;
 
@@ -111227,7 +119399,6 @@ mod clipboard_helper_tests {
     /// previous failure mode was a silent success that dropped the
     /// export on the floor.
     #[test]
-    #[cfg(not(windows))]
     fn returns_err_when_no_tool_is_available() {
         // Save and clear PATH so spawn() can't find pbcopy/wl-copy/xclip
         // /xsel/clip. Restore on exit even if the assertion panics.
@@ -111273,12 +119444,14 @@ fn run_export_html(
     include_tools: bool,
     show_timestamps: bool,
     enable_cdns: bool,
-    include_skills: bool,
+    injections: crate::export::ExportInjections,
+    include_secrets: bool,
     theme: &str,
     dry_run: bool,
     explain: bool,
     open: bool,
     output_format: Option<RobotFormat>,
+    messages_only: bool,
 ) -> CliResult<()> {
     use chrono::TimeZone;
     use html_export::{
@@ -111287,6 +119460,7 @@ fn run_export_html(
     };
     use std::io;
 
+    let include_tools = include_tools && !messages_only;
     if let Some(source_id) = source_id {
         validate_followup_source_id(source_id, "cass export-html")?;
     }
@@ -111430,7 +119604,9 @@ fn run_export_html(
     };
 
     // --- Load session messages ---
-    let raw_messages: Vec<serde_json::Value>;
+    let mut raw_messages: Vec<serde_json::Value>;
+    let mut archived_messages = None;
+    let mut flattened_direct_content = false;
     let indexed_title = indexed_view
         .as_ref()
         .and_then(|view| view.convo.title.clone());
@@ -111477,7 +119653,8 @@ fn run_export_html(
                         .workspace
                         .as_ref()
                         .map(|p| p.display().to_string());
-                    raw_messages = conversation_view_to_html_raw_messages(view);
+                    raw_messages = conversation_view_to_rendered_raw_messages(view, include_tools);
+                    archived_messages = Some(view.messages.as_slice());
                 } else {
                     emit_structured_error(&err);
                     return Err(err);
@@ -111494,7 +119671,8 @@ fn run_export_html(
             .workspace
             .as_ref()
             .map(|p| p.display().to_string());
-        raw_messages = conversation_view_to_html_raw_messages(view);
+        raw_messages = conversation_view_to_rendered_raw_messages(view, include_tools);
+        archived_messages = Some(view.messages.as_slice());
     } else {
         // Detect agent from path
         let path_str = session_path.to_string_lossy();
@@ -111518,12 +119696,13 @@ fn run_export_html(
 
         if allow_direct_file && detect_opencode_sqlite_session(session_path) {
             // OpenCode SQLite-backed session: path is db_path/session_id (#149)
-            match load_opencode_sqlite_session_for_export(session_path) {
+            match load_opencode_sqlite_session_for_export(session_path, messages_only) {
                 Ok((title, start, end, msgs)) => {
                     session_title = title;
                     session_start = start;
                     session_end = end;
                     raw_messages = msgs;
+                    flattened_direct_content = true;
                     agent_name = Some("opencode".to_string());
                 }
                 Err(e) => {
@@ -111542,7 +119721,7 @@ fn run_export_html(
                 }
             }
         } else if allow_direct_file && detect_opencode_session(session_path) {
-            match load_opencode_session_for_export(session_path) {
+            match load_opencode_session_for_export(session_path, messages_only) {
                 Ok((title, start, end, msgs)) => {
                     session_title = title;
                     session_start = start;
@@ -111601,160 +119780,105 @@ fn run_export_html(
         return Err(err);
     }
 
-    // Find title from first user message
-    if session_title.is_none() {
-        for msg in &raw_messages {
-            let role = extract_role(msg);
-            if role == "user" {
-                let content = extract_text_content(msg);
-                if !content.is_empty() {
-                    let first_line = content.lines().next().unwrap_or("Untitled Session");
-                    session_title = Some(smart_truncate(first_line, 80));
-                    break;
+    let archived_title_context = indexed_view
+        .as_ref()
+        .map(|view| view.messages.as_slice())
+        .unwrap_or_default();
+    if messages_only
+        || session_title.as_deref().is_some_and(|title| {
+            injections.excludes_title(title, &raw_messages, archived_title_context)
+                || (!include_tools
+                    && archived_messages.is_some()
+                    && indexed_view.as_ref().is_some_and(|view| {
+                        crate::export::archived_title_has_hidden_pi_tools(
+                            title,
+                            view,
+                            &raw_messages,
+                        )
+                    }))
+        })
+    {
+        session_title = None;
+    }
+
+    let mut privacy = crate::export::ExportPrivacy::new(include_secrets);
+    privacy.redact_optional_text(&mut session_title);
+    privacy.redact_optional_text(&mut workspace);
+    privacy.redact_optional_text(&mut agent_name);
+
+    let input_records = raw_messages.len();
+    let selected_records: Vec<_> =
+        crate::export::select_export_records(&mut raw_messages, archived_messages, injections)
+            .filter_map(|(index, message)| {
+                if messages_only {
+                    *message = if flattened_direct_content {
+                        crate::export::messages_only_flattened_record(index, message)
+                    } else {
+                        crate::export::messages_only_record(
+                            index,
+                            message,
+                            archived_messages.and_then(|messages| messages.get(index)),
+                        )
+                    }?;
                 }
+                privacy.redact_message(message);
+                Some((index, &*message))
+            })
+            .collect();
+    let projection = messages_only.then(|| {
+        serde_json::json!({
+            "mode": "messages-only",
+            "canonical_history_preserved": true,
+            "input_records": input_records,
+            "retained_messages": selected_records.len(),
+            "omitted_records": input_records.saturating_sub(selected_records.len()),
+        })
+    });
+    let messages: Vec<Message> =
+        crate::export::html_messages_from_raw(selected_records.iter().copied(), include_tools);
+
+    if selected_records.is_empty() && !messages_only {
+        let err = CliError {
+            code: 9,
+            kind: CliErrorKind::EmptySession.kind_str(),
+            message: "No messages remain for HTML export with the selected options".to_string(),
+            hint: None,
+            retryable: false,
+        };
+        emit_structured_error(&err);
+        return Err(err);
+    }
+
+    // Derive the title from retained narrative so an omitted skill or tool
+    // result cannot reappear in the document title or generated filename.
+    if session_title.is_none() {
+        for msg in &messages {
+            if msg.role == "user" && !msg.content.is_empty() {
+                let first_line = msg.content.lines().next().unwrap_or("Untitled Session");
+                session_title = Some(smart_truncate(first_line, 80));
+                break;
             }
         }
     }
 
-    let pi_family_export = matches!(agent_name.as_deref(), Some("pi_agent" | "omp"));
-
-    // --- Convert to renderer::Message format (filtering empty messages) ---
-    let messages: Vec<Message> = raw_messages
-        .iter()
-        .enumerate()
-        .flat_map(|(i, msg)| {
-            let role = extract_role(msg);
-            if !include_tools && role == "tool" {
-                // Several providers encode tool results as standalone
-                // messages. Honor `--include-tools=false` from the message
-                // role itself even when the provider cannot be inferred from
-                // an arbitrary direct path.
-                return Vec::new();
-            }
-            let ts = extract_message_timestamp(msg);
-            let timestamp = ts
-                .and_then(|ts| chrono::Utc.timestamp_millis_opt(ts).single())
-                .map(|dt| dt.to_rfc3339());
-
-            // Extract all structured tool blocks if present. A single Claude
-            // message can contain multiple tool_use blocks; preserve each one
-            // as its own renderer message so grouping can attach all results.
-            let tool_calls = if include_tools {
-                extract_tool_calls(msg)
-            } else {
-                Vec::new()
-            };
-
-            let content = if include_tools {
-                if !tool_calls.is_empty() {
-                    strip_tool_marker(&extract_text_content_without_tool_blocks(msg))
-                } else {
-                    extract_text_content(msg)
-                }
-            } else {
-                let content = extract_text_content_without_tool_blocks(msg);
-                if pi_family_export && role == "assistant" {
-                    // Older/incomplete indexed Pi-family rows may lack a
-                    // recoverable source envelope. Their normalized assistant
-                    // text contains one flattened `[Tool: ...] ...` line per
-                    // invocation, so fail closed on those lines when tools
-                    // were explicitly excluded.
-                    strip_flattened_tool_call_lines(&content)
-                } else {
-                    content
-                }
-            };
-
-            // --- Drop entire messages that are skill injections (unless opted in) ---
-            // When Claude Code/Codex/Gemini load a skill, the FULL SKILL.md body is
-            // injected as a user message starting with "Base directory for this skill:".
-            // These are often highly proprietary. DROP THE ENTIRE MESSAGE — don't try
-            // to parse, redact, or pattern-match the content. Just skip it.
-            if !include_skills && crate::export::is_skill_injection(&content) {
-                return Vec::new();
-            }
-
-            // Skip non-message records (queue-operation, summary, etc.)
-            // These are internal bookkeeping entries, not actual conversation messages.
-            // Only user, assistant, system, tool, and unknown are valid message roles.
-            match role.as_str() {
-                "user" | "assistant" | "system" | "tool" | "unknown" => {}
-                _ => return Vec::new(),
-            }
-
-            // Skip empty messages: no content AND no tool call AND unknown role
-            // This filters out malformed/empty entries that would look broken
-            if content.is_empty() && tool_calls.is_empty() && role == "unknown" {
-                return Vec::new();
-            }
-
-            // Also skip messages that are completely empty (no content, no tool call)
-            // but keep tool calls even if content is empty (shows the tool interaction)
-            if content.is_empty() && tool_calls.is_empty() {
-                return Vec::new();
-            }
-
-            if tool_calls.is_empty() {
-                return vec![Message {
-                    role,
-                    content,
-                    timestamp,
-                    tool_call: None,
-                    index: Some(i),
-                    author: None,
-                }];
-            }
-
-            tool_calls
-                .into_iter()
-                .enumerate()
-                .map(|(tool_index, tool_call)| Message {
-                    role: role.clone(),
-                    content: if tool_index == 0 {
-                        content.clone()
-                    } else {
-                        String::new()
-                    },
-                    timestamp: timestamp.clone(),
-                    tool_call: Some(tool_call),
-                    index: Some(i),
-                    author: None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
     // Count message types from RAW messages for accuracy.
     // Must distinguish human-typed prompts from tool results, which both have role "user".
-    // Tool results have content as an array containing {"type": "tool_result", ...} blocks.
-    // Also exclude skill injections from counts when !include_skills, since those messages
-    // are dropped from the rendered output and shouldn't inflate the prompt count.
+    // Tool results can appear as a single block or inside a content array.
+    // Use the same selection as the renderer so omitted records don't inflate the counts.
     let mut human_turns = 0usize;
     let mut assistant_msgs = 0usize;
     let mut tool_use_count = 0usize;
-    for msg in &raw_messages {
+    for (_, msg) in selected_records {
         let role = extract_role(msg);
-        let text = extract_text_content(msg);
-
-        // Skip messages that would be dropped by skill filtering
-        if !include_skills && crate::export::is_skill_injection(&text) {
-            continue;
-        }
 
         match role.as_str() {
             "user" => {
                 // Check if this is a tool result return or a human-typed message.
-                // Tool results have content as an array with tool_result type blocks.
-                let is_tool_result = msg
-                    .get("message")
-                    .or(Some(msg))
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|arr| {
-                        arr.iter().any(|item| {
-                            item.get("type").and_then(|t| t.as_str()) == Some("tool_result")
-                        })
-                    });
+                let is_tool_result = export_content_blocks(msg).is_some_and(|blocks| {
+                    blocks.iter().any(|item| {
+                        item.get("type").and_then(|t| t.as_str()) == Some("tool_result")
+                    })
+                });
                 if !is_tool_result {
                     human_turns += 1;
                 }
@@ -111762,12 +119886,7 @@ fn run_export_html(
             "assistant" => {
                 assistant_msgs += 1;
                 // Count tool_use blocks within assistant messages
-                if let Some(content) = msg
-                    .get("message")
-                    .or(Some(msg))
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
-                {
+                if let Some(content) = export_content_blocks(msg) {
                     tool_use_count += content
                         .iter()
                         .filter(|item| {
@@ -111857,7 +119976,7 @@ fn run_export_html(
 
     // --- Explain mode ---
     if explain {
-        let plan = serde_json::json!({
+        let mut plan = serde_json::json!({
             "plan": {
                 "session_path": session_path.display().to_string(),
                 "agent": agent_name,
@@ -111872,8 +119991,12 @@ fn run_export_html(
                     "default_theme": theme
                 }
             },
-            "warnings": []
+            "warnings": [],
+            "privacy": privacy.metadata()
         });
+        if let Some(projection) = &projection {
+            plan["projection"] = projection.clone();
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".to_string())
@@ -111883,15 +120006,19 @@ fn run_export_html(
 
     // --- Dry run mode ---
     if dry_run {
-        let result = serde_json::json!({
+        let mut result = serde_json::json!({
             "dry_run": true,
             "valid": true,
             "session_path": session_path.display().to_string(),
             "output_path": output_path.display().to_string(),
             "messages": message_count,
             "encrypted": encrypt,
-            "estimated_size_bytes": estimated_size
+            "estimated_size_bytes": estimated_size,
+            "privacy": privacy.metadata()
         });
+        if let Some(projection) = &projection {
+            result["projection"] = projection.clone();
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
@@ -111913,6 +120040,11 @@ fn run_export_html(
         show_timestamps,
         show_tool_calls: include_tools,
     };
+
+    privacy.announce();
+    if let Some(projection) = &projection {
+        eprintln!("note: export projection: {projection}");
+    }
 
     // --- Export ---
     let exporter = HtmlExporter::with_options(export_options);
@@ -112023,8 +120155,9 @@ fn run_export_html(
     });
 
     if let Some(_fmt) = structured_format {
-        let result = serde_json::json!({
+        let mut result = serde_json::json!({
             "success": true,
+            "privacy": privacy.metadata(),
             "exported": {
                 "session_path": session_path.display().to_string(),
                 "output_path": output_path.display().to_string(),
@@ -112037,6 +120170,9 @@ fn run_export_html(
                 "title": session_title
             }
         });
+        if let Some(projection) = projection {
+            result["projection"] = projection;
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
@@ -112069,10 +120205,23 @@ fn stringify_tool_value(value: &serde_json::Value) -> String {
     }
 }
 
+fn export_content_blocks(msg: &serde_json::Value) -> Option<&[serde_json::Value]> {
+    let content = msg
+        .get("message")
+        .and_then(|inner| inner.get("content"))
+        .or_else(|| msg.get("content"))
+        .or_else(|| msg.get("payload").and_then(|inner| inner.get("content")))?;
+    match content {
+        serde_json::Value::Array(blocks) => Some(blocks),
+        serde_json::Value::Object(_) => Some(std::slice::from_ref(content)),
+        _ => None,
+    }
+}
+
 /// Extract all tool call/result blocks from a message for HTML export.
 ///
 /// Supports multiple formats:
-/// 1. Claude/Anthropic format: `content` array with `type: "tool_use"` or `type: "tool_result"` blocks
+/// 1. Claude/Anthropic format: `content` with `type: "tool_use"` or `type: "tool_result"` blocks
 /// 2. Cursor/generic format: `type: "tool"` at top level with `message.tool_name`, `message.tool_input`, `message.tool_output`
 /// 3. Pi-family format: camelCase `toolCall` blocks and `toolResult` messages
 fn extract_tool_calls(msg: &serde_json::Value) -> Vec<html_export::ToolCall> {
@@ -112148,15 +120297,9 @@ fn extract_tool_calls(msg: &serde_json::Value) -> Vec<html_export::ToolCall> {
         }];
     }
 
-    // Format 1: Claude/Anthropic format - content array with tool_use/tool_result blocks
-    let content = msg
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .or_else(|| msg.get("content"));
-
     let mut tool_calls = Vec::new();
-    if let Some(arr) = content.and_then(|c| c.as_array()) {
-        for block in arr {
+    if let Some(blocks) = export_content_blocks(msg) {
+        for block in blocks {
             if let Some(block_type) = block.get("type").and_then(|t| t.as_str()) {
                 match block_type {
                     "tool_use" | "toolCall" => {
@@ -112177,11 +120320,20 @@ fn extract_tool_calls(msg: &serde_json::Value) -> Vec<html_export::ToolCall> {
                     }
                     "tool_result" => {
                         let content = block.get("content").map(stringify_tool_value);
+                        let status = if block
+                            .get("is_error")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            html_export::ToolStatus::Error
+                        } else {
+                            html_export::ToolStatus::Success
+                        };
                         tool_calls.push(html_export::ToolCall {
                             name: "tool_result".to_string(),
                             input: String::new(),
                             output: content,
-                            status: Some(html_export::ToolStatus::Success),
+                            status: Some(status),
                             correlation_id: extract_tool_correlation_id(block),
                         });
                     }
@@ -112615,6 +120767,70 @@ mod opencode_export_tests {
     use tempfile::TempDir;
 
     #[test]
+    fn messages_only_opencode_export_preserves_prose_after_non_text_parts() {
+        let temp = TempDir::new().expect("tempdir");
+        let storage = temp.path().join("storage");
+        let session_dir = storage.join("session/project-1");
+        let message_dir = storage.join("message/session-1");
+        let part_dir = storage.join("part/m1");
+        for directory in [&session_dir, &message_dir, &part_dir] {
+            fs::create_dir_all(directory).expect("create OpenCode storage");
+        }
+        let session_path = session_dir.join("session-1.json");
+        fs::write(&session_path, json!({"id": "session-1"}).to_string()).expect("write session");
+        fs::write(
+            message_dir.join("m1.json"),
+            json!({"id": "m1", "role": "assistant"}).to_string(),
+        )
+        .expect("write message");
+        let mut sources = Vec::new();
+        for (index, mut part) in [
+            json!({"type": "text", "text": "Before"}),
+            json!({"type": "tool", "state": {"output": "TOOL_PRIVATE"}}),
+            json!({"type": "reasoning", "text": "REASONING_PRIVATE"}),
+            json!({"type": "patch", "text": "PATCH_PRIVATE"}),
+            json!({"type": "text", "text": "After"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            part["messageID"] = json!("m1");
+            part["index"] = json!(index);
+            let path = part_dir.join(format!("part-{index}.json"));
+            let bytes = part.to_string().into_bytes();
+            fs::write(&path, &bytes).expect("write part");
+            sources.push((path, bytes));
+        }
+
+        let (_, _, _, ordinary) =
+            load_opencode_session_for_export(&session_path, false).expect("ordinary export");
+        assert!(
+            ordinary[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("TOOL_PRIVATE")
+        );
+        assert!(ordinary[0]["content"].as_str().unwrap().contains("After"));
+
+        let (_, _, _, structured) =
+            load_opencode_session_for_export(&session_path, true).expect("prose export");
+        let projected = crate::export::messages_only_record(0, &structured[0], None)
+            .expect("assistant prose retained");
+        assert_eq!(projected["content"], "Before\nAfter");
+        assert_eq!(projected["id"], "m1");
+        assert_eq!(projected["source_index"], 0);
+        assert!(projected.get("message_index").is_none());
+        assert!(projected.get("content_projection").is_none());
+        let output = projected.to_string();
+        for omitted in ["TOOL_PRIVATE", "REASONING_PRIVATE", "PATCH_PRIVATE"] {
+            assert!(!output.contains(omitted));
+        }
+        for (path, original) in sources {
+            assert_eq!(fs::read(path).expect("source remains readable"), original);
+        }
+    }
+
+    #[test]
     fn load_opencode_export_ignores_missing_message_timestamps() {
         let temp = TempDir::new().expect("tempdir");
         let storage = temp.path().join("storage");
@@ -112685,7 +120901,7 @@ mod opencode_export_tests {
         .expect("write part m2");
 
         let (_title, start, end, messages) =
-            load_opencode_session_for_export(&session_path).expect("load opencode export");
+            load_opencode_session_for_export(&session_path, false).expect("load opencode export");
 
         // Bounds should come from the real timestamp, never from a synthetic 0 value.
         assert_eq!(start, Some(1_733_000_000_000));
@@ -112754,7 +120970,7 @@ mod opencode_export_tests {
         }
 
         let (_title, _start, _end, messages) =
-            load_opencode_session_for_export(&session_path).expect("load opencode export");
+            load_opencode_session_for_export(&session_path, false).expect("load opencode export");
 
         let contents: Vec<_> = messages
             .iter()
@@ -112818,7 +121034,7 @@ mod opencode_export_tests {
         }
 
         let (_title, _start, _end, messages) =
-            load_opencode_session_for_export(&session_path).expect("load opencode export");
+            load_opencode_session_for_export(&session_path, false).expect("load opencode export");
 
         assert_eq!(messages.len(), 1);
         assert_eq!(
@@ -112883,7 +121099,7 @@ mod opencode_export_tests {
         }
 
         let (_title, _start, _end, messages) =
-            load_opencode_session_for_export(&session_path).expect("load opencode export");
+            load_opencode_session_for_export(&session_path, false).expect("load opencode export");
 
         assert_eq!(messages.len(), 1);
         assert_eq!(
@@ -113032,18 +121248,19 @@ mod export_timestamp_tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn export_html_reports_file_read_errors_instead_of_truncating() {
-        let temp = TempDir::new().expect("temp dir");
-        let session_path = temp.path().join("broken-session.jsonl");
-        fs::write(
-            &session_path,
-            b"{\"role\":\"user\",\"content\":\"hello\"}\n\xff\n",
-        )
-        .expect("write invalid session");
+        let temp = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .expect("temp dir");
+        let session_path = temp.path().join("unreadable-session.jsonl");
+        // On Unix, opening the directory succeeds and reading from it fails.
+        fs::create_dir(&session_path).expect("create directory with a JSONL suffix");
 
         let err = run_export_html(
             &session_path,
-            None,
+            Some(temp.path().join("absent.db")),
             None,
             Some(temp.path()),
             Some("out.html"),
@@ -113052,14 +121269,16 @@ mod export_timestamp_tests {
             true,
             true,
             false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             None,
+            false,
         )
-        .expect_err("invalid utf-8 should fail explicitly");
+        .expect_err("reader failure should fail explicitly");
 
         assert_eq!(err.kind, "file-read");
         assert!(
@@ -113067,6 +121286,49 @@ mod export_timestamp_tests {
             "unexpected error: {}",
             err.message
         );
+        assert!(!temp.path().join("out.html").exists());
+        assert!(session_path.is_dir());
+    }
+
+    #[test]
+    fn export_html_keeps_valid_records_around_invalid_utf8() {
+        let temp = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .expect("temp dir");
+        let session_path = temp.path().join("partially-damaged.jsonl");
+        let bytes = b"{\"role\":\"user\",\"content\":\"before-corruption\"}\n\
+            \xff{\"role\":\"user\",\"content\":\"corrupt-record-canary\"}\n\
+            {\"role\":\"assistant\",\"content\":\"after-corruption\"}\n";
+        fs::write(&session_path, bytes).expect("write damaged session fixture");
+
+        run_export_html(
+            &session_path,
+            Some(temp.path().join("absent.db")),
+            None,
+            Some(temp.path()),
+            Some("out.html"),
+            false,
+            false,
+            true,
+            true,
+            false,
+            Default::default(),
+            false,
+            "system",
+            false,
+            false,
+            false,
+            None,
+            false,
+        )
+        .expect("intact records should still export");
+
+        let html = fs::read_to_string(temp.path().join("out.html")).expect("read exported HTML");
+        assert!(html.contains("before-corruption"));
+        assert!(html.contains("after-corruption"));
+        assert!(!html.contains("corrupt-record-canary"));
+        assert_eq!(fs::read(&session_path).expect("read fixture"), bytes);
     }
 
     #[test]
@@ -113099,12 +121361,14 @@ mod export_timestamp_tests {
             true,
             true,
             false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             None,
+            false,
         )
         .expect("export should choose a fresh filename instead of following symlink");
 
@@ -113220,12 +121484,14 @@ mod export_timestamp_tests {
             true,
             true,
             false,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             None,
+            false,
         )
         .expect_err("invalid virtual sqlite session should fail after path acceptance");
 
@@ -113367,6 +121633,86 @@ mod legacy_source_filter_tests {
             )
         );
         assert!(params.is_empty());
+    }
+
+    #[test]
+    fn stats_source_rows_match_the_messages_join_with_and_without_the_autoindex() {
+        // (conversation id, source_id, origin_host, messages)
+        let seed: [(i64, Option<&str>, Option<&str>, i64); 6] = [
+            (1, None, None, 3),
+            (2, Some("local"), None, 0),
+            (3, Some("   "), None, 2),
+            (4, Some("laptop"), Some("user@laptop"), 4),
+            (5, Some(" laptop "), Some("user@laptop"), 1),
+            (6, Some(""), Some("srv"), 0),
+        ];
+        // Modern archives carry UNIQUE(conversation_id, idx), whose autoindex
+        // the streaming pass reads; historical ones fall back to a table scan.
+        for unique_index in [true, false] {
+            let tmp = TempDir::new().expect("temp dir");
+            let db_path = tmp.path().join("agent_search.db");
+            with_frankensqlite_connection(&db_path, "stats source rows test", |conn| {
+                conn.execute(
+                    "CREATE TABLE conversations (id INTEGER PRIMARY KEY, source_id TEXT, origin_host TEXT)",
+                )?;
+                conn.execute(if unique_index {
+                    "CREATE TABLE messages (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, \
+                     idx INTEGER NOT NULL, UNIQUE(conversation_id, idx))"
+                } else {
+                    "CREATE TABLE messages (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, idx INTEGER)"
+                })?;
+                for (id, source_id, origin_host, messages) in seed {
+                    conn.execute_compat(
+                        "INSERT INTO conversations(id, source_id, origin_host) VALUES (?1, ?2, ?3)",
+                        &[id.into(), source_id.into(), origin_host.into()],
+                    )?;
+                    for idx in 0..messages {
+                        conn.execute_compat(
+                            "INSERT INTO messages(conversation_id, idx) VALUES (?1, ?2)",
+                            &[id.into(), idx.into()],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .expect("seed stats source rows db");
+
+            let conn = open_franken_analytics_db(&None, Some(&db_path)).expect("open db");
+            let normalized = normalized_source_identity_sql_expr("c.source_id", "c.origin_host");
+            let mut oracle: Vec<(String, i64, i64)> = conn
+                .query_map_collect(
+                    &format!(
+                        "SELECT {normalized}, COUNT(DISTINCT c.id), COUNT(m.id) FROM conversations c \
+                         LEFT JOIN messages m ON m.conversation_id = c.id GROUP BY {normalized}"
+                    ),
+                    &[],
+                    |r: &crate::franken_sync::Row| {
+                        Ok((r.get_typed(0)?, r.get_typed(1)?, r.get_typed(2)?))
+                    },
+                )
+                .expect("old join query");
+            oracle.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let conversation_sources: Vec<(i64, String)> = conn
+                .query_map_collect(
+                    &format!("SELECT c.id, {normalized} FROM conversations c"),
+                    &[],
+                    |r: &crate::franken_sync::Row| Ok((r.get_typed(0)?, r.get_typed(1)?)),
+                )
+                .expect("conversation sources");
+            let rows = stats_source_rows(&conn, conversation_sources).expect("source rows");
+
+            assert_eq!(rows, oracle, "unique_index={unique_index}");
+            assert_eq!(
+                rows,
+                [
+                    ("local".to_string(), 3, 5),
+                    ("laptop".to_string(), 2, 5),
+                    ("srv".to_string(), 1, 0),
+                ],
+                "unique_index={unique_index}"
+            );
+            close_franken_cli_read_db(conn, &db_path, "stats source rows test").expect("close db");
+        }
     }
 
     #[test]
@@ -114377,7 +122723,9 @@ mod indexed_conversation_fallback_tests {
             Some(output_path.as_path()),
             false, // clipboard
             false,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false, // include_secrets
+            false, // messages_only
         )
         .expect("run export");
 
@@ -114447,7 +122795,9 @@ mod indexed_conversation_fallback_tests {
             Some(output_path.as_path()),
             false, // clipboard
             false,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false, // include_secrets
+            false, // messages_only
         )
         .expect("export should prefer the local JSONL file over stale indexed content");
 
@@ -114527,12 +122877,14 @@ mod indexed_conversation_fallback_tests {
             false,
             true,
             true,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("html export should prefer the local JSONL file over stale indexed content");
 
@@ -114577,12 +122929,14 @@ mod indexed_conversation_fallback_tests {
             false,
             true,
             true,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect(
             "html export should infer metadata from the local session path when no index exists",
@@ -114627,12 +122981,14 @@ mod indexed_conversation_fallback_tests {
             false,
             true,
             true,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("html export should infer copilot metadata from the local session path");
 
@@ -115000,7 +123356,9 @@ This is not JSONL.
             Some(output_path.as_path()),
             false, // clipboard
             false,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false, // include_secrets
+            false, // messages_only
         )
         .expect("export should fall back to indexed content when the local JSONL is invalid");
 
@@ -115070,7 +123428,9 @@ This should stay behind the indexed export.
             Some(output_path.as_path()),
             false, // clipboard
             false,
-            true,
+            crate::export::ExportInjections::INCLUDE_ALL,
+            false, // include_secrets
+            false, // messages_only
         )
         .expect("export should prefer indexed content for local markdown-backed sessions");
 
@@ -115141,12 +123501,14 @@ This should stay behind the indexed export.
             false,
             true,
             true,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("html export should fall back to indexed content when the local JSONL is invalid");
 
@@ -115221,12 +123583,14 @@ This should stay behind the indexed html export.
             false,
             true,
             true,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("html export should prefer indexed content for local markdown-backed sessions");
 
@@ -115538,12 +123902,14 @@ This should stay behind the indexed html export.
             false,
             true,
             true,
+            Default::default(),
             false,
             "system",
             false,
             false,
             false,
             Some(RobotFormat::Json),
+            false,
         )
         .expect("export arbitrary-path OMP HTML without tools");
 
@@ -115593,6 +123959,12 @@ This should stay behind the indexed html export.
                     "__cass_historical_raw_json__": "{not-valid-json"
                 }),
             ),
+            (
+                "wrong-role",
+                serde_json::json!({
+                    "type": "message", "message": {"role": "user", "content": "WRONG_ROLE_ENVELOPE"}
+                }),
+            ),
         ];
         let mut exports = Vec::new();
         for (case, unavailable_envelope) in cases {
@@ -115633,7 +124005,7 @@ This should stay behind the indexed html export.
                                 author: None,
                                 created_at: Some(1_787_572_802_000),
                                 content: format!(
-                                    "[Thinking] {case}-thinking-sentinel\n{assistant_sentinel}\n[Tool: inspect_workspace] path={argument_sentinel}"
+                                    "[Thinking] {case}-thinking-sentinel\n{assistant_sentinel}\n[Tool: inspect_workspace] path={argument_sentinel}\n{case}-tool-continuation"
                                 ),
                                 extra_json: unavailable_envelope.clone(),
                                 snippets: Vec::new(),
@@ -115678,36 +124050,67 @@ This should stay behind the indexed html export.
                 false,
                 true,
                 true,
+                Default::default(),
                 false,
                 "system",
                 false,
                 false,
                 false,
                 Some(RobotFormat::Json),
+                false,
             )
             .expect("export indexed OMP HTML without tools");
 
-            let html = std::fs::read_to_string(output_dir.join(&filename))
-                .expect("read indexed OMP export");
-            for retained in [
-                format!("{case}-user-sentinel"),
-                format!("{case}-thinking-sentinel"),
-                assistant_sentinel,
+            let mut outputs = vec![(
+                std::fs::read_to_string(output_dir.join(&filename))
+                    .expect("read indexed OMP export"),
+                false,
+            )];
+            for format in [
+                ConvExportFormat::Markdown,
+                ConvExportFormat::Text,
+                ConvExportFormat::Html,
+                ConvExportFormat::Json,
             ] {
-                assert!(
-                    html.contains(&retained),
-                    "{case} envelope fallback should retain {retained}"
-                );
+                for include_tools in [false, true] {
+                    let output = output_dir.join(format!("{case}-{format:?}-{include_tools}"));
+                    run_export(
+                        &indexed_path,
+                        Some(db_path.clone()),
+                        None,
+                        format,
+                        Some(&output),
+                        false,
+                        include_tools,
+                        Default::default(),
+                        false,
+                        false,
+                    )
+                    .expect("export indexed OMP transcript");
+                    outputs.push((
+                        std::fs::read_to_string(output).expect("read indexed OMP transcript"),
+                        include_tools || format == ConvExportFormat::Json,
+                    ));
+                }
             }
-            for omitted in [
-                "inspect_workspace".to_string(),
-                argument_sentinel,
-                result_sentinel,
-            ] {
-                assert!(
-                    !html.contains(&omitted),
-                    "{case} envelope fallback must omit {omitted}"
-                );
+            for (rendered, keep_tools) in outputs {
+                for retained in [
+                    format!("{case}-user-sentinel"),
+                    format!("{case}-thinking-sentinel"),
+                    assistant_sentinel.clone(),
+                ] {
+                    assert!(rendered.contains(&retained), "{case}: missing {retained}");
+                }
+                let continuation_sentinel = format!("{case}-tool-continuation");
+                for detail in [
+                    "inspect_workspace",
+                    argument_sentinel.as_str(),
+                    result_sentinel.as_str(),
+                    continuation_sentinel.as_str(),
+                ] {
+                    assert_eq!(rendered.contains(detail), keep_tools, "{case}: {detail}");
+                }
+                assert!(!rendered.contains("WRONG_ROLE_ENVELOPE"));
             }
         }
     }
@@ -115730,14 +124133,15 @@ This should stay behind the indexed html export.
             "message": {
                 "role": "assistant",
                 "content": [
-                    { "type": "thinking", "thinking": "OMPTHINKINGSENTINEL" },
-                    { "type": "text", "text": "OMPASSISTANTSENTINEL" },
                     {
                         "type": "toolCall",
                         "id": "ompcall42",
                         "name": "inspect_workspace",
-                        "arguments": { "file_path": "OMPARGUMENTSENTINEL" }
-                    }
+                        "arguments": { "file_path": "OMPARGUMENTSENTINEL\nOMPCONTINUATIONSENTINEL" }
+                    },
+                    { "type": "thinking", "thinking": "OMPTHINKINGSENTINEL" },
+                    { "type": "text", "text": "OMPASSISTANTSENTINEL" },
+                    { "type": "text", "text": "[Tool: literal discussion] OMPLITERALNARRATIVE" }
                 ]
             }
         });
@@ -115797,7 +124201,7 @@ This should stay behind the indexed html export.
                     agent_slug: "omp".to_string(),
                     workspace: Some(PathBuf::from("/workspace/cass")),
                     external_id: Some("omp-indexed".to_string()),
-                    title: Some("OMPUSERSENTINEL".to_string()),
+                    title: Some("[Tool: inspect_workspace] file_path=OMPARGUMENTSENTINEL".into()),
                     source_path: indexed_path.clone(),
                     started_at: Some(1_787_572_800_000),
                     ended_at: Some(1_787_572_803_000),
@@ -115807,21 +124211,21 @@ This should stay behind the indexed html export.
                         Message {
                             id: None,
                             idx: 0,
-                            role: MessageRole::User,
+                            role: MessageRole::Agent,
                             author: None,
                             created_at: Some(1_787_572_801_000),
-                            content: "OMPUSERSENTINEL".to_string(),
-                            extra_json: user_event,
+                            content: "[Tool: inspect_workspace] file_path=OMPARGUMENTSENTINEL\nOMPCONTINUATIONSENTINEL\n[Thinking] OMPTHINKINGSENTINEL\nOMPASSISTANTSENTINEL\n[Tool: literal discussion] OMPLITERALNARRATIVE".to_string(),
+                            extra_json: assistant_event,
                             snippets: Vec::new(),
                         },
                         Message {
                             id: None,
                             idx: 1,
-                            role: MessageRole::Agent,
+                            role: MessageRole::User,
                             author: None,
                             created_at: Some(1_787_572_802_000),
-                            content: "[Thinking] OMPTHINKINGSENTINEL\nOMPASSISTANTSENTINEL\n[Tool: inspect_workspace] file_path=OMPARGUMENTSENTINEL".to_string(),
-                            extra_json: assistant_event,
+                            content: "OMPUSERSENTINEL".to_string(),
+                            extra_json: user_event,
                             snippets: Vec::new(),
                         },
                         Message {
@@ -115854,12 +124258,14 @@ This should stay behind the indexed html export.
                 include_tools,
                 true,
                 true,
+                Default::default(),
                 false,
                 "system",
                 false,
                 false,
                 false,
                 Some(RobotFormat::Json),
+                false,
             )
             .expect("export OMP HTML");
             std::fs::read_to_string(output_dir.join(filename)).expect("read OMP HTML")
@@ -115877,7 +124283,9 @@ This should stay behind the indexed html export.
                 "OMPASSISTANTSENTINEL",
                 "inspect_workspace",
                 "OMPARGUMENTSENTINEL",
+                "OMPCONTINUATIONSENTINEL",
                 "OMPRESULTSENTINEL",
+                "OMPLITERALNARRATIVE",
             ] {
                 assert!(
                     html.contains(sentinel),
@@ -115886,24 +124294,48 @@ This should stay behind the indexed html export.
             }
         }
 
-        for html in [&direct_without_tools, &indexed_without_tools] {
+        let mut tool_free = vec![direct_without_tools, indexed_without_tools];
+        for format in [
+            ConvExportFormat::Markdown,
+            ConvExportFormat::Text,
+            ConvExportFormat::Html,
+        ] {
+            let output = output_dir.join(format!("indexed-{format:?}"));
+            run_export(
+                &indexed_path,
+                Some(db_path.clone()),
+                None,
+                format,
+                Some(&output),
+                false,
+                false,
+                Default::default(),
+                false,
+                false,
+            )
+            .expect("export OMP transcript without tools");
+            tool_free.push(std::fs::read_to_string(output).expect("read OMP transcript"));
+        }
+        for rendered in tool_free {
             for sentinel in [
                 "OMPUSERSENTINEL",
                 "OMPTHINKINGSENTINEL",
                 "OMPASSISTANTSENTINEL",
+                "OMPLITERALNARRATIVE",
             ] {
                 assert!(
-                    html.contains(sentinel),
+                    rendered.contains(sentinel),
                     "tool-free export should retain conversational content {sentinel}"
                 );
             }
             for omitted in [
                 "inspect_workspace",
                 "OMPARGUMENTSENTINEL",
+                "OMPCONTINUATIONSENTINEL",
                 "OMPRESULTSENTINEL",
             ] {
                 assert!(
-                    !html.contains(omitted),
+                    !rendered.contains(omitted),
                     "tool-free export must omit {omitted}"
                 );
             }
@@ -116785,7 +125217,8 @@ fn format_as_markdown(
         if !matches!(
             role.as_str(),
             "user" | "assistant" | "system" | "tool" | "unknown"
-        ) {
+        ) || (!include_tools && role == "tool")
+        {
             continue;
         }
         match role.as_str() {
@@ -116794,49 +125227,37 @@ fn format_as_markdown(
             _ => md.push_str(&format!("## {}\n\n", role)),
         }
 
-        let content = extract_text_content(msg);
+        let content = export_rendered_text(msg, include_tools);
         if !content.is_empty() {
             md.push_str(&content);
             md.push_str("\n\n");
         }
 
-        // Also handle tool blocks if include_tools is set
-        if include_tools {
-            let content_val = msg
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .or_else(|| msg.get("content"));
-            if let Some(arr) = content_val.and_then(|c| c.as_array()) {
-                for block in arr {
-                    if let Some(block_type) = block.get("type").and_then(|t| t.as_str()) {
-                        match block_type {
-                            "tool_use" => {
-                                let name =
-                                    block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-                                md.push_str(&format!("**Tool: {}**\n", name));
-                                if let Some(input) = block.get("input") {
-                                    md.push_str("```json\n");
-                                    md.push_str(
-                                        &serde_json::to_string_pretty(input).unwrap_or_default(),
-                                    );
-                                    md.push_str("\n```\n\n");
-                                }
-                            }
-                            "tool_result" => {
-                                md.push_str("**Tool Result:**\n");
-                                if let Some(c) = block.get("content").and_then(|c| c.as_str()) {
-                                    let preview: String = c.chars().take(500).collect();
-                                    md.push_str("```\n");
-                                    md.push_str(&preview);
-                                    if c.len() > 500 {
-                                        md.push_str("\n... (truncated)");
-                                    }
-                                    md.push_str("\n```\n\n");
-                                }
-                            }
-                            _ => {}
+        if include_tools && let Some(blocks) = export_content_blocks(msg) {
+            for block in blocks {
+                match block.get("type").and_then(serde_json::Value::as_str) {
+                    Some("tool_use") => {
+                        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
+                        md.push_str(&format!("**Tool: {}**\n", name));
+                        if let Some(input) = block.get("input") {
+                            md.push_str("```json\n");
+                            md.push_str(&serde_json::to_string_pretty(input).unwrap_or_default());
+                            md.push_str("\n```\n\n");
                         }
                     }
+                    Some("tool_result") => {
+                        md.push_str("**Tool Result:**\n");
+                        if let Some(c) = block.get("content").and_then(|c| c.as_str()) {
+                            let preview: String = c.chars().take(500).collect();
+                            md.push_str("```\n");
+                            md.push_str(&preview);
+                            if c.len() > 500 {
+                                md.push_str("\n... (truncated)");
+                            }
+                            md.push_str("\n```\n\n");
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -116853,32 +125274,30 @@ fn format_as_text(messages: &[serde_json::Value], include_tools: bool) -> String
         if !matches!(
             role.as_str(),
             "user" | "assistant" | "system" | "tool" | "unknown"
-        ) {
+        ) || (!include_tools && role == "tool")
+        {
             continue;
         }
         text.push_str(&format!("=== {} ===\n\n", role.to_uppercase()));
 
-        let content = extract_text_content(msg);
+        let content = export_rendered_text(msg, include_tools);
         if !content.is_empty() {
             text.push_str(&content);
             text.push_str("\n\n");
         }
 
-        // Also handle tool blocks if include_tools is set
-        if include_tools {
-            // Check nested message.content for tool blocks
-            let content_val = msg
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .or_else(|| msg.get("content"));
-            if let Some(arr) = content_val.and_then(|c| c.as_array()) {
-                for block in arr {
-                    if let Some(block_type) = block.get("type").and_then(|t| t.as_str())
-                        && block_type == "tool_use"
-                    {
-                        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-                        text.push_str(&format!("[Tool: {}]\n", name));
-                    }
+        if include_tools && let Some(blocks) = export_content_blocks(msg) {
+            for block in blocks {
+                let kind = block.get("type").and_then(serde_json::Value::as_str);
+                if kind == Some("tool_use") {
+                    let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
+                    text.push_str(&format!("[Tool: {}]\n", name));
+                } else if kind == Some("tool_result")
+                    && let Some(output) = block.get("content")
+                {
+                    text.push_str("[Tool Result]\n");
+                    text.push_str(&stringify_tool_value(output));
+                    text.push_str("\n\n");
                 }
             }
         }
@@ -116941,7 +125360,8 @@ fn format_as_html(
         if !matches!(
             role.as_str(),
             "user" | "assistant" | "system" | "tool" | "unknown"
-        ) {
+        ) || (!include_tools && role == "tool")
+        {
             continue;
         }
         let role_class = if role == "user" { "user" } else { "assistant" };
@@ -116958,8 +125378,7 @@ fn format_as_html(
         <div class="content">"#
         ));
 
-        // Use extract_text_content for consistent content extraction
-        let content = extract_text_content(msg);
+        let content = export_rendered_text(msg, include_tools);
         // Strip "[Tool: X]" markers when we're showing tool badges
         let content = if include_tools {
             strip_tool_marker(&content)
@@ -116968,54 +125387,55 @@ fn format_as_html(
         };
         html.push_str(&html_escape(&content));
 
-        // Also handle tool use blocks if requested
-        if include_tools {
-            // Check for tool_use in nested message.content array
-            let content_val = msg
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .or_else(|| msg.get("content"));
-            if let Some(arr) = content_val.and_then(|c| c.as_array()) {
-                let mut tool_badges = Vec::new();
-                for block in arr {
-                    if let Some("tool_use") = block.get("type").and_then(|t| t.as_str()) {
-                        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-                        let icon = match name.to_lowercase().as_str() {
-                            "bash" | "shell" => "💻",
-                            "read" | "read_file" => "📖",
-                            "write" | "write_file" => "📝",
-                            "edit" => "✏️",
-                            "glob" | "find" => "🔍",
-                            "grep" | "search" => "🔎",
-                            "webfetch" | "fetch" | "http" => "🌐",
-                            "websearch" => "🔍",
-                            "task" => "🚀",
-                            _ => "🔧",
-                        };
-                        // Get input preview (truncated)
-                        let input_preview = block
-                            .get("input")
-                            .map(|v| {
-                                let s = serde_json::to_string_pretty(v).unwrap_or_default();
-                                if s.len() > 400 {
-                                    format!("{}…", &s[..s.floor_char_boundary(400)])
-                                } else {
-                                    s
-                                }
-                            })
-                            .unwrap_or_default();
+        if include_tools && let Some(blocks) = export_content_blocks(msg) {
+            let mut tool_badges = Vec::new();
+            for block in blocks {
+                let kind = block.get("type").and_then(serde_json::Value::as_str);
+                if kind == Some("tool_result")
+                    && let Some(output) = block.get("content")
+                {
+                    html.push_str("<div class=\"tool-result\"><strong>Tool Result:</strong><pre>");
+                    html.push_str(&html_escape(&stringify_tool_value(output)));
+                    html.push_str("</pre></div>");
+                }
+                if kind == Some("tool_use") {
+                    let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
+                    let icon = match name.to_lowercase().as_str() {
+                        "bash" | "shell" => "💻",
+                        "read" | "read_file" => "📖",
+                        "write" | "write_file" => "📝",
+                        "edit" => "✏️",
+                        "glob" | "find" => "🔍",
+                        "grep" | "search" => "🔎",
+                        "webfetch" | "fetch" | "http" => "🌐",
+                        "websearch" => "🔍",
+                        "task" => "🚀",
+                        _ => "🔧",
+                    };
+                    // Get input preview (truncated)
+                    let input_preview = block
+                        .get("input")
+                        .map(|v| {
+                            let s = serde_json::to_string_pretty(v).unwrap_or_default();
+                            if s.len() > 400 {
+                                format!("{}…", &s[..s.floor_char_boundary(400)])
+                            } else {
+                                s
+                            }
+                        })
+                        .unwrap_or_default();
 
-                        let popover_content = if !input_preview.is_empty() {
-                            format!(
-                                r#"<div class="tool-popover-section"><span class="tool-popover-label">Input</span><pre>{}</pre></div>"#,
-                                html_escape(&input_preview)
-                            )
-                        } else {
-                            String::new()
-                        };
+                    let popover_content = if !input_preview.is_empty() {
+                        format!(
+                            r#"<div class="tool-popover-section"><span class="tool-popover-label">Input</span><pre>{}</pre></div>"#,
+                            html_escape(&input_preview)
+                        )
+                    } else {
+                        String::new()
+                    };
 
-                        tool_badges.push(format!(
-                            r#"<span class="tool-badge" tabindex="0">
+                    tool_badges.push(format!(
+                        r#"<span class="tool-badge" tabindex="0">
                                 <span>{icon}</span>
                                 <span class="tool-badge-name">{name}</span>
                                 <div class="tool-popover">
@@ -117023,19 +125443,18 @@ fn format_as_html(
                                     {popover}
                                 </div>
                             </span>"#,
-                            icon = icon,
-                            name = html_escape(name),
-                            popover = popover_content,
-                        ));
-                    }
+                        icon = icon,
+                        name = html_escape(name),
+                        popover = popover_content,
+                    ));
                 }
-                if !tool_badges.is_empty() {
-                    html.push_str(r#"<div class="tool-badges">"#);
-                    for badge in tool_badges {
-                        html.push_str(&badge);
-                    }
-                    html.push_str("</div>");
+            }
+            if !tool_badges.is_empty() {
+                html.push_str(r#"<div class="tool-badges">"#);
+                for badge in tool_badges {
+                    html.push_str(&badge);
                 }
+                html.push_str("</div>");
             }
         }
 
@@ -117292,6 +125711,19 @@ fn flatten_pi_family_text_content(content: &serde_json::Value) -> Option<String>
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+fn export_text_block(item: &serde_json::Value) -> Option<&str> {
+    if let Some(text) = item.as_str() {
+        return Some(text);
+    }
+
+    match item.get("type").and_then(serde_json::Value::as_str) {
+        None | Some("text" | "input_text" | "output_text") => {
+            item.get("text").and_then(serde_json::Value::as_str)
+        }
+        _ => None,
+    }
+}
+
 fn extract_text_content_without_tool_blocks(msg: &serde_json::Value) -> String {
     fn flatten_without_tool_blocks(content: &serde_json::Value) -> Option<String> {
         if let Some(s) = content.as_str() {
@@ -117302,37 +125734,20 @@ fn extract_text_content_without_tool_blocks(msg: &serde_json::Value) -> String {
             return Some(text);
         }
 
-        let arr = content.as_array()?;
+        let Some(arr) = content.as_array() else {
+            return export_text_block(content)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+        };
         let mut result = String::new();
         for item in arr {
-            let item_type = item.get("type").and_then(|v| v.as_str());
-            if matches!(item_type, Some("tool_use" | "tool_result" | "toolCall")) {
-                continue;
-            }
-
-            let part = if let Some(text) = item.as_str() {
-                Some(text.to_string())
-            } else if matches!(
-                item_type,
-                None | Some("text" | "input_text" | "output_text")
-            ) {
-                item.get("text")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            } else {
-                None
-            };
-
-            let Some(part) = part else {
+            let Some(part) = export_text_block(item).filter(|text| !text.is_empty()) else {
                 continue;
             };
-            if part.is_empty() {
-                continue;
-            }
             if !result.is_empty() {
                 result.push('\n');
             }
-            result.push_str(&part);
+            result.push_str(part);
         }
 
         (!result.is_empty()).then_some(result)
@@ -117358,13 +125773,23 @@ fn extract_text_content_without_tool_blocks(msg: &serde_json::Value) -> String {
     String::new()
 }
 
+fn export_rendered_text(msg: &serde_json::Value, include_tools: bool) -> String {
+    if include_tools {
+        extract_text_content(msg)
+    } else {
+        extract_text_content_without_tool_blocks(msg)
+    }
+}
+
 fn extract_text_content(msg: &serde_json::Value) -> String {
     // Use the well-tested flatten_content helper from connectors module
-    // It handles: direct strings, {"type": "text"}, {"type": "input_text"},
-    // blocks with "text" but no "type", and tool_use blocks
+    // It handles strings and arrays with text or tool_use blocks.
     fn try_flatten(content: &serde_json::Value) -> Option<String> {
         if let Some(result) = flatten_pi_family_text_content(content) {
             return Some(result);
+        }
+        if let Some(text) = export_text_block(content) {
+            return (!text.is_empty()).then(|| text.to_string());
         }
         let result = crate::connectors::flatten_content(content);
         if result.is_empty() {
@@ -117435,21 +125860,19 @@ fn extract_role(msg: &serde_json::Value) -> String {
     "unknown".to_string()
 }
 
-/// Remove lossy tool-call lines from normalized Pi-family assistant text.
-///
-/// This is only used when the canonical source envelope is unavailable and
-/// the caller explicitly disabled tools. FAD emits each flattened invocation
-/// on its own line as `[Tool: name] arguments`; without the envelope there is
-/// no structured representation left to filter.
-fn strip_flattened_tool_call_lines(content: &str) -> String {
+/// The Pi-family archive fallback can identify the start of the first
+/// flattened call. An argument may contain newlines, so the suffix needs the
+/// original envelope to distinguish tool continuation from later narrative.
+fn without_flattened_tool_suffix(content: &str) -> &str {
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("[Tool:") && trimmed.contains(']') {
+            return content[..offset].trim_end_matches(['\r', '\n']);
+        }
+        offset += line.len();
+    }
     content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            !(trimmed.starts_with("[Tool:") && trimmed.contains(']'))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Strip redundant "[Tool: X]" markers from content when tool call is shown separately.
@@ -117521,16 +125944,15 @@ fn run_timeline(
     group_by: TimelineGrouping,
     source: Option<String>,
 ) -> CliResult<()> {
-    use crate::franken_sync::compat::{ConnectionExt, ParamValue, RowExt};
+    use crate::franken_sync::compat::{ConnectionExt, ParamValue, RowExt, TransactionExt};
     use crate::sources::provenance::SourceFilter;
     use chrono::{Local, TimeZone, Utc};
     use std::collections::HashMap;
 
+    let agents = normalize_agent_filters(agents)?;
+
     // Parse source filter (P3.2)
     let source_filter = source.as_ref().map(|s| SourceFilter::parse(s));
-
-    let db_path = analytics_db_path(data_dir, db_override.as_ref());
-    let conn = open_franken_analytics_db(data_dir, db_override.as_ref())?;
 
     let now = Local::now();
     let (start_ts, end_ts) = if today {
@@ -117545,12 +125967,17 @@ fn run_timeline(
         };
         (local_start.timestamp_millis(), now.timestamp_millis())
     } else {
-        let start = since
-            .and_then(parse_datetime_flexible)
-            .unwrap_or_else(|| (now - chrono::Duration::days(7)).timestamp_millis());
-        let end = until
-            .and_then(parse_datetime_flexible)
-            .unwrap_or_else(|| now.timestamp_millis());
+        // The same grammar as search's --since/--until. An unparseable value
+        // is a usage error: it used to become the 7-day default silently, so
+        // `--since 5m` ran a week's timeline with exit 0.
+        let start = match since {
+            Some(raw) => parse_search_time_bound("--since", raw, TimeBound::Since)?,
+            None => (now - chrono::Duration::days(7)).timestamp_millis(),
+        };
+        let end = match until {
+            Some(raw) => parse_search_time_bound("--until", raw, TimeBound::Until)?,
+            None => now.timestamp_millis(),
+        };
         (start, end)
     };
 
@@ -117567,26 +125994,24 @@ fn run_timeline(
         ));
     }
 
-    // LEFT JOIN + COALESCE on agents so timeline reporting doesn't silently
-    // drop legacy conversations with NULL agent_id.  Agent filter becomes
-    // an EXISTS guard against the agents table so it works with the
-    // correlated lookup rather than a joined column.
+    let db_path = analytics_db_path(data_dir, db_override.as_ref());
+    let conn = open_franken_analytics_db(data_dir, db_override.as_ref())?;
+
+    // LEFT JOIN + COALESCE keeps legacy conversations with NULL agent_id.
+    // Filter on the same projected identity so --agent unknown includes them.
     let mut sql = String::from(
         "SELECT c.id, COALESCE(a.slug, 'unknown') as agent, c.title, c.started_at, c.ended_at, c.source_path,
-                COUNT(m.id) as message_count, COALESCE(c.source_id, 'local') as source_id, c.origin_host, s.kind as origin_kind
+                0 as message_count, COALESCE(c.source_id, 'local') as source_id, c.origin_host, s.kind as origin_kind
          FROM conversations c
          LEFT JOIN agents a ON c.agent_id = a.id
          LEFT JOIN sources s ON c.source_id = s.id
-         LEFT JOIN messages m ON m.conversation_id = c.id
          WHERE c.started_at >= ?1 AND c.started_at <= ?2",
     );
 
     let mut params: Vec<ParamValue> = vec![start_ts.into(), end_ts.into()];
 
     if !agents.is_empty() {
-        sql.push_str(
-            " AND EXISTS (SELECT 1 FROM agents a2 WHERE a2.id = c.agent_id AND a2.slug IN (",
-        );
+        sql.push_str(" AND COALESCE(a.slug, 'unknown') IN (");
         for (i, agent) in agents.iter().enumerate() {
             if i > 0 {
                 sql.push_str(", ");
@@ -117594,7 +126019,7 @@ fn run_timeline(
             sql.push_str(&format!("?{}", params.len() + 1));
             params.push(agent.clone().into());
         }
-        sql.push_str("))");
+        sql.push(')');
     }
 
     // Source filter (P3.2)
@@ -117602,8 +126027,21 @@ fn run_timeline(
         append_source_filter_condition(&mut sql, &mut params, filter);
     }
 
-    sql.push_str(" GROUP BY c.id ORDER BY c.started_at DESC");
+    // GH#521: joining messages into GROUP BY sends this query through the
+    // engine's materializing fallback, including message bodies outside the
+    // requested window. Select only conversation metadata first; none of the
+    // time/agent/source predicates may depend on the messages table.
+    sql.push_str(" ORDER BY c.started_at DESC");
 
+    // Keep metadata and the later indexed counts on the same read snapshot,
+    // just as the former single SELECT did while indexing runs concurrently.
+    let mut snapshot = conn.transaction().map_err(|e| CliError {
+        code: 9,
+        kind: CliErrorKind::DbQuery.kind_str(),
+        message: format!("Failed to start timeline snapshot: {e}"),
+        hint: None,
+        retryable: false,
+    })?;
     let rows = conn
         .query_map_collect(&sql, &params, |row: &crate::franken_sync::Row| {
             Ok((
@@ -117627,7 +126065,7 @@ fn run_timeline(
             retryable: false,
         })?;
     #[allow(clippy::type_complexity)]
-    let sessions: Vec<(
+    let mut sessions: Vec<(
         i64,
         String,
         Option<String>,
@@ -117639,6 +126077,36 @@ fn run_timeline(
         Option<String>,
         Option<String>,
     )> = rows;
+    for session in &mut sessions {
+        // COUNT(*) with a WHERE clause also scans the whole messages table in
+        // this engine version (see run_sessions). Stream the covering index's
+        // idx column instead: no message bodies or per-session Vec of rows,
+        // even for a single conversation with hundreds of thousands of turns.
+        conn.query_with_params_for_each(
+            "SELECT idx FROM messages INDEXED BY sqlite_autoindex_messages_1
+             WHERE conversation_id = ?1",
+            &[crate::franken_sync::SqliteValue::Integer(session.0)],
+            |_| {
+                session.6 += 1;
+                Ok(())
+            },
+        )
+        .map_err(|e| CliError {
+            code: 9,
+            kind: CliErrorKind::DbQuery.kind_str(),
+            message: format!("Failed to count timeline messages: {e}"),
+            hint: None,
+            retryable: false,
+        })?;
+    }
+    snapshot.commit().map_err(|e| CliError {
+        code: 9,
+        kind: CliErrorKind::DbQuery.kind_str(),
+        message: format!("Failed to finish timeline snapshot: {e}"),
+        hint: None,
+        retryable: false,
+    })?;
+    drop(snapshot);
     close_franken_cli_read_db(conn, &db_path, "timeline")?;
 
     let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
@@ -117648,6 +126116,33 @@ fn run_timeline(
             fmt
         }
     });
+
+    // GH#521: serialize borrowed summaries directly, rather than cloning all
+    // selected title/path strings into a second JSON Value tree. Keep the
+    // other robot formats on their existing projection/formatting path.
+    if let Some(fmt) = structured_format
+        && matches!(fmt, RobotFormat::Json | RobotFormat::Compact)
+    {
+        let stdout = std::io::stdout();
+        let mut writer = std::io::BufWriter::new(stdout.lock());
+        timeline_json::write(
+            &mut writer,
+            &sessions,
+            start_ts,
+            end_ts,
+            group_by,
+            matches!(fmt, RobotFormat::Json),
+        )
+        .and_then(|()| writer.flush())
+        .map_err(|error| CliError {
+            code: 9,
+            kind: CliErrorKind::EncodeJson.kind_str(),
+            message: format!("failed to write structured output: {error}"),
+            hint: None,
+            retryable: false,
+        })?;
+        return Ok(());
+    }
 
     if let Some(fmt) = structured_format {
         let output = match group_by {
@@ -117876,10 +126371,25 @@ fn run_timeline(
 
 /// Handle sources subcommands (P5.x)
 fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
+    let data_dir_override = match &cmd {
+        SourcesCommand::Sync { data_dir, .. }
+        | SourcesCommand::Reingest { data_dir, .. }
+        | SourcesCommand::Setup { data_dir, .. }
+        | SourcesCommand::ArtifactManifest { data_dir, .. } => data_dir.clone(),
+        _ => None,
+    };
+    // Source configuration remains global, but every mirror, status, lock and
+    // nested index must use the same archive selection as the index command.
+    let data_dir = resolve_data_dir(&data_dir_override, cli.db.as_ref());
+    let db_path = cli
+        .db
+        .clone()
+        .unwrap_or_else(|| data_dir.join("agent_search.db"));
+
     match cmd {
         SourcesCommand::List { verbose, json } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
-            run_sources_list(verbose, structured_format)
+            run_sources_list(verbose, structured_format, &data_dir)
         }
         SourcesCommand::Add {
             url,
@@ -117887,8 +126397,22 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
             preset,
             paths,
             no_test,
-        } => run_sources_add(&url, name, preset, paths, no_test),
-        SourcesCommand::Remove { name, purge, yes } => run_sources_remove(&name, purge, yes),
+            json,
+        } => {
+            let structured_format = resolve_subcommand_structured_format(cli, json);
+            run_sources_add(&url, name, preset, paths, no_test, structured_format)
+        }
+        SourcesCommand::Schedule {
+            name,
+            schedule,
+            json,
+        } => {
+            let structured_format = resolve_subcommand_structured_format(cli, json);
+            run_sources_schedule(&name, schedule, structured_format)
+        }
+        SourcesCommand::Remove { name, purge, yes } => {
+            run_sources_remove(&name, purge, yes, &data_dir)
+        }
         SourcesCommand::Doctor {
             source,
             json,
@@ -117901,6 +126425,8 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
                 structured_format,
                 budget_ms,
                 per_host_budget_ms,
+                &db_path,
+                &data_dir,
             )
         }
         SourcesCommand::Sync {
@@ -117909,25 +126435,35 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
             // together with `--source`.
             all: _,
             no_index,
+            data_dir: _,
             verbose,
             dry_run,
             json,
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
-            run_sources_sync(source, no_index, verbose, dry_run, structured_format)
+            run_sources_sync(
+                source,
+                no_index,
+                verbose,
+                dry_run,
+                structured_format,
+                &db_path,
+                &data_dir,
+            )
         }
         SourcesCommand::Reingest {
             from_mirror: _,
             source,
             full,
+            data_dir: _,
             json,
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
-            run_sources_reingest(source, full, structured_format)
+            run_sources_reingest(source, full, structured_format, &db_path, &data_dir)
         }
         SourcesCommand::ArtifactManifest {
             index_path,
-            data_dir,
+            data_dir: _,
             write,
             verify_existing,
             expected_manifest,
@@ -117936,7 +126472,7 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
             let structured_format = resolve_subcommand_structured_format(cli, json);
             run_sources_artifact_manifest(
                 index_path,
-                data_dir,
+                Some(data_dir),
                 write,
                 verify_existing,
                 expected_manifest,
@@ -117962,6 +126498,7 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
             skip_install,
             skip_index,
             skip_sync,
+            data_dir: _,
             timeout,
             resume,
             verbose,
@@ -117969,19 +126506,23 @@ fn run_sources_command(cmd: SourcesCommand, cli: &Cli) -> CliResult<()> {
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
             let is_robot = structured_format.is_some();
-            run_sources_setup(sources::setup::SetupOptions {
-                dry_run,
-                non_interactive: non_interactive || is_robot,
-                hosts,
-                tailscale,
-                skip_install,
-                skip_index,
-                skip_sync,
-                timeout,
-                resume,
-                verbose,
-                json: is_robot,
-            })
+            run_sources_setup(
+                sources::setup::SetupOptions {
+                    dry_run,
+                    non_interactive: non_interactive || is_robot,
+                    hosts,
+                    tailscale,
+                    skip_install,
+                    skip_index,
+                    skip_sync,
+                    timeout,
+                    resume,
+                    verbose,
+                    json: is_robot,
+                },
+                &db_path,
+                &data_dir,
+            )
         }
     }
 }
@@ -118228,7 +126769,11 @@ fn run_sources_artifact_manifest(
 }
 
 /// List configured sources (P5.3)
-fn run_sources_list(verbose: bool, output_format: Option<RobotFormat>) -> CliResult<()> {
+fn run_sources_list(
+    verbose: bool,
+    output_format: Option<RobotFormat>,
+    data_dir: &Path,
+) -> CliResult<()> {
     use crate::sources::config::SourcesConfig;
     use crate::sources::sync::{SyncStatus, current_unix_ms};
 
@@ -118254,8 +126799,7 @@ fn run_sources_list(verbose: bool, output_format: Option<RobotFormat>) -> CliRes
         }
     });
     let disabled_agents = config.configured_disabled_agents();
-    let data_dir = default_data_dir();
-    let sync_status = SyncStatus::load(&data_dir).unwrap_or_default();
+    let sync_status = SyncStatus::load(data_dir).unwrap_or_default();
     let now_ms = current_unix_ms();
 
     if let Some(fmt) = structured_format {
@@ -118385,9 +126929,18 @@ fn run_sources_add(
     preset: Option<String>,
     paths_arg: Vec<String>,
     no_test: bool,
+    output_format: Option<RobotFormat>,
 ) -> CliResult<()> {
     use crate::sources::config::{Platform, SourceDefinition, SourcesConfig, get_preset_paths};
     use crate::sources::provenance::SourceKind;
+
+    let structured_format = output_format.map(|fmt| {
+        if matches!(fmt, RobotFormat::Sessions) {
+            RobotFormat::Compact
+        } else {
+            fmt
+        }
+    });
 
     // Parse URL to extract host
     let (host, source_id) = parse_source_url(url, name.as_deref())?;
@@ -118421,11 +126974,16 @@ fn run_sources_add(
         });
     };
 
-    // Test SSH connectivity unless --no-test
+    // Test SSH connectivity unless --no-test. Structured output keeps stdout
+    // for the result object, so progress text is printed only for humans.
     if !no_test {
-        println!("Testing SSH connectivity to {host}...");
+        if structured_format.is_none() {
+            println!("Testing SSH connectivity to {host}...");
+        }
         test_ssh_connectivity(&host)?;
-        println!("  Connected successfully");
+        if structured_format.is_none() {
+            println!("  Connected successfully");
+        }
     }
 
     // Load existing config
@@ -118492,6 +127050,26 @@ fn run_sources_add(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "~/.config/cass/sources.toml".into());
 
+    if let Some(fmt) = structured_format {
+        let output = serde_json::json!({
+            "status": "added",
+            "source": {
+                "name": source_id,
+                "type": SourceKind::Ssh.as_str(),
+                "host": host,
+                "paths": paths,
+                "platform": platform.map(|p| p.to_string()),
+            },
+            "connectivity_tested": !no_test,
+            "config_path": config_path,
+            "next_steps": [
+                format!("cass sources sync --source {source_id}"),
+                "cass sources list".to_string(),
+            ],
+        });
+        return output_structured_value(output, fmt);
+    }
+
     println!();
     println!("Added source '{source_id}'");
     println!("  Host: {host}");
@@ -118502,6 +127080,93 @@ fn run_sources_add(
     println!("  cass sources sync --source {source_id}   # Fetch sessions from this source");
     println!("  cass sources list               # View all configured sources");
 
+    Ok(())
+}
+
+/// Set a remote source's `sync_schedule` in sources.toml (GH #531 follow-up).
+fn run_sources_schedule(
+    name: &str,
+    schedule: crate::sources::config::SyncSchedule,
+    output_format: Option<RobotFormat>,
+) -> CliResult<()> {
+    use crate::sources::config::{SourcesConfig, SyncSchedule};
+
+    let structured_format = output_format.map(|fmt| {
+        if matches!(fmt, RobotFormat::Sessions) {
+            RobotFormat::Compact
+        } else {
+            fmt
+        }
+    });
+
+    let mut config = SourcesConfig::load().map_err(|e| CliError {
+        code: 9,
+        kind: CliErrorKind::Config.kind_str(),
+        message: format!("Failed to load sources config: {e}"),
+        hint: None,
+        retryable: false,
+    })?;
+    let Some(source) = config.find_source_mut(name) else {
+        return Err(CliError {
+            code: 13,
+            kind: CliErrorKind::NotFound.kind_str(),
+            message: format!("Source '{name}' not found"),
+            hint: Some("Run 'cass sources list' to see configured sources".into()),
+            retryable: false,
+        });
+    };
+    if !source.is_remote() {
+        return Err(CliError {
+            code: 10,
+            kind: CliErrorKind::Config.kind_str(),
+            message: format!(
+                "Source '{}' is local; sync_schedule applies only to remote (ssh) sources",
+                source.name
+            ),
+            hint: Some("Local sources are indexed in place by `cass index`".into()),
+            retryable: false,
+        });
+    }
+    let previous = source.sync_schedule;
+    let stored_name = source.name.clone();
+    let changed = previous != schedule;
+    if changed {
+        source.sync_schedule = schedule;
+        config.save().map_err(|e| CliError {
+            code: 11,
+            kind: CliErrorKind::Config.kind_str(),
+            message: format!("Failed to save config: {e}"),
+            hint: Some("Check file permissions on config directory".into()),
+            retryable: false,
+        })?;
+    }
+    let config_path = SourcesConfig::config_path()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "unknown".into());
+
+    if let Some(fmt) = structured_format {
+        let output = serde_json::json!({
+            "status": if changed { "updated" } else { "unchanged" },
+            "source": stored_name,
+            "sync_schedule": schedule.to_string(),
+            "previous_sync_schedule": previous.to_string(),
+            "config_path": config_path,
+        });
+        return output_structured_value(output, fmt);
+    }
+
+    if changed {
+        println!("Source '{stored_name}': sync_schedule {previous} -> {schedule}");
+    } else {
+        println!("Source '{stored_name}': sync_schedule is already {schedule}");
+    }
+    if matches!(schedule, SyncSchedule::Manual) {
+        println!("  Only an explicit `cass sources sync` fetches it.");
+    } else {
+        println!("  Jobs from `cass schedule install` sync it when due.");
+    }
+    println!("  Config: {config_path}");
     Ok(())
 }
 
@@ -118591,8 +127256,7 @@ fn test_ssh_connectivity(host: &str) -> CliResult<()> {
     let mut ssh_args = crate::sources::strict_ssh_cli_tokens(5);
     ssh_args.push("--".to_string());
     ssh_args.push(host.to_string());
-    ssh_args.push("echo".to_string());
-    ssh_args.push("ok".to_string());
+    ssh_args.push(crate::sources::SSH_CONNECTIVITY_PROBE_COMMAND.to_string());
 
     let output = std::process::Command::new("ssh")
         .args(&ssh_args)
@@ -118628,7 +127292,12 @@ fn test_ssh_connectivity(host: &str) -> CliResult<()> {
 }
 
 /// Remove a configured source (P5.7)
-fn run_sources_remove(name: &str, purge: bool, skip_confirm: bool) -> CliResult<()> {
+fn run_sources_remove(
+    name: &str,
+    purge: bool,
+    skip_confirm: bool,
+    data_dir: &Path,
+) -> CliResult<()> {
     use crate::sources::SyncStatus;
     use crate::sources::config::SourcesConfig;
     use colored::Colorize;
@@ -118685,6 +127354,24 @@ fn run_sources_remove(name: &str, purge: bool, skip_confirm: bool) -> CliResult<
         }
     }
 
+    // A later remove/re-add must not reuse this source's completion receipt,
+    // including when its mirror remains on disk. Invalidate before mutation.
+    let mut index_journal = crate::sources::sync::SyncIndexJournal::acquire(data_dir)
+        .map_err(sources_sync_journal_error)?;
+    index_journal
+        .invalidate_sources([stored_source_name.as_str()])
+        .map_err(sources_sync_journal_error)?;
+
+    // Re-read after admission; the confirmation prompt may have outlived
+    // another source configuration update.
+    config = SourcesConfig::load().map_err(|e| CliError {
+        code: 9,
+        kind: CliErrorKind::Config.kind_str(),
+        message: format!("Failed to reload sources config: {e}"),
+        hint: None,
+        retryable: false,
+    })?;
+
     // Remove from config
     config.remove_source(&stored_source_name);
     config.save().map_err(|e| CliError {
@@ -118697,11 +127384,10 @@ fn run_sources_remove(name: &str, purge: bool, skip_confirm: bool) -> CliResult<
 
     println!("Removed '{}' from configuration.", stored_source_name);
 
-    let data_dir = default_data_dir();
-    match SyncStatus::load(&data_dir) {
+    match SyncStatus::load(data_dir) {
         Ok(mut sync_status) => {
             if sync_status.retain_sources(config.sources.iter().map(|source| source.name.as_str()))
-                && let Err(error) = sync_status.save(&data_dir)
+                && let Err(error) = sync_status.save(data_dir)
             {
                 eprintln!(
                     "{} Failed to save pruned sync status: {}",
@@ -118771,6 +127457,53 @@ struct SourcesDoctorOutput<'a> {
     health: &'a crate::source_doctor_health::SourceDoctorReport,
     diagnostics: &'a [SourceDiagnostics],
     budget: &'a crate::robot_budget_envelope::BudgetBlock,
+    /// Problems in `sources.toml` itself that no per-host probe can see.
+    config_validation: &'a crate::sources::config_validation::SourceConfigValidation,
+}
+
+/// Bead uojcg.8.5: validate the parsed source configuration against this
+/// host. The validator is pure; this gathers its environment signals: the
+/// sync transports on PATH, an interrupted `sources setup` (its checkpoint is
+/// removed on completion) and `.sources.toml.tmp.*` files an interrupted
+/// config write left beside the config. `disabled_agents` names are not
+/// checked: they accept aliases (`claude_code`) that raw connector names would
+/// misreport as unknown.
+fn sources_doctor_config_validation(
+    config: &crate::sources::config::SourcesConfig,
+) -> crate::sources::config_validation::SourceConfigValidation {
+    use crate::sources::config_validation::{ConfigValidationContext, validate_sources_config};
+    let on_path = |tool: &str| {
+        let file = if cfg!(target_os = "windows") {
+            format!("{tool}.exe")
+        } else {
+            tool.to_string()
+        };
+        std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&file).is_file()))
+    };
+    let orphaned_temp_files = crate::sources::config::SourcesConfig::config_path()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".sources.toml.tmp")
+                })
+                .count()
+        });
+    let ctx = ConfigValidationContext {
+        rsync_available: on_path("rsync"),
+        scp_available: on_path("scp"),
+        setup_in_progress: matches!(crate::sources::SetupState::load(), Ok(Some(_))),
+        orphaned_temp_files,
+        known_agents: Vec::new(),
+    };
+    validate_sources_config(config, &ctx)
 }
 
 const SOURCE_DOCTOR_FIXTURE_MAX_BYTES: usize = 16 * 1024;
@@ -119059,6 +127792,8 @@ fn run_sources_doctor(
     output_format: Option<RobotFormat>,
     total_budget_override_ms: Option<u64>,
     per_host_budget_override_ms: Option<u64>,
+    db_path: &Path,
+    data_dir: &Path,
 ) -> CliResult<()> {
     use crate::sources::config::{SourcesConfig, source_names_equal, source_path_entry_error};
     use colored::Colorize;
@@ -119103,6 +127838,8 @@ fn run_sources_doctor(
         }
         return Ok(());
     }
+
+    let config_validation = sources_doctor_config_validation(&config);
 
     // Filter sources if specified
     let sources_to_check: Vec<_> = config
@@ -119187,7 +127924,7 @@ fn run_sources_doctor(
         }
 
         // Check 4: Local storage writable
-        let storage_check = check_local_storage(&source.name);
+        let storage_check = check_local_storage(&source.name, data_dir);
         checks.push(storage_check);
 
         // Compute summary
@@ -119306,7 +128043,7 @@ fn run_sources_doctor(
                             });
                     }
                 }
-                let evidence = gather_source_sync_evidence(source, &checks);
+                let evidence = gather_source_sync_evidence(source, &checks, db_path, data_dir);
                 crate::source_doctor_health::apply_sync_evidence(&mut observation, &evidence);
             } else {
                 // Local source: the running binary is the current version.
@@ -119377,6 +128114,7 @@ fn run_sources_doctor(
             health: &health_report,
             diagnostics: &all_diagnostics,
             budget: &budget,
+            config_validation: &config_validation,
         };
         println!(
             "{}",
@@ -119448,6 +128186,22 @@ fn run_sources_doctor(
                 println!("Next bounded probe: {next}");
             }
         }
+        if !config_validation.issues.is_empty() {
+            use crate::sources::config_validation::ConfigIssueSeverity;
+            println!();
+            println!("{}", "Configuration".bold());
+            for issue in &config_validation.issues {
+                let icon = match issue.severity {
+                    ConfigIssueSeverity::Error => "✗".red(),
+                    ConfigIssueSeverity::Warning => "⚠".yellow(),
+                    ConfigIssueSeverity::Info => "ℹ".cyan(),
+                };
+                println!("  {icon} {}", issue.detail);
+                if let Some(command) = issue.safe_next_command.as_deref() {
+                    println!("    {}: {command}", "Next".cyan());
+                }
+            }
+        }
     }
 
     // Set exit code based on results
@@ -119455,6 +128209,7 @@ fn run_sources_doctor(
     if total_failed > 0
         || health_report.summary.unhealthy > 0
         || health_report.summary.unreached > 0
+        || config_validation.has_errors()
     {
         std::process::exit(1);
     }
@@ -119482,7 +128237,7 @@ fn check_ssh_connectivity(host: &str, timeout: Duration) -> DiagnosticCheck {
     let mut ssh_args = crate::sources::strict_ssh_cli_tokens(5);
     ssh_args.push("--".to_string());
     ssh_args.push(host.to_string());
-    ssh_args.push("true".to_string());
+    ssh_args.push(crate::sources::SSH_CONNECTIVITY_PROBE_COMMAND.to_string());
 
     let output = bounded_ssh_output(&ssh_args, timeout);
 
@@ -119698,8 +128453,7 @@ fn check_remote_path(host: &str, path: &str, timeout: Duration) -> DiagnosticChe
 }
 
 /// Conservatively assess local storage from metadata without mutating it.
-fn check_local_storage(source_name: &str) -> DiagnosticCheck {
-    let data_dir = default_data_dir();
+fn check_local_storage(source_name: &str, data_dir: &Path) -> DiagnosticCheck {
     let source_dir = data_dir.join("remotes").join(source_name);
     check_local_storage_path(&source_dir)
 }
@@ -119940,8 +128694,8 @@ fn platform_from_uname(uname_s: &str) -> crate::fleet_doctor_schema::Platform {
 }
 
 /// Archive DB last-modified time in epoch milliseconds, when the DB exists.
-fn archive_db_mtime_ms(data_dir: &std::path::Path) -> Option<i64> {
-    let modified = std::fs::metadata(data_dir.join("agent_search.db"))
+fn archive_db_mtime_ms(db_path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(db_path)
         .ok()?
         .modified()
         .ok()?;
@@ -119956,6 +128710,8 @@ fn archive_db_mtime_ms(data_dir: &std::path::Path) -> Option<i64> {
 fn gather_source_sync_evidence(
     source: &crate::sources::config::SourceDefinition,
     checks: &[DiagnosticCheck],
+    db_path: &Path,
+    data_dir: &Path,
 ) -> crate::source_doctor_health::SourceSyncEvidence {
     let remote_path_missing = checks
         .iter()
@@ -119964,13 +128720,12 @@ fn gather_source_sync_evidence(
         .iter()
         .any(|c| c.name.starts_with("Remote Path") && c.message.contains("exists but is empty"));
 
-    let data_dir = default_data_dir();
     let mirror_dir = data_dir.join("remotes").join(&source.name).join("mirror");
     let local_mirror_nonempty = std::fs::read_dir(&mirror_dir)
         .map(|mut entries| entries.any(|entry| entry.is_ok()))
         .unwrap_or(false);
 
-    let sync_status = crate::sources::SyncStatus::load(&data_dir).ok();
+    let sync_status = crate::sources::SyncStatus::load(data_dir).ok();
     let info = sync_status.as_ref().and_then(|s| s.get(&source.name));
     let has_sync_record = info.is_some();
     let last_sync_incomplete = info.is_some_and(|i| {
@@ -119981,7 +128736,7 @@ fn gather_source_sync_evidence(
     });
     let index_behind_sync = match (
         info.and_then(|i| i.last_sync),
-        archive_db_mtime_ms(&data_dir),
+        archive_db_mtime_ms(db_path),
     ) {
         (Some(sync_ms), Some(db_ms)) => sync_ms > db_ms,
         _ => false,
@@ -119997,29 +128752,193 @@ fn gather_source_sync_evidence(
     }
 }
 
+fn sources_sync_journal_error(error: std::io::Error) -> CliError {
+    let busy = error.kind() == std::io::ErrorKind::WouldBlock;
+    CliError {
+        code: if busy { 7 } else { 9 },
+        kind: if busy {
+            CliErrorKind::IndexBusy.kind_str()
+        } else {
+            CliErrorKind::Io.kind_str()
+        },
+        message: format!("Cannot acquire or persist source sync indexing state: {error}"),
+        hint: Some(if busy {
+            "Another source sync is transferring or indexing this data directory; retry after it finishes"
+                .into()
+        } else {
+            "Check data-directory permissions and sync_index_pending.json before retrying; preserve pending indexing work"
+                .into()
+        }),
+        retryable: true,
+    }
+}
+
+fn sources_sync_retry_pending<'a>(
+    pending_sources: &[String],
+    successful_sources: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    successful_sources
+        .into_iter()
+        .any(|source| pending_sources.iter().any(|pending| pending == source))
+}
+
 fn sources_sync_will_reindex(
     no_index: bool,
     dry_run: bool,
     total_files: u64,
     total_bytes: u64,
+    pending_index: bool,
 ) -> bool {
-    !no_index && !dry_run && (total_files > 0 || total_bytes > 0)
+    !no_index && !dry_run && (total_files > 0 || total_bytes > 0 || pending_index)
+}
+
+/// A successful command can still defer source or lexical work. Missing or
+/// unrecognized diagnostics cannot certify that durable sync debt is finished.
+fn sources_sync_indexing_complete(payload: Option<&serde_json::Value>) -> bool {
+    let Some(payload) = payload else {
+        return false;
+    };
+    let Some(stats) = payload.get("indexing_stats").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    payload.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+        && payload
+            .get("lexical_update_deferred")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && payload
+            .get("quarantined_conversations")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0)
+        && stats.get("scan_had_errors").and_then(serde_json::Value::as_bool) == Some(false)
+        && stats
+            .get("incomplete_remote_sources")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && stats
+            .get("lexical_update_deferred")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && stats
+            .get("quarantined_conversations")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0)
+        && stats
+            .get("deferred_active_sources")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0)
+        && stats
+            .get("connectors")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|connectors| {
+                connectors.iter().all(|connector| {
+                    connector.as_object().is_some_and(|connector| {
+                        connector.get("error").is_none_or(serde_json::Value::is_null)
+                    })
+                })
+            })
 }
 
 #[cfg(test)]
 mod sources_sync_reindex_tests {
-    use super::sources_sync_will_reindex;
+    use super::{
+        sources_sync_indexing_complete, sources_sync_retry_pending, sources_sync_will_reindex,
+    };
+    use serde_json::{Value, json};
 
     #[test]
-    fn transferred_files_or_payload_bytes_require_indexing_unless_disabled() {
-        for (files, bytes) in [(252, 73_703_557), (1, 0), (0, 16)] {
-            assert!(sources_sync_will_reindex(false, false, files, bytes));
-            assert!(!sources_sync_will_reindex(true, false, files, bytes));
-            assert!(!sources_sync_will_reindex(false, true, files, bytes));
-            assert!(!sources_sync_will_reindex(true, true, files, bytes));
+    fn transferred_files_or_retry_debt_require_indexing_unless_disabled() {
+        for (files, bytes, pending) in [
+            (252, 73_703_557, false),
+            (1, 0, false),
+            (0, 16, false),
+            (0, 0, true),
+        ] {
+            assert!(sources_sync_will_reindex(false, false, files, bytes, pending));
+            assert!(!sources_sync_will_reindex(true, false, files, bytes, pending));
+            assert!(!sources_sync_will_reindex(false, true, files, bytes, pending));
+            assert!(!sources_sync_will_reindex(true, true, files, bytes, pending));
         }
         for (no_index, dry_run) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert!(!sources_sync_will_reindex(no_index, dry_run, 0, 0));
+            assert!(!sources_sync_will_reindex(no_index, dry_run, 0, 0, false));
+        }
+    }
+
+    #[test]
+    fn failed_only_pending_sources_do_not_trigger_indexing() {
+        let pending = vec!["failed-host".to_string()];
+        assert!(!sources_sync_retry_pending(&pending, std::iter::empty()));
+        assert!(!sources_sync_retry_pending(&pending, ["healthy-host"]));
+        assert!(sources_sync_retry_pending(&pending, ["failed-host"]));
+        assert!(!sources_sync_will_reindex(
+            false,
+            false,
+            0,
+            0,
+            sources_sync_retry_pending(&pending, ["healthy-host"]),
+        ));
+        assert!(sources_sync_will_reindex(
+            false,
+            false,
+            1,
+            0,
+            sources_sync_retry_pending(&pending, std::iter::empty()),
+        ));
+    }
+
+    fn complete_index_result() -> Value {
+        json!({
+            "success": true,
+            "lexical_update_deferred": false,
+            "quarantined_conversations": 0,
+            "indexing_stats": {
+                "scan_had_errors": false,
+                "incomplete_remote_sources": false,
+                "lexical_update_deferred": false,
+                "quarantined_conversations": 0,
+                "deferred_active_sources": 0,
+                "connectors": [{"name": "claude_code"}],
+            },
+        })
+    }
+
+    #[test]
+    fn durable_debt_requires_explicit_complete_diagnostics() {
+        assert!(sources_sync_indexing_complete(Some(&complete_index_result())));
+        assert!(!sources_sync_indexing_complete(None));
+        assert!(!sources_sync_indexing_complete(Some(&json!({"success": true}))));
+
+        for (pointer, incomplete) in [
+            ("/success", json!(false)),
+            ("/lexical_update_deferred", json!(true)),
+            ("/quarantined_conversations", json!(1)),
+            ("/indexing_stats/scan_had_errors", json!(true)),
+            ("/indexing_stats/incomplete_remote_sources", json!(true)),
+            ("/indexing_stats/lexical_update_deferred", json!(true)),
+            ("/indexing_stats/quarantined_conversations", json!(1)),
+            ("/indexing_stats/deferred_active_sources", json!(1)),
+            ("/indexing_stats/connectors", json!([{"error": "scan failed"}])),
+            ("/indexing_stats/connectors", json!([null])),
+        ] {
+            let mut result = complete_index_result();
+            *result.pointer_mut(pointer).expect("diagnostic field") = incomplete;
+            assert!(!sources_sync_indexing_complete(Some(&result)), "{pointer}");
+
+            *result.pointer_mut(pointer).expect("diagnostic field") = Value::Null;
+            assert!(!sources_sync_indexing_complete(Some(&result)), "{pointer}");
+        }
+
+        for field in [
+            "scan_had_errors",
+            "incomplete_remote_sources",
+            "lexical_update_deferred",
+            "quarantined_conversations",
+            "deferred_active_sources",
+            "connectors",
+        ] {
+            let mut result = complete_index_result();
+            result["indexing_stats"].as_object_mut().unwrap().remove(field);
+            assert!(!sources_sync_indexing_complete(Some(&result)), "{field}");
         }
     }
 }
@@ -120031,11 +128950,26 @@ fn run_sources_sync(
     verbose: bool,
     dry_run: bool,
     output_format: Option<RobotFormat>,
+    db_path: &Path,
+    data_dir: &Path,
 ) -> CliResult<()> {
     use crate::sources::config::{SourcesConfig, source_names_equal, source_path_entry_error};
-    use crate::sources::sync::{SyncEngine, SyncReport, SyncStatus, current_unix_ms};
+    use crate::sources::sync::{
+        SyncEngine, SyncIndexJournal, SyncReport, SyncStatus, current_unix_ms,
+    };
     use colored::Colorize;
 
+    // One lease spans transport and index completion. The ordinary indexer
+    // never acquires this lease, so sync -> index-run is the only lock order.
+    // Dry runs do not create or change the journal or its lease file.
+    let mut index_journal = if dry_run {
+        None
+    } else {
+        Some(SyncIndexJournal::acquire(data_dir).map_err(sources_sync_journal_error)?)
+    };
+
+    // Load source selection only after admission; lifecycle changes use the
+    // same lease and must not leave this invocation with an older snapshot.
     let config = SourcesConfig::load().map_err(|e| CliError {
         code: 9,
         kind: CliErrorKind::Config.kind_str(),
@@ -120043,6 +128977,7 @@ fn run_sources_sync(
         hint: Some("Run 'cass sources add' to configure a source".into()),
         retryable: false,
     })?;
+    let ingest_contract = crate::indexer::remote_sync_index_contract_for_archive(db_path);
 
     // Filter to remote sources only
     let remote_sources: Vec<_> = config.remote_sources().collect();
@@ -120106,15 +129041,11 @@ fn run_sources_sync(
         return Ok(());
     }
 
-    // Use the same data dir as the rest of the app (DB, Tantivy index, remotes mirror).
-    // Override with `CASS_DATA_DIR` or command-specific `--data-dir` flags elsewhere.
-    let data_dir = default_data_dir();
-
     // Create sync engine
-    let engine = SyncEngine::new(&data_dir);
+    let engine = SyncEngine::new(data_dir);
 
     // Load existing sync status
-    let mut status = SyncStatus::load(&data_dir).unwrap_or_default();
+    let mut status = SyncStatus::load(data_dir).unwrap_or_default();
     let now_ms = current_unix_ms();
 
     let is_robot = output_format.is_some() || robot_format_from_env().is_some();
@@ -120132,6 +129063,7 @@ fn run_sources_sync(
     let mut attempted_sources = 0usize;
     let mut sources_with_failures = 0usize;
     let mut sources_fully_failed = 0usize;
+    let mut successful_sources = Vec::new();
 
     for source in &sources_to_sync {
         let sync_decision = status.decision_for_source_at(source, now_ms, true);
@@ -120204,7 +129136,15 @@ fn run_sources_sync(
             continue;
         }
 
-        // Perform actual sync
+        // Write ahead: even a process exit after transfer but before the
+        // indexer starts must leave a retry when the next rsync transfers zero.
+        let needs_index = if let Some(journal) = index_journal.as_mut() {
+            journal
+                .mark_pending(source, ingest_contract.as_deref())
+                .map_err(sources_sync_journal_error)?
+        } else {
+            false
+        };
         attempted_sources += 1;
         let report = match engine.sync_source(source) {
             Ok(r) => {
@@ -120271,6 +129211,21 @@ fn run_sources_sync(
 
         // Update status
         status.update(&source.name, &report);
+        if report.all_succeeded {
+            successful_sources.push(*source);
+            // Only a previously completed source can skip a no-change index.
+            // Earlier debt and legacy mirrors without a completion receipt
+            // still require indexing when this reports zero files and bytes.
+            if !needs_index
+                && report.total_files() == 0
+                && report.total_bytes() == 0
+                && let Some(journal) = index_journal.as_mut()
+            {
+                journal
+                    .clear_sources([*source], ingest_contract.as_deref())
+                    .map_err(sources_sync_journal_error)?;
+            }
+        }
 
         // Print results
         let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
@@ -120352,7 +129307,7 @@ fn run_sources_sync(
                 .iter()
                 .map(|source| source.name.as_str()),
         );
-        if let Err(e) = status.save(&data_dir) {
+        if let Err(e) = status.save(data_dir) {
             tracing::warn!("Failed to save sync status: {}", e);
         }
     }
@@ -120390,19 +129345,35 @@ fn run_sources_sync(
         );
     }
 
-    // Capture nested indexing so structured sync emits one final document,
-    // including failure, rather than a premature success plus a second JSON.
-    // Empty files count as changes too; payload bytes remain useful evidence if
-    // a client's file-count statistic is unavailable. Reuse this exact decision
-    // in the JSON summary so the advertised action matches the executed branch.
-    let will_reindex = sources_sync_will_reindex(no_index, dry_run, total_files, total_bytes);
+    // Capture completion diagnostics in every output mode. Transfer counts
+    // describe this invocation only; durable debt also covers earlier crashes,
+    // failed indexing and intentional --no-index transfers.
+    let pending_sources = index_journal.as_ref().map_or_else(Vec::new, |journal| {
+        journal.pending_sources(sources_to_sync.iter().map(|source| source.name.as_str()))
+    });
+    // Failed transport alone must not launch an unrelated index or replace
+    // its source error with an index-lock error. Positive partial transfers
+    // retain the existing indexing behavior; old debt retries after a source
+    // has successfully completed its transport.
+    let retry_pending = sources_sync_retry_pending(
+        &pending_sources,
+        successful_sources.iter().map(|source| source.name.as_str()),
+    );
+    let will_reindex = sources_sync_will_reindex(
+        no_index,
+        dry_run,
+        total_files,
+        total_bytes,
+        retry_pending,
+    );
     let mut indexing_result = None;
     let indexing = if will_reindex {
         if !is_robot {
             println!(
-                "{} {} new files...",
+                "{} synced sessions ({} transferred files, {} pending sources)...",
                 "Re-indexing".cyan().bold(),
-                total_files
+                total_files,
+                pending_sources.len()
             );
         }
 
@@ -120416,16 +129387,16 @@ fn run_sources_sync(
         };
 
         run_index_with_data(
-            None,           // db_override (uses data_dir default)
-            false,          // full
-            false,          // force_rebuild
-            false,          // watch
-            None,           // watch_once
-            30,             // watch_interval (default)
-            Some(data_dir), // data_dir
-            false,          // semantic
-            false,          // build_hnsw
-            None,           // embedder follows semantic policy
+            Some(db_path.to_path_buf()), // selected canonical archive
+            false,                       // full
+            false,                       // force_rebuild
+            false,                       // watch
+            None,                        // watch_once
+            30,                          // watch_interval (default)
+            Some(data_dir.to_path_buf()), // selected mirrors, assets and locks
+            false,                       // semantic
+            false,                       // build_hnsw
+            None,                        // embedder follows semantic policy
             progress,
             output_format,
             None,  // idempotency_key
@@ -120433,16 +129404,61 @@ fn run_sources_sync(
             false, // no_progress_events
             false, // robot_trace_ingest
             false, // background
-            is_robot.then_some(&mut indexing_result),
+            Some(&mut indexing_result),
             None,
         )
     } else {
         Ok(())
     };
 
+    if will_reindex
+        && indexing.is_ok()
+        && sources_sync_indexing_complete(indexing_result.as_ref())
+        && let Some(journal) = index_journal.as_mut()
+    {
+        // A complete scan cannot certify a failed transfer or policy/source
+        // changes made while it ran. Unknown contracts cannot grant reuse.
+        let current_contract = crate::indexer::remote_sync_index_contract_for_archive(db_path);
+        if current_contract == ingest_contract
+            && let Ok(current_config) = SourcesConfig::load()
+        {
+            let unchanged_sources = successful_sources.iter().copied().filter(|source| {
+                current_config.find_source(&source.name).is_some_and(|current| {
+                    serde_json::to_vec(source)
+                        .ok()
+                        .zip(serde_json::to_vec(current).ok())
+                        .is_some_and(|(before, after)| before == after)
+                })
+            });
+            journal
+                .clear_sources(unchanged_sources, ingest_contract.as_deref())
+                .map_err(sources_sync_journal_error)?;
+        }
+    }
+    let pending_sources = index_journal.as_ref().map_or_else(Vec::new, |journal| {
+        journal.pending_sources(sources_to_sync.iter().map(|source| source.name.as_str()))
+    });
+    let index_pending = will_reindex && indexing.is_ok() && !pending_sources.is_empty();
+    if !is_robot && will_reindex && indexing.is_ok() {
+        if index_pending {
+            eprintln!(
+                "Indexing is still pending for {}; a later 'cass sources sync' will retry even if no files transfer.",
+                pending_sources.join(", ")
+            );
+        } else {
+            eprintln!("Synced sessions indexed.");
+        }
+    }
+
     if let Some(format) = structured_format {
         let mut payload = serde_json::json!({
-            "status": if indexing.is_err() { "index_failed" } else { overall_status },
+            "status": if indexing.is_err() {
+                "index_failed"
+            } else if index_pending && overall_status == "complete" {
+                "index_pending"
+            } else {
+                overall_status
+            },
             "dry_run": dry_run,
             "sources": all_reports,
             "sources_attempted": attempted_sources,
@@ -120451,6 +129467,7 @@ fn run_sources_sync(
             "total_files": total_files,
             "total_bytes": total_bytes,
             "will_reindex": will_reindex,
+            "pending_index_sources": pending_sources,
         });
         if let Some(result) = indexing_result {
             payload["indexing"] = result;
@@ -120514,6 +129531,8 @@ fn run_sources_reingest(
     source_filter: Option<Vec<String>>,
     full: bool,
     output_format: Option<RobotFormat>,
+    db_path: &Path,
+    data_dir: &Path,
 ) -> CliResult<()> {
     use crate::sources::config::{SourcesConfig, source_names_equal};
     use colored::Colorize;
@@ -120595,13 +129614,12 @@ fn run_sources_reingest(
             remote_sources.clone()
         };
 
-    let data_dir = default_data_dir();
     // Surface the mirror roots that will actually be scanned so the operator
     // can confirm the mirror is present without opening a database before
     // the indexer acquires its writer lock. Compare source identities, not
     // platform-specific substrings of rendered filesystem paths.
     let selected_names: Vec<String> = selected.iter().map(|s| s.name.clone()).collect();
-    let roots: Vec<_> = crate::indexer::build_scan_roots(None, &data_dir)
+    let roots: Vec<_> = crate::indexer::build_scan_roots(None, data_dir)
         .into_iter()
         .filter(|root| {
             root.origin.kind.is_remote() && selected_names.contains(&root.origin.source_id)
@@ -120646,16 +129664,16 @@ fn run_sources_reingest(
 
     let mut indexing_result = None;
     let indexing = run_index_with_data(
-        None,                   // db_override (uses data_dir default)
-        full,                   // full rebuild if requested
-        false,                  // force_rebuild
-        false,                  // watch
-        None,                   // watch_once
-        30,                     // watch_interval (default)
-        Some(data_dir.clone()), // data_dir (existing mirror root is discovered here)
-        false,                  // semantic
-        false,                  // build_hnsw
-        None,                   // embedder follows semantic policy
+        Some(db_path.to_path_buf()),  // selected canonical archive
+        full,                        // full rebuild if requested
+        false,                       // force_rebuild
+        false,                       // watch
+        None,                        // watch_once
+        30,                          // watch_interval (default)
+        Some(data_dir.to_path_buf()), // selected existing mirror roots
+        false,                       // semantic
+        false,                       // build_hnsw
+        None,                        // embedder follows semantic policy
         progress,
         output_format,
         None,  // idempotency_key
@@ -120881,8 +129899,20 @@ fn run_sources_discover(
 }
 
 /// Run the interactive sources setup wizard
-fn run_sources_setup(opts: sources::setup::SetupOptions) -> CliResult<()> {
+fn run_sources_setup(
+    opts: sources::setup::SetupOptions,
+    db_path: &Path,
+    data_dir: &Path,
+) -> CliResult<()> {
     use sources::setup::{SetupError, run_setup};
+
+    // Keep the selected DB explicit even when its name is agent_search.db:
+    // a retry may inherit a CASS_DB_PATH that the original --db overrode.
+    let sync_command = format!(
+        "cass --db {} sources sync --data-dir {}",
+        shell_quote_arg(&db_path.display().to_string()),
+        shell_quote_arg(&data_dir.display().to_string()),
+    );
 
     match run_setup(&opts) {
         Ok(result) => {
@@ -120902,7 +129932,7 @@ fn run_sources_setup(opts: sources::setup::SetupOptions) -> CliResult<()> {
                         "sync": if result.sync_pending {
                             serde_json::json!({
                                 "status": "pending",
-                                "command": "cass sources sync --json",
+                                "command": format!("{sync_command} --json"),
                             })
                         } else {
                             serde_json::json!({ "status": "skipped" })
@@ -120915,15 +129945,23 @@ fn run_sources_setup(opts: sources::setup::SetupOptions) -> CliResult<()> {
                 // WS-G.1: setup used to print "Phase 7: Syncing" and mark the
                 // sync complete without running it. Run it, and record it
                 // only once it has actually happened.
-                run_sources_sync(None, false, opts.verbose, false, None).map_err(|err| {
+                run_sources_sync(
+                    None,
+                    false,
+                    opts.verbose,
+                    false,
+                    None,
+                    db_path,
+                    data_dir,
+                )
+                .map_err(|err| {
                     CliError {
                         code: err.code,
                         kind: err.kind,
                         message: format!("Setup finished, but the final sync failed: {}", err.message),
-                        hint: Some(
-                            "Setup state is saved; re-run 'cass sources sync' (or 'cass sources setup --resume') once the remotes are reachable"
-                                .into(),
-                        ),
+                        hint: Some(format!(
+                            "Setup state is saved; retry `{sync_command}` once the remotes are reachable, or repeat setup with the same archive flags and --resume"
+                        )),
                         retryable: true,
                     }
                 })?;
@@ -120992,6 +130030,8 @@ fn run_models_command(cmd: ModelsCommand, cli: &Cli) -> CliResult<()> {
             mirror,
             from_file,
             yes,
+            dry_run,
+            json,
             data_dir,
         } => run_models_install(
             &model,
@@ -120999,6 +130039,8 @@ fn run_models_command(cmd: ModelsCommand, cli: &Cli) -> CliResult<()> {
             from_file.as_deref(),
             yes,
             data_dir,
+            dry_run,
+            resolve_subcommand_structured_format(cli, json),
         ),
         ModelsCommand::Verify {
             model,
@@ -121041,7 +130083,14 @@ fn run_models_command(cmd: ModelsCommand, cli: &Cli) -> CliResult<()> {
             json,
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
-            run_models_build_hnsw(tier.as_deref(), check, force, data_dir, structured_format)
+            run_models_build_hnsw(
+                tier.as_deref(),
+                check,
+                force,
+                data_dir,
+                cli.db.clone(),
+                structured_format,
+            )
         }
         ModelsCommand::Remove {
             model,
@@ -121787,8 +130836,16 @@ fn run_models_status(output_format: Option<RobotFormat>) -> CliResult<()> {
     let policy = SemanticPolicy::resolve(&CliSemanticOverrides::default());
     let acquisition_policy = ModelAcquisitionPolicy::from_semantic_policy(&policy);
 
+    let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
+        if matches!(fmt, RobotFormat::Sessions) {
+            RobotFormat::Compact
+        } else {
+            fmt
+        }
+    });
+
     // Hardened model-acquisition contract (bead 0qxwg): cheap host loadability
-    // (never loads ONNX — safe on any host) folded with the on-disk policy
+    // (never initializes a model runtime) folded with the on-disk policy
     // inputs the filesystem-only probe needs. The same inputs drive every
     // model's `model_acquisition` block so the report cannot drift per model.
     let acq_runtime = crate::search::model_acquisition::RuntimeLoadability::probe_cheap_host();
@@ -121815,7 +130872,8 @@ fn run_models_status(output_format: Option<RobotFormat>) -> CliResult<()> {
         files: Vec<serde_json::Value>,
         /// Hardened model-acquisition projection (state, runtime, source,
         /// cost_class, skipped_network_reason, next_command, fingerprint, …).
-        acquisition: serde_json::Value,
+        /// Built only for structured output; human output uses the cache report.
+        acquisition: Option<serde_json::Value>,
     }
 
     let known: &[&str] = &["minilm", "multilingual-minilm"];
@@ -121857,13 +130915,15 @@ fn run_models_status(output_format: Option<RobotFormat>) -> CliResult<()> {
                 "size_match": exists && size == mfile.size,
             }));
         }
-        let acquisition = crate::search::model_acquisition::live_acquisition_block(
-            &model_dir,
-            &manifest,
-            acq_runtime,
-            acq_policy_inputs,
-            name,
-        );
+        let acquisition = structured_format.is_some().then(|| {
+            crate::search::model_acquisition::live_acquisition_block(
+                &model_dir,
+                &manifest,
+                acq_runtime,
+                acq_policy_inputs,
+                name,
+            )
+        });
         statuses.push(ModelStatus {
             registry_name: name,
             manifest,
@@ -121876,18 +130936,10 @@ fn run_models_status(output_format: Option<RobotFormat>) -> CliResult<()> {
         });
     }
 
-    let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
-        if matches!(fmt, RobotFormat::Sessions) {
-            RobotFormat::Compact
-        } else {
-            fmt
-        }
-    });
-
     let active_status =
         active_registry_name.and_then(|name| statuses.iter().find(|s| s.registry_name == name));
 
-    if let Some(_fmt) = structured_format {
+    if let Some(fmt) = structured_format {
         let models_json: Vec<serde_json::Value> = statuses
             .iter()
             .map(|s| {
@@ -121899,7 +130951,7 @@ fn run_models_status(output_format: Option<RobotFormat>) -> CliResult<()> {
                     "installed": s.cache_report.is_usable(),
                     "state": s.cache_report.state_code(),
                     "state_detail": s.cache_report.state.summary(),
-                    "next_step": s.cache_report.state.next_step(),
+                    "next_step": s.cache_report.state.next_step(s.registry_name),
                     "revision": s.manifest.revision,
                     "license": s.manifest.license,
                     "total_size_bytes": s.total_size,
@@ -121928,7 +130980,7 @@ fn run_models_status(output_format: Option<RobotFormat>) -> CliResult<()> {
                 "installed": s.cache_report.is_usable(),
                 "state": s.cache_report.state_code(),
                 "state_detail": s.cache_report.state.summary(),
-                "next_step": s.cache_report.state.next_step(),
+                "next_step": s.cache_report.state.next_step(s.registry_name),
                 "revision": s.manifest.revision,
                 "license": s.manifest.license,
                 "total_size_bytes": s.total_size,
@@ -121954,10 +131006,7 @@ fn run_models_status(output_format: Option<RobotFormat>) -> CliResult<()> {
                 obj.insert(k.clone(), v.clone());
             }
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&output).unwrap_or_default()
-        );
+        output_structured_value(output, fmt)?;
     } else {
         use colored::Colorize;
 
@@ -122035,7 +131084,7 @@ fn run_models_status(output_format: Option<RobotFormat>) -> CliResult<()> {
                 "{} ok / {} partial / {} missing",
                 installed, partial, missing
             );
-            if let Some(next_step) = s.cache_report.state.next_step() {
+            if let Some(next_step) = s.cache_report.state.next_step(s.registry_name) {
                 println!("  Next:     {}", next_step);
             }
             println!();
@@ -122178,9 +131227,11 @@ fn run_models_install(
     from_file: Option<&Path>,
     skip_confirm: bool,
     data_dir_override: Option<PathBuf>,
+    dry_run: bool,
+    output_format: Option<RobotFormat>,
 ) -> CliResult<()> {
     use crate::search::model_download::{
-        ModelDownloader, check_model_installed, normalize_mirror_base_url,
+        ModelAcquisitionPolicy, ModelDownloader, classify_model_cache, normalize_mirror_base_url,
     };
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
@@ -122220,9 +131271,65 @@ fn run_models_install(
             retryable: false,
         })?;
 
+    if dry_run {
+        use crate::search::model_acquisition::{
+            OnDiskPolicyInputs, RuntimeLoadability, installation_preview,
+        };
+        use crate::search::policy::{CliSemanticOverrides, SemanticPolicy};
+
+        // Resolve and inspect only. The installer, acquisition lease, staging,
+        // parent-directory creation and confirmation prompt are all below.
+        let policy = SemanticPolicy::resolve(&CliSemanticOverrides::default());
+        let acquisition_policy = ModelAcquisitionPolicy::from_semantic_policy(&policy);
+        let plan = installation_preview(
+            &model_dir,
+            &manifest,
+            RuntimeLoadability::probe_cheap_host(),
+            OnDiskPolicyInputs {
+                policy_enabled: acquisition_policy.downloads_enabled,
+                offline: acquisition_policy.offline,
+                budget_max_bytes: acquisition_policy.max_model_bytes,
+            },
+            registry_name,
+            from_file,
+            mirror_base_url.is_some(),
+        );
+        if let Some(format) = output_format {
+            output_structured_value(plan, format)?;
+        } else {
+            println!("{}", "Model installation preview".bold());
+            println!("  Model: {} ({})", manifest.id, manifest.revision);
+            println!(
+                "  Source: {}",
+                plan["source_kind"].as_str().unwrap_or("unknown")
+            );
+            let action = match plan["action"].as_str() {
+                Some("reuse_verified_cache") => {
+                    "Reuse verified installed files; no download needed."
+                }
+                Some("install_from_file") => "Install files from the local source.",
+                _ => "Download and install model files.",
+            };
+            println!("  Action: {action}");
+            if let Some(source_path) = from_file {
+                println!("  Local source: {}", source_path.display());
+            }
+            println!("  Destination: {}", model_dir.display());
+            for file in &manifest.files {
+                println!(
+                    "  {}: {} bytes, expected SHA256 {}",
+                    file.local_name(),
+                    file.size,
+                    file.sha256,
+                );
+            }
+        }
+        return Ok(());
+    }
+
     // Install from local directory (for air-gapped environments)
     if let Some(source_path) = from_file {
-        use crate::search::model_download::compute_sha256;
+        use crate::search::model_download::DownloadError;
 
         if !source_path.is_dir() {
             return Err(CliError {
@@ -122245,7 +131352,9 @@ fn run_models_install(
             source_path.display()
         );
 
-        // Verify all required files exist and match checksums
+        // Preserve the actionable missing-file envelope before staging. The
+        // shared installer verifies the bytes it actually copies, rather than
+        // trusting a checksum computed before the source could change.
         for mfile in &manifest.files {
             let local_name = mfile.local_name();
             let src = source_path.join(local_name);
@@ -122270,74 +131379,43 @@ fn run_models_install(
                     retryable: false,
                 });
             }
+        }
 
-            // Verify SHA256
-            println!("  Verifying {}...", local_name);
-            let actual_hash = compute_sha256(&src).map_err(|e| CliError {
-                code: 22,
-                kind: CliErrorKind::Io.kind_str(),
-                message: format!("Failed to hash {}: {}", local_name, e),
-                hint: None,
-                retryable: false,
-            })?;
-            if actual_hash != mfile.sha256 {
-                return Err(CliError {
+        let downloader = ModelDownloader::new(model_dir.clone());
+        downloader
+            .install_from_directory(&manifest, source_path, None)
+            .map_err(|error| match error {
+                DownloadError::VerificationFailed {
+                    file,
+                    expected,
+                    actual,
+                } => CliError {
                     code: 21,
                     kind: CliErrorKind::Model.kind_str(),
                     message: format!(
                         "SHA256 mismatch for '{}': expected {}, got {}",
-                        local_name, mfile.sha256, actual_hash
+                        file, expected, actual
                     ),
                     hint: Some(
-                        "The file may be corrupted or from a different model version".into(),
+                        "The copied file may be corrupted or from a different model version; the previous installation was preserved".into(),
                     ),
                     retryable: false,
-                });
-            }
-        }
-
-        // All verified -- copy to model directory
-        std::fs::create_dir_all(&model_dir).map_err(|e| CliError {
-            code: 22,
-            kind: CliErrorKind::Io.kind_str(),
-            message: format!("Failed to create model directory: {}", e),
-            hint: None,
-            retryable: false,
-        })?;
-
-        for mfile in &manifest.files {
-            let local_name = mfile.local_name();
-            let src = source_path.join(local_name);
-            let dst = model_dir.join(local_name);
-            std::fs::copy(&src, &dst).map_err(|e| CliError {
-                code: 22,
-                kind: CliErrorKind::Io.kind_str(),
-                message: format!("Failed to copy {}: {}", local_name, e),
-                hint: None,
-                retryable: false,
+                },
+                DownloadError::InstallInProgress { .. } => CliError {
+                    code: 21,
+                    kind: CliErrorKind::Model.kind_str(),
+                    message: error.to_string(),
+                    hint: Some("Retry after the other model installation finishes".into()),
+                    retryable: true,
+                },
+                error => CliError {
+                    code: 22,
+                    kind: CliErrorKind::Io.kind_str(),
+                    message: format!("Failed to stage and install local model: {error}"),
+                    hint: Some("Check the local bundle and available disk space, then retry".into()),
+                    retryable: false,
+                },
             })?;
-        }
-
-        // Write verified marker. The hardened marker records the install
-        // source provenance (`from-file`), the local source path, and the
-        // model fingerprint so an air-gapped install is auditable and
-        // distinguishable from a network download (bead
-        // cass-fleet-resilience-20260608-uojcg.5.5). Byte-compatible with the
-        // legacy reader: `revision=` stays first and unknown lines are ignored.
-        let marker_path = model_dir.join(crate::search::model_acquisition::VERIFIED_MARKER_NAME);
-        let content = crate::search::model_acquisition::VerifiedMarker::for_from_file(
-            &manifest,
-            source_path,
-            chrono::Utc::now().to_rfc3339(),
-        )
-        .render();
-        std::fs::write(&marker_path, content).map_err(|e| CliError {
-            code: 22,
-            kind: CliErrorKind::Io.kind_str(),
-            message: format!("Failed to write verified marker: {}", e),
-            hint: None,
-            retryable: false,
-        })?;
 
         println!();
         println!(
@@ -122345,14 +131423,16 @@ fn run_models_install(
             "✓".green()
         );
         println!("  Location: {}", model_dir.display());
+        println!(
+            "Model files are verified. Semantic search also requires a working embedder and a completed backfill."
+        );
         return Ok(());
     }
 
-    // Check current state — pass the resolved manifest so the
-    // file-presence check matches the model the user asked to install
-    // (bead coding_agent_session_search-odbnh).
-    let state = check_model_installed(&model_dir, &manifest);
-    if state.is_ready() {
+    // Presence alone cannot make a corrupt or revision-incompatible cache a
+    // successful install. Verify the selected manifest before skipping work.
+    let state = classify_model_cache(&model_dir, &manifest, &ModelAcquisitionPolicy::default());
+    if state.is_usable() {
         println!(
             "{} Model files are already installed and verified.",
             "✓".green()
@@ -122512,7 +131592,8 @@ fn run_models_verify(
     output_format: Option<RobotFormat>,
 ) -> CliResult<()> {
     use crate::search::model_download::{
-        ModelAcquisitionPolicy, classify_model_cache, compute_sha256, model_file_path,
+        ModelAcquisitionPolicy, ModelCacheState, ModelDownloader, classify_model_cache,
+        compute_sha256, model_file_path,
     };
     use crate::search::policy::{CliSemanticOverrides, SemanticPolicy};
     use colored::Colorize;
@@ -122524,23 +131605,6 @@ fn run_models_verify(
     let acquisition_policy = ModelAcquisitionPolicy::from_semantic_policy(&policy);
     let cache_report = classify_model_cache(&model_dir, &manifest, &acquisition_policy);
 
-    // Hardened model-acquisition projection (bead 0qxwg): the same probe-based
-    // block `cass models status` emits, so verify and status agree. The probe
-    // is filesystem-only — `skipped_network_reason` proves verify never
-    // auto-downloads. `probe_cheap_host()` never loads ONNX, so it is safe even
-    // on a corrupt/incompatible cache.
-    let acquisition_block = crate::search::model_acquisition::live_acquisition_block(
-        &model_dir,
-        &manifest,
-        crate::search::model_acquisition::RuntimeLoadability::probe_cheap_host(),
-        crate::search::model_acquisition::OnDiskPolicyInputs {
-            policy_enabled: acquisition_policy.downloads_enabled,
-            offline: acquisition_policy.offline,
-            budget_max_bytes: acquisition_policy.max_model_bytes,
-        },
-        registry_name,
-    );
-
     let structured_format = output_format.or_else(robot_format_from_env).map(|fmt| {
         if matches!(fmt, RobotFormat::Sessions) {
             RobotFormat::Compact
@@ -122549,28 +131613,48 @@ fn run_models_verify(
         }
     });
 
-    if !model_dir.is_dir() {
-        if let Some(_fmt) = structured_format {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+    // Hardened model-acquisition projection (bead 0qxwg): the same probe-based
+    // block `cass models status` emits, so verify and status agree. The probe
+    // reports its filesystem-only decision; observing the whole command is
+    // required to establish whether other paths attempted networking.
+    // `probe_cheap_host()` never initializes a model runtime.
+    // Human output does not consume this full-hash projection. Its cache
+    // classifier and the per-file integrity verification below remain active.
+    let acquisition_block = structured_format.is_some().then(|| {
+        crate::search::model_acquisition::live_acquisition_block(
+            &model_dir,
+            &manifest,
+            crate::search::model_acquisition::RuntimeLoadability::probe_cheap_host(),
+            crate::search::model_acquisition::OnDiskPolicyInputs {
+                policy_enabled: acquisition_policy.downloads_enabled,
+                offline: acquisition_policy.offline,
+                budget_max_bytes: acquisition_policy.max_model_bytes,
+            },
+            registry_name,
+        )
+    });
+
+    if !model_dir.is_dir() && !repair {
+        if let Some(fmt) = structured_format {
+            output_structured_value(
+                serde_json::json!({
                     "status": cache_report.state_code(),
                     "state_detail": cache_report.state.summary(),
-                    "next_step": cache_report.state.next_step(),
+                    "next_step": cache_report.state.next_step(registry_name),
                     "lexical_fail_open": true,
                     "model_dir": model_dir.display().to_string(),
                     "all_valid": false,
                     "cache_lifecycle": &cache_report,
                     "model_acquisition": &acquisition_block,
                     "error": "model directory does not exist",
-                }))
-                .unwrap_or_default()
-            );
+                }),
+                fmt,
+            )?;
         } else {
             println!("{} {}", "✗".red(), cache_report.state.summary());
             println!("  Expected location: {}", model_dir.display());
             println!();
-            if let Some(next_step) = cache_report.state.next_step() {
+            if let Some(next_step) = cache_report.state.next_step(registry_name) {
                 println!("{}", next_step);
             }
         }
@@ -122640,22 +131724,49 @@ fn run_models_verify(
         }
     }
 
-    if let Some(_fmt) = structured_format {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
+    // Explicit repair must run in robot mode too. Use the same staged,
+    // verified downloader directly so installation progress cannot corrupt a
+    // JSON response, then report the post-repair state without another repair.
+    if repair
+        && (!all_valid
+            || matches!(
+                &cache_report.state,
+                ModelCacheState::IncompatibleVersion { .. }
+                    | ModelCacheState::QuarantinedCorrupt { .. }
+            ))
+    {
+        if !is_robot {
+            println!("Repairing by re-downloading model files...");
+        }
+        ModelDownloader::new(model_dir.clone())
+            .download(&manifest, None)
+            .map_err(|error| CliError {
+                code: 21,
+                kind: CliErrorKind::Model.kind_str(),
+                message: format!("Failed to repair model '{registry_name}': {error}"),
+                hint: Some(format!(
+                    "Retry with cass models install --model {registry_name}; lexical search remains available"
+                )),
+                retryable: error.is_retryable(),
+            })?;
+        return run_models_verify(registry_name, false, data_dir_override, output_format);
+    }
+
+    if let Some(fmt) = structured_format {
+        output_structured_value(
+            serde_json::json!({
                 "model_dir": model_dir.display().to_string(),
                 "status": cache_report.state_code(),
                 "state_detail": cache_report.state.summary(),
-                "next_step": cache_report.state.next_step(),
+                "next_step": cache_report.state.next_step(registry_name),
                 "lexical_fail_open": true,
                 "all_valid": all_valid,
                 "cache_lifecycle": &cache_report,
                 "model_acquisition": &acquisition_block,
                 "files": results,
-            }))
-            .unwrap_or_default()
-        );
+            }),
+            fmt,
+        )?;
     } else {
         println!();
         if all_valid {
@@ -122666,19 +131777,11 @@ fn run_models_verify(
                 "✗".red(),
                 files_to_repair.len()
             );
-            if repair {
-                println!();
-                println!("Repairing by re-downloading model files...");
-                println!();
-                // Actually perform the repair by re-running install
-                return run_models_install(registry_name, None, None, true, data_dir_override);
-            } else {
-                println!();
-                println!("To repair corrupted files, run:");
-                println!("  cass models verify --model {registry_name} --repair");
-                println!("Or reinstall:");
-                println!("  cass models install --model {registry_name} -y");
-            }
+            println!();
+            println!("To repair corrupted files, run:");
+            println!("  cass models verify --model {registry_name} --repair");
+            println!("Or reinstall:");
+            println!("  cass models install --model {registry_name} -y");
         }
     }
 
@@ -122698,41 +131801,46 @@ fn run_models_build_hnsw(
     check: bool,
     force: bool,
     data_dir_override: Option<PathBuf>,
+    db_override: Option<PathBuf>,
     output_format: Option<RobotFormat>,
 ) -> CliResult<()> {
     use crate::search::ann_index::{
-        HnswAcceleratorState, hnsw_index_path, inspect_hnsw_accelerator, maintain_hnsw_accelerator,
+        HnswAcceleratorState, hnsw_maintenance_path, inspect_hnsw_accelerator,
+        maintain_hnsw_accelerator,
     };
     use crate::search::semantic_manifest::{HnswRecord, SemanticManifest, TierKind};
     use crate::search::vector_index::VectorIndex as FsVectorIndex;
     use colored::Colorize;
 
-    let data_dir = data_dir_override.unwrap_or_else(default_data_dir);
+    let data_dir = resolve_data_dir(&data_dir_override, db_override.as_ref());
+    let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
     // Keep the selected vector/manifest generation stable through native
     // admission and manifest publication. The lock does not open the archive;
     // --check remains a strictly read-only inspection.
     let _maintenance_guard = if check {
         None
     } else {
-        let db_path = data_dir.join("agent_search.db");
         Some(
-            crate::indexer::acquire_semantic_backfill_lock(&data_dir, &db_path).map_err(
-                |error| {
-                    let rendered = format!("{error:#}");
-                    if error_chain_indicates_active_cass_index(&rendered) {
-                        return active_index_run_details(&data_dir, &db_path)
-                            .map(|details| details.to_cli_error())
-                            .unwrap_or_else(|| index_storage_contention_cli_error(&rendered));
-                    }
-                    CliError {
-                        code: 5,
-                        kind: CliErrorKind::Storage.kind_str(),
-                        message: format!("Failed to acquire HNSW maintenance lock: {rendered}"),
-                        hint: Some("Check permissions under the cass data directory".into()),
-                        retryable: true,
-                    }
-                },
-            )?,
+            crate::indexer::acquire_search_asset_mutation_lock(
+                &data_dir,
+                &db_path,
+                crate::search::asset_state::SearchMaintenanceJobKind::SemanticRebuild,
+            )
+            .map_err(|error| {
+                let rendered = format!("{error:#}");
+                if error_chain_indicates_active_cass_index(&rendered) {
+                    return active_index_run_details(&data_dir, &db_path)
+                        .map(|details| details.to_cli_error())
+                        .unwrap_or_else(|| index_storage_contention_cli_error(&rendered));
+                }
+                CliError {
+                    code: 5,
+                    kind: CliErrorKind::Storage.kind_str(),
+                    message: format!("Failed to acquire HNSW maintenance lock: {rendered}"),
+                    hint: Some("Check permissions under the cass data directory".into()),
+                    retryable: true,
+                }
+            })?,
         )
     };
     let mut manifest = SemanticManifest::load(&data_dir)
@@ -122754,6 +131862,7 @@ fn run_models_build_hnsw(
             retryable: true,
         })?;
 
+    let expected_manifest = manifest.clone();
     let tier = match tier_raw {
         Some(raw) => parse_models_backfill_tier(raw)?,
         None if manifest
@@ -122831,12 +131940,16 @@ fn run_models_build_hnsw(
         });
     }
     let vector_count = fs_index.record_count();
-    let ann_path = hnsw_index_path(&data_dir, &record.embedder_id);
-    let relative_ann_path = ann_path
-        .strip_prefix(&data_dir)
-        .unwrap_or(ann_path.as_path())
-        .to_string_lossy()
-        .to_string();
+    let selected_ann = hnsw_maintenance_path(&data_dir, &db_path, &manifest, tier, &record)
+        .map_err(|error| CliError {
+            code: 5,
+            kind: CliErrorKind::Storage.kind_str(),
+            message: format!("Cannot select HNSW accelerator for maintenance: {error:#}"),
+            hint: Some("Correct the semantic manifest's accelerator path before retrying".into()),
+            retryable: false,
+        })?;
+    let ann_path = selected_ann.path;
+    let relative_ann_path = selected_ann.relative_path;
     let manifest_records_current = manifest.hnsw.as_ref().is_some_and(|hnsw| {
         hnsw.ready
             && hnsw.base_tier.as_str().cmp(tier.as_str()).is_eq()
@@ -122882,7 +131995,7 @@ fn run_models_build_hnsw(
             built_at_ms: chrono::Utc::now().timestamp_millis(),
             ready: true,
         });
-        manifest.save(&data_dir).map_err(|err| CliError {
+        manifest.save_if_unchanged(&data_dir, Some(&expected_manifest)).map_err(|err| CliError {
             code: 5,
             kind: CliErrorKind::Storage.kind_str(),
             message: format!(
@@ -122995,6 +132108,9 @@ fn resolve_semantic_index_embedder(raw: Option<&str>) -> String {
     {
         return "hash".to_string();
     }
+    if crate::search::embedder_registry::selects_external(Some(&policy.quality_tier_embedder)) {
+        return "external".to_string();
+    }
     let Some(policy_embedder) = crate::search::fastembed_embedder::FastEmbedder::canonical_name(
         &policy.quality_tier_embedder,
     ) else {
@@ -123041,14 +132157,33 @@ fn run_models_backfill(
             fmt
         }
     });
-    let mut shutdown = IndexShutdownSignals::new(true).map_err(|error| CliError {
+    let shutdown = IndexShutdownSignals::new(true).map_err(|error| CliError {
         code: 5,
         kind: CliErrorKind::SemanticBackfill.kind_str(),
         message: format!("Failed to install backfill shutdown signals: {error}"),
         hint: None,
         retryable: true,
     })?;
-    let mut retained = RetainedBackfillModel::default();
+    // The HTTP provider polls the same signal streams before/after each request.
+    // There is no detached listener or inference worker retaining the archive lock.
+    let shutdown = std::sync::Arc::new(std::sync::Mutex::new(shutdown));
+    let exit_code = || {
+        shutdown
+            .lock()
+            .map_or(Some(130), |mut signals| signals.poll_exit_code())
+    };
+    let cancelled: crate::search::external_embedder::CancelCheck = {
+        let shutdown = std::sync::Arc::clone(&shutdown);
+        std::sync::Arc::new(move || {
+            shutdown
+                .lock()
+                .map_or(true, |mut signals| signals.poll_exit_code().is_some())
+        })
+    };
+    let mut retained = RetainedBackfillModel {
+        cancelled: Some(cancelled),
+        ..RetainedBackfillModel::default()
+    };
     let mut attempted = 0u32;
     let mut completed = 0u32;
     let mut last_report = None;
@@ -123058,7 +132193,7 @@ fn run_models_backfill(
     loop {
         // A received signal stops at a durable batch boundary. Each completed
         // helper call has already dropped its archive, manifest and lock.
-        if let Some(code) = shutdown.poll_exit_code() {
+        if let Some(code) = exit_code() {
             failure = Some(CliError {
                 code,
                 kind: CliErrorKind::SemanticBackfill.kind_str(),
@@ -123087,25 +132222,46 @@ fn run_models_backfill(
                     previous.get("last_offset") != report.get("last_offset")
                         || previous.get("conversations_processed")
                             != report.get("conversations_processed")
+                        || previous.pointer("/titles/bootstrap_after")
+                            != report.pointer("/titles/bootstrap_after")
+                        || previous.pointer("/titles/journal_cursor")
+                            != report.pointer("/titles/journal_cursor")
+                        || previous.pointer("/titles/title_mutation_seq")
+                            != report.pointer("/titles/title_mutation_seq")
                 });
                 // Paused/disabled scheduler reports have no admitted batch.
                 if report.get("conversations_processed").is_some() {
                     completed += 1;
                     last_completed_batch = Some(report.clone());
                 }
-                let continue_backfill = report.get("checkpoint_saved")
+                let body_pending = report.get("checkpoint_saved")
                     == Some(&serde_json::Value::Bool(true))
                     && report.get("published") != Some(&serde_json::Value::Bool(true))
-                    && report.get("unchanged") != Some(&serde_json::Value::Bool(true))
-                    && made_progress;
+                    && report.get("unchanged") != Some(&serde_json::Value::Bool(true));
+                let titles_pending = report.pointer("/titles/complete")
+                    == Some(&serde_json::Value::Bool(false))
+                    && report.pointer("/titles/published") == Some(&serde_json::Value::Bool(true));
+                let continue_backfill = (body_pending || titles_pending) && made_progress;
                 last_report = Some(report);
                 // Still honor a signal delivered during the final batch.
-                if !continue_backfill && shutdown.poll_exit_code().is_none() {
+                if !continue_backfill && exit_code().is_none() {
                     break;
                 }
             }
-            Err(error) if last_report.is_none() => return Err(error),
             Err(error) => {
+                let error = match exit_code() {
+                    Some(code) => CliError {
+                        code,
+                        kind: CliErrorKind::SemanticBackfill.kind_str(),
+                        message: "Semantic backfill cancelled; unfinished HTTP batch was not checkpointed".into(),
+                        hint: Some("Rerun the command to resume from the last durable checkpoint".into()),
+                        retryable: true,
+                    },
+                    None => error,
+                };
+                if last_report.is_none() && !matches!(error.code, 130 | 143) {
+                    return Err(error);
+                }
                 failure = Some(error);
                 break;
             }
@@ -123168,6 +132324,14 @@ fn run_models_backfill(
                 }
             }
         }
+        if let Some(titles) = batch.get("titles") {
+            if let Some(indexed) = titles.get("indexed_titles") {
+                println!("  Indexed titles: {indexed}");
+            }
+            if let Some(complete) = titles.get("complete") {
+                println!("  Title coverage complete: {complete}");
+            }
+        }
         if let Some(next_step) = report.get("next_step").and_then(serde_json::Value::as_str) {
             println!("  {next_step}");
         }
@@ -123186,6 +132350,7 @@ fn run_models_backfill(
 struct RetainedBackfillModel {
     indexer: Option<crate::indexer::semantic::SemanticIndexer>,
     initializations: u32,
+    cancelled: Option<crate::search::external_embedder::CancelCheck>,
 }
 
 fn run_models_backfill_batch(
@@ -123237,7 +132402,30 @@ fn run_models_backfill_batch(
             TierKind::Fast => "hash".to_string(),
             TierKind::Quality => resolve_semantic_index_embedder(None),
         });
-    let embedder_valid = embedder_type == "hash"
+    let external = crate::search::embedder_registry::selects_external(Some(&embedder_type));
+    let title_config = title_search_config_from_env()?;
+    if title_config.enabled && external {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "Title indexing requires the same native or hash embedder as body search"
+                .into(),
+            hint: Some("Use a local embedder or disable CASS_SEMANTIC_TITLES".into()),
+            retryable: false,
+        });
+    }
+    if external && tier != TierKind::Quality {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "External embeddings require --tier quality; the fast tier remains local"
+                .into(),
+            hint: Some("Use --tier quality --embedder external".into()),
+            retryable: false,
+        });
+    }
+    let embedder_valid = external
+        || embedder_type == "hash"
         || crate::search::fastembed_embedder::FastEmbedder::canonical_name(&embedder_type)
             .is_some();
     if !embedder_valid {
@@ -123246,7 +132434,7 @@ fn run_models_backfill_batch(
             kind: CliErrorKind::Model.kind_str(),
             message: format!("Unknown embedder '{}'.", embedder_type),
             hint: Some(
-                "Use --embedder hash, --embedder minilm (alias fastembed), or --embedder multilingual-minilm"
+                "Use --embedder hash, --embedder minilm (alias fastembed), --embedder multilingual-minilm, or --tier quality --embedder external"
                     .into(),
             ),
             retryable: false,
@@ -123310,24 +132498,62 @@ fn run_models_backfill_batch(
             }
         })?;
 
+    // Direct --scheduled commands must preserve ownership too, not just workers
+    // launched by the nightly parent. Read strictly under the maintenance lock
+    // before provider preflight or a storage open can have side effects. Reuse
+    // the admitted snapshot below so a concurrent change cannot become a newly
+    // authorized checkpoint after preflight; the artifact lease revalidates it.
+    let scheduled_manifest = if scheduled
+        || matches!(
+            std::env::var(crate::indexer::semantic::SCHEDULE_PRESERVE_CHECKPOINT).as_deref(),
+            Ok("1")
+        ) {
+        Some(
+            crate::indexer::semantic::load_scheduled_checkpoint(
+                &data_dir,
+                tier,
+                &embedder_type,
+                retained.indexer.as_ref().map(|indexer| indexer.embedder_id()),
+            )
+            .map_err(|error| CliError {
+                code: 5,
+                kind: CliErrorKind::SemanticBackfill.kind_str(),
+                message: format!("Scheduled semantic checkpoint admission failed: {error:#}"),
+                hint: Some(
+                    "Resume the checkpoint's original tier/provider, or explicitly rebuild in the foreground; scheduled work never replaces a foreign checkpoint".into(),
+                ),
+                retryable: false,
+            })?,
+        )
+    } else {
+        None
+    };
+
     // Refuse unavailable models before opening the archive: even a current-
     // schema storage open can change its shared-memory sidecar. Keep model
     // admission inside the maintenance lock so index-busy retains precedence.
     let RetainedBackfillModel {
         indexer: retained_indexer,
         initializations: model_initializations,
+        cancelled,
     } = retained;
     let indexer = match retained_indexer {
         Some(indexer) => indexer,
         vacant => vacant.insert({
             let indexer =
-                SemanticIndexer::new(&embedder_type, Some(&data_dir)).map_err(|e| CliError {
+                SemanticIndexer::new_with_cancel(
+                    &embedder_type,
+                    Some(&data_dir),
+                    cancelled.clone().unwrap_or_else(|| std::sync::Arc::new(|| false)),
+                ).map_err(|e| CliError {
                     code: 20,
                     kind: CliErrorKind::Model.kind_str(),
                     message: format!(
                         "Failed to initialize semantic embedder '{embedder_type}': {e}"
                     ),
-                    hint: Some(if embedder_type == "fastembed" {
+                    hint: Some(if external {
+                        "Check CASS_EXTERNAL_EMBEDDINGS consent and CASS_EXTERNAL_EMBEDDING_* configuration; no local provider is substituted".into()
+                    } else if embedder_type == "fastembed" {
                         "Run 'cass models install -y' or retry with --embedder hash".into()
                     } else {
                         "Use --embedder hash or install the selected embedder model".into()
@@ -123356,7 +132582,31 @@ fn run_models_backfill_batch(
         hint: Some("Run 'cass health --json' to inspect the archive database".into()),
         retryable: true,
     })?;
-    let mut manifest = SemanticManifest::load_or_default(&data_dir).map_err(|e| CliError {
+    let title_scope_ready = if title_config.enabled {
+        let setup = if scheduled_manifest.is_some() {
+            crate::indexer::semantic::title_scope_index_ready(&storage)
+        } else {
+            crate::indexer::semantic::prepare_title_scope_index(&storage).map(|_| true)
+        };
+        setup.map_err(|error| CliError {
+            code: 5,
+            kind: CliErrorKind::SemanticBackfill.kind_str(),
+            message: format!("Title indexing setup failed: {error:#}"),
+            hint: Some("Run explicit semantic indexing with CASS_SEMANTIC_TITLES=1".into()),
+            retryable: true,
+        })?
+    } else {
+        false
+    };
+    // A corrupt external ledger is not permission to discard durable progress.
+    let mut manifest = if let Some(manifest) = scheduled_manifest {
+        Ok(manifest)
+    } else if external {
+        SemanticManifest::load(&data_dir).map(Option::unwrap_or_default)
+    } else {
+        SemanticManifest::load_or_default(&data_dir)
+    }
+    .map_err(|e| CliError {
         code: 5,
         kind: CliErrorKind::SemanticManifest.kind_str(),
         message: format!("Failed to load semantic manifest: {e}"),
@@ -123367,7 +132617,11 @@ fn run_models_backfill_batch(
         crate::search::fastembed_embedder::FastEmbedder::canonical_name(&embedder_type)
             .and_then(ModelManifest::for_embedder)
             .unwrap_or_else(ModelManifest::minilm_v2);
-    let model_revision = if embedder_type == "hash" {
+    let model_revision = if external {
+        // Bound to this retained provider's endpoint/model/dimension/revision,
+        // never the local MiniLM manifest or a later environment reread.
+        indexer.embedder_id().to_owned()
+    } else if embedder_type == "hash" {
         "hash".to_string()
     } else {
         model_manifest.revision.clone()
@@ -123457,6 +132711,8 @@ fn run_models_backfill_batch(
         })?;
 
     if outcome.published && identity_rebuild_generation.is_some() {
+        let certificate = manifest.coverage.get(indexer.embedder_id()).cloned();
+        let expected_manifest = manifest.clone();
         let published_artifact = match outcome.tier {
             TierKind::Fast => manifest.fast_tier.as_mut(),
             TierKind::Quality => manifest.quality_tier.as_mut(),
@@ -123470,7 +132726,16 @@ fn run_models_backfill_batch(
             ),
             retryable: true,
         })?;
-        if published_artifact.db_fingerprint != backfill_db_fingerprint {
+        let expected_fingerprint = certificate
+            .as_ref()
+            .map_or(backfill_db_fingerprint.as_str(), |proof| {
+                proof.db_fingerprint.as_str()
+            });
+        if published_artifact.db_fingerprint != expected_fingerprint
+            || certificate
+                .as_ref()
+                .is_some_and(|proof| !proof.matches_artifact(published_artifact))
+        {
             return Err(CliError {
                 code: 5,
                 kind: CliErrorKind::SemanticManifest.kind_str(),
@@ -123482,17 +132747,22 @@ fn run_models_backfill_batch(
                 retryable: true,
             });
         }
-        published_artifact.db_fingerprint = canonical_db_fingerprint.clone();
-        manifest.refresh_backlog(outcome.total_conversations, &canonical_db_fingerprint);
-        manifest.save(&data_dir).map_err(|e| CliError {
-            code: 5,
-            kind: CliErrorKind::SemanticManifest.kind_str(),
-            message: format!("Failed to finalize semantic identity manifest: {e}"),
-            hint: Some(
-                "Retry the semantic backfill; stale semantic serving remains fail-closed".into(),
-            ),
-            retryable: true,
-        })?;
+        if certificate.is_none() {
+            published_artifact.db_fingerprint = canonical_db_fingerprint.clone();
+            manifest.refresh_backlog(outcome.total_conversations, &canonical_db_fingerprint);
+            manifest
+                .save_if_unchanged(&data_dir, Some(&expected_manifest))
+                .map_err(|e| CliError {
+                    code: 5,
+                    kind: CliErrorKind::SemanticManifest.kind_str(),
+                    message: format!("Failed to finalize semantic identity manifest: {e}"),
+                    hint: Some(
+                        "Retry the semantic backfill; stale semantic serving remains fail-closed"
+                            .into(),
+                    ),
+                    retryable: true,
+                })?;
+        }
         crate::indexer::semantic::invalidate_identity_stale_semantic_shards(
             &data_dir,
             indexer.embedder_id(),
@@ -123506,19 +132776,53 @@ fn run_models_backfill_batch(
             ),
             retryable: true,
         })?;
-        storage
-            .complete_semantic_identity_rebuild(identity_tier)
-            .map_err(|e| CliError {
-                code: 5,
-                kind: CliErrorKind::Storage.kind_str(),
-                message: format!("Failed to complete semantic identity rebuild: {e}"),
-                hint: Some(
-                    "Retry the semantic backfill; stale semantic serving remains fail-closed"
-                        .into(),
-                ),
-                retryable: true,
-            })?;
+        let completion = if let Some(certificate) = certificate {
+            storage
+                .complete_semantic_identity_rebuild_if_current(
+                    identity_tier,
+                    &crate::storage::sqlite::SemanticArchiveState {
+                        archive_id: certificate.archive_id,
+                        mutation_seq: certificate.mutation_seq,
+                    },
+                )
+                .map(|_| ())
+        } else {
+            storage.complete_semantic_identity_rebuild(identity_tier)
+        };
+        completion.map_err(|e| CliError {
+            code: 5,
+            kind: CliErrorKind::Storage.kind_str(),
+            message: format!("Failed to complete semantic identity rebuild: {e}"),
+            hint: Some(
+                "Retry the semantic backfill; stale semantic serving remains fail-closed".into(),
+            ),
+            retryable: true,
+        })?;
     }
+
+    // Titles share this admitted model and cancellation lifetime. Their own
+    // cursor advances by the same bounded conversation budget, even when the
+    // body generation was already complete before titles were enabled.
+    let title_outcome = if title_scope_ready {
+        Some(
+            crate::indexer::semantic::maintain_title_index(
+                indexer,
+                &storage,
+                &data_dir,
+                effective_batch_conversations
+                    .min(crate::indexer::semantic::TITLE_MAX_BATCH_CONVERSATIONS),
+            )
+            .map_err(|error| CliError {
+                code: 5,
+                kind: CliErrorKind::SemanticBackfill.kind_str(),
+                message: format!("Title backfill failed: {error:#}"),
+                hint: Some("Rerun the same command to resume the durable title cursor".into()),
+                retryable: true,
+            })?,
+        )
+    } else {
+        None
+    };
 
     let progress_pct = outcome.progress_pct();
     let status = if outcome.unchanged {
@@ -123530,7 +132834,14 @@ fn run_models_backfill_batch(
     } else {
         "idle"
     };
-    let next_step = if outcome.published {
+    let next_step = if title_config.enabled && !title_scope_ready {
+        "run foreground semantic indexing with CASS_SEMANTIC_TITLES=1 to prepare title retrieval"
+    } else if title_outcome
+        .as_ref()
+        .is_some_and(|titles| !titles.complete)
+    {
+        "rerun the same command to continue the resumable title backfill"
+    } else if outcome.published {
         "semantic tier is ready"
     } else if outcome.checkpoint_saved {
         "rerun the same command to continue the resumable backfill"
@@ -123543,7 +132854,7 @@ fn run_models_backfill_batch(
         "quality_tier_processed": manifest.backlog.quality_tier_processed,
         "computed_at_ms": manifest.backlog.computed_at_ms,
     });
-    Ok(serde_json::json!({
+    let mut report = serde_json::json!({
         "status": status,
         "next_step": next_step,
         "tier": outcome.tier.as_str(),
@@ -123564,7 +132875,17 @@ fn run_models_backfill_batch(
         "index_path": outcome.index_path.display().to_string(),
         "manifest_path": outcome.manifest_path.display().to_string(),
         "backlog": backlog,
-    }))
+    });
+    if let Some(titles) = title_outcome {
+        report["titles"] = serde_json::json!(titles);
+    } else if title_config.enabled {
+        report["titles"] = serde_json::json!({
+            "complete": false,
+            "published": false,
+            "status": "needs_setup",
+        });
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -123810,23 +133131,17 @@ fn run_agents_command(action: AgentsAction, cli: &Cli) -> CliResult<()> {
             agent,
             keep_indexed_data,
         } => run_agents_exclude(&agent, keep_indexed_data, cli),
-        AgentsAction::Include { agent } => run_agents_include(&agent),
+        AgentsAction::Include { agent } => run_agents_include(&agent, cli),
     }
 }
 
 fn archive_agent_slug_for_exclusion(agent: &str) -> String {
-    match agent.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" | "claude_code" => "claude_code".to_string(),
-        "oh-my-pi" | "oh_my_pi" | "ohmypi" => "omp".to_string(),
-        other => other.to_string(),
-    }
+    let connector = crate::sources::config::normalize_agent_config_name(agent).unwrap_or_default();
+    crate::connectors::archive_provider_slug(&connector).to_string()
 }
 
 fn archive_data_dir_for_agents_command(cli: &Cli) -> PathBuf {
-    cli.db
-        .as_ref()
-        .and_then(|db_path| db_path.parent().map(Path::to_path_buf))
-        .unwrap_or_else(default_data_dir)
+    resolve_data_dir(&None, cli.db.as_ref())
 }
 
 /// What `sources agents exclude` did with rows already archived for the agent.
@@ -123840,17 +133155,55 @@ enum ExcludedAgentPurge {
     ArchiveUnavailable { db_path: PathBuf, error: String },
 }
 
-fn purge_excluded_agent_archive_data(agent: &str, cli: &Cli) -> CliResult<ExcludedAgentPurge> {
+fn acquire_agent_exclusion_mutation_lock(
+    data_dir: &Path,
+    db_path: &Path,
+) -> CliResult<crate::indexer::SearchMaintenanceMutationGuard> {
+    crate::indexer::acquire_search_maintenance_mutation_lock(
+        data_dir,
+        db_path,
+        crate::search::asset_state::SearchMaintenanceJobKind::LexicalRefresh,
+    )
+    .map_err(|error| {
+        let rendered = format!("{error:#}");
+        if error_chain_indicates_active_cass_index(&rendered) {
+            let mut error = active_index_run_details(data_dir, db_path)
+                .map(|details| details.to_cli_error())
+                .unwrap_or_else(|| index_storage_contention_cli_error(&rendered));
+            error.hint = Some(
+                "The exclusion command left configuration and archive data unchanged. Stop the active index/watch or maintenance process, then retry the exclusion."
+                    .to_string(),
+            );
+            return error;
+        }
+        CliError {
+            code: 5,
+            kind: CliErrorKind::ArchivePurge.kind_str(),
+            message: format!("Failed to acquire agent exclusion maintenance lock: {rendered}"),
+            hint: Some(format!(
+                "The exclusion was not saved. Check permissions under {} and beside {}, then retry.",
+                data_dir.display(),
+                db_path.display()
+            )),
+            retryable: true,
+        }
+    })
+}
+
+fn purge_excluded_agent_archive_data(
+    agent: &str,
+    db_path: &Path,
+    data_dir: &Path,
+    mutation_guard: &crate::indexer::SearchMaintenanceMutationGuard,
+) -> CliResult<ExcludedAgentPurge> {
     use crate::storage::sqlite::FrankenStorage;
 
-    let db_path = cli.db.clone().unwrap_or_else(default_db_path);
     if !db_path.is_file() {
-        return Ok(ExcludedAgentPurge::NoArchive(db_path));
+        return Ok(ExcludedAgentPurge::NoArchive(db_path.to_path_buf()));
     }
 
-    let data_dir = archive_data_dir_for_agents_command(cli);
     let archive_agent_slug = archive_agent_slug_for_exclusion(agent);
-    let storage = match FrankenStorage::open(&db_path) {
+    let storage = match FrankenStorage::open(db_path) {
         Ok(storage) => storage,
         Err(err) => {
             tracing::warn!(
@@ -123859,14 +133212,14 @@ fn purge_excluded_agent_archive_data(agent: &str, cli: &Cli) -> CliResult<Exclud
                 "skipping excluded-agent archive purge because the local archive could not be opened"
             );
             return Ok(ExcludedAgentPurge::ArchiveUnavailable {
-                db_path,
+                db_path: db_path.to_path_buf(),
                 error: format!("{err:#}"),
             });
         }
     };
 
     let purge = storage
-        .purge_agent_archive_data(&archive_agent_slug)
+        .purge_connector_archive_data(&archive_agent_slug)
         .map_err(|e| CliError {
             code: 5,
             kind: CliErrorKind::ArchivePurge.kind_str(),
@@ -123874,6 +133227,7 @@ fn purge_excluded_agent_archive_data(agent: &str, cli: &Cli) -> CliResult<Exclud
             hint: Some("The exclusion was still saved; run 'cass index --full' after fixing the archive if needed".into()),
             retryable: false,
         })?;
+    mutation_guard.mark_progress();
     if purge.conversations_deleted == 0 {
         return Ok(ExcludedAgentPurge::Purged(purge));
     }
@@ -123885,6 +133239,7 @@ fn purge_excluded_agent_archive_data(agent: &str, cli: &Cli) -> CliResult<Exclud
         hint: Some("Run 'cass index --full' to refresh derived search data".into()),
         retryable: false,
     })?;
+    mutation_guard.mark_progress();
     storage.rebuild_analytics().map_err(|e| CliError {
         code: 5,
         kind: CliErrorKind::ArchiveAnalyticsRebuild.kind_str(),
@@ -123894,6 +133249,7 @@ fn purge_excluded_agent_archive_data(agent: &str, cli: &Cli) -> CliResult<Exclud
         hint: Some("Run 'cass index --full' to refresh derived analytics data".into()),
         retryable: false,
     })?;
+    mutation_guard.mark_progress();
     storage.rebuild_daily_stats().map_err(|e| CliError {
         code: 5,
         kind: CliErrorKind::ArchiveDailyStatsRebuild.kind_str(),
@@ -123901,6 +133257,7 @@ fn purge_excluded_agent_archive_data(agent: &str, cli: &Cli) -> CliResult<Exclud
         hint: Some("Run 'cass index --full' to refresh derived daily stats".into()),
         retryable: false,
     })?;
+    mutation_guard.mark_progress();
     storage.rebuild_token_daily_stats().map_err(|e| CliError {
         code: 5,
         kind: CliErrorKind::ArchiveTokenDailyStatsRebuild.kind_str(),
@@ -123910,6 +133267,7 @@ fn purge_excluded_agent_archive_data(agent: &str, cli: &Cli) -> CliResult<Exclud
         hint: Some("Run 'cass index --full' to refresh token analytics".into()),
         retryable: false,
     })?;
+    mutation_guard.mark_progress();
     let remaining_conversations = storage.total_conversation_count().map_err(|e| CliError {
         code: 5,
         kind: CliErrorKind::ArchiveCount.kind_str(),
@@ -123921,16 +133279,22 @@ fn purge_excluded_agent_archive_data(agent: &str, cli: &Cli) -> CliResult<Exclud
     })?;
     drop(storage);
 
-    crate::indexer::rebuild_tantivy_from_db(&db_path, &data_dir, remaining_conversations, None)
-        .map_err(|e| CliError {
-            code: 5,
-            kind: CliErrorKind::LexicalRebuild.kind_str(),
-            message: format!(
-                "Purged '{archive_agent_slug}' but failed to rebuild the lexical search index: {e}"
-            ),
-            hint: Some("Run 'cass index --full' to refresh lexical search data".into()),
-            retryable: false,
-        })?;
+    crate::indexer::rebuild_tantivy_from_db_with_progress_bump(
+        db_path,
+        data_dir,
+        remaining_conversations,
+        None,
+        mutation_guard.progress_atomic(),
+    )
+    .map_err(|e| CliError {
+        code: 5,
+        kind: CliErrorKind::LexicalRebuild.kind_str(),
+        message: format!(
+            "Purged '{archive_agent_slug}' but failed to rebuild the lexical search index: {e}"
+        ),
+        hint: Some("Run 'cass index --full' to refresh lexical search data".into()),
+        retryable: false,
+    })?;
 
     Ok(ExcludedAgentPurge::Purged(purge))
 }
@@ -123979,6 +133343,38 @@ fn run_agents_list(output_format: Option<RobotFormat>) -> CliResult<()> {
 fn run_agents_exclude(agent: &str, keep_indexed_data: bool, cli: &Cli) -> CliResult<()> {
     use crate::sources::config::SourcesConfig;
 
+    let apply_exclusion = |config: &mut SourcesConfig| {
+        config
+            .exclude_agent_from_indexing(agent)
+            .map_err(|e| CliError {
+                code: 11,
+                kind: CliErrorKind::Config.kind_str(),
+                message: format!("Failed to update excluded agents: {e}"),
+                hint: Some("Provide a connector slug such as 'openclaw'; qualified names such as 'openclaw/alice' are not connector-wide exclusions".into()),
+                retryable: false,
+            })
+    };
+    // Validate before admission creates any lock files. Load the configuration
+    // used for the actual update only after admission, so another completed
+    // exclusion cannot be overwritten by a pre-lock snapshot.
+    apply_exclusion(&mut SourcesConfig::default())?;
+    let db_path = cli.db.clone().unwrap_or_else(default_db_path);
+    let data_dir = archive_data_dir_for_agents_command(cli);
+    let mut index_journal = crate::sources::sync::SyncIndexJournal::acquire(&data_dir)
+        .map_err(sources_sync_journal_error)?;
+    // An already-running indexer/watch keeps its selected connectors. Saving
+    // new configuration cannot revoke that writer's in-flight batches. Own
+    // both the data-dir and archive leases before saving a purging exclusion,
+    // and retain them through the canonical deletion and lexical publication.
+    // Config-only exclusions deliberately apply to future indexing runs.
+    let mutation_guard = (!keep_indexed_data)
+        .then(|| acquire_agent_exclusion_mutation_lock(&data_dir, &db_path))
+        .transpose()?;
+    // Exclude then include can restore the same config after canonical rows
+    // were purged. Invalidate before either the config or archive changes.
+    index_journal
+        .invalidate_all_completed()
+        .map_err(sources_sync_journal_error)?;
     let mut config = SourcesConfig::load().map_err(|e| CliError {
         code: 9,
         kind: CliErrorKind::Config.kind_str(),
@@ -123987,15 +133383,7 @@ fn run_agents_exclude(agent: &str, keep_indexed_data: bool, cli: &Cli) -> CliRes
         retryable: false,
     })?;
 
-    let changed = config
-        .exclude_agent_from_indexing(agent)
-        .map_err(|e| CliError {
-            code: 11,
-            kind: CliErrorKind::Config.kind_str(),
-            message: format!("Failed to update excluded agents: {e}"),
-            hint: Some("Provide a non-empty agent slug such as 'openclaw'".into()),
-            retryable: false,
-        })?;
+    let changed = apply_exclusion(&mut config)?;
 
     config.save().map_err(|e| CliError {
         code: 11,
@@ -124005,11 +133393,10 @@ fn run_agents_exclude(agent: &str, keep_indexed_data: bool, cli: &Cli) -> CliRes
         retryable: false,
     })?;
 
-    let purge = if keep_indexed_data {
-        None
-    } else {
-        Some(purge_excluded_agent_archive_data(agent, cli)?)
-    };
+    let purge = mutation_guard
+        .as_ref()
+        .map(|guard| purge_excluded_agent_archive_data(agent, &db_path, &data_dir, guard))
+        .transpose()?;
 
     let agent_slug = agent.trim().to_ascii_lowercase();
     if changed {
@@ -124019,7 +133406,10 @@ fn run_agents_exclude(agent: &str, keep_indexed_data: bool, cli: &Cli) -> CliRes
         println!("'{agent_slug}' was already excluded from indexing.");
     }
     match purge {
-        None => println!("Existing indexed archive data was left untouched."),
+        None => {
+            println!("Existing indexed archive data was left untouched.");
+            println!("Restart any active index/watch process to apply the updated exclusions.");
+        }
         Some(ExcludedAgentPurge::Purged(purge)) if purge.conversations_deleted > 0 => {
             println!(
                 "Purged {} conversations and {} messages already archived for that agent.",
@@ -124056,9 +133446,12 @@ fn run_agents_exclude(agent: &str, keep_indexed_data: bool, cli: &Cli) -> CliRes
     Ok(())
 }
 
-fn run_agents_include(agent: &str) -> CliResult<()> {
+fn run_agents_include(agent: &str, cli: &Cli) -> CliResult<()> {
     use crate::sources::config::SourcesConfig;
 
+    let data_dir = archive_data_dir_for_agents_command(cli);
+    let mut index_journal = crate::sources::sync::SyncIndexJournal::acquire(&data_dir)
+        .map_err(sources_sync_journal_error)?;
     let mut config = SourcesConfig::load().map_err(|e| CliError {
         code: 9,
         kind: CliErrorKind::Config.kind_str(),
@@ -124077,6 +133470,9 @@ fn run_agents_include(agent: &str) -> CliResult<()> {
             retryable: false,
         })?;
 
+    index_journal
+        .invalidate_all_completed()
+        .map_err(sources_sync_journal_error)?;
     config.save().map_err(|e| CliError {
         code: 11,
         kind: CliErrorKind::Config.kind_str(),
@@ -124434,87 +133830,16 @@ fn run_mappings_test(source_name: &str, path: &str, agent: Option<&str>) -> CliR
     Ok(())
 }
 
-fn parse_datetime_flexible(s: &str) -> Option<i64> {
-    use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
-
-    fn local_from_naive(dt: NaiveDateTime) -> i64 {
-        match Local.from_local_datetime(&dt) {
-            chrono::LocalResult::Single(local) => local.timestamp_millis(),
-            chrono::LocalResult::Ambiguous(local, _) => local.timestamp_millis(),
-            chrono::LocalResult::None => Local.from_utc_datetime(&dt).timestamp_millis(),
-        }
-    }
-
-    fn local_midnight_ts(date: NaiveDate) -> Option<i64> {
-        let dt = date.and_hms_opt(0, 0, 0)?;
-        Some(local_from_naive(dt))
-    }
-
-    fn relative_past_days(now: &chrono::DateTime<Local>, days: i64) -> Option<i64> {
-        let magnitude = days.checked_abs()?;
-        let offset = chrono::Duration::try_days(magnitude)?;
-        (*now)
-            .checked_sub_signed(offset)
-            .map(|dt| dt.timestamp_millis())
-    }
-
-    fn relative_past_hours(now: &chrono::DateTime<Local>, hours: i64) -> Option<i64> {
-        let magnitude = hours.checked_abs()?;
-        let offset = chrono::Duration::try_hours(magnitude)?;
-        (*now)
-            .checked_sub_signed(offset)
-            .map(|dt| dt.timestamp_millis())
-    }
-
-    // Returns timestamp in milliseconds to match SQLite storage format
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.timestamp_millis());
-    }
-
-    if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        && let Some(ts) = local_midnight_ts(date)
-    {
-        return Some(ts);
-    }
-
-    let now = Local::now();
-    match s.to_lowercase().as_str() {
-        "today" => {
-            let date = now.date_naive();
-            local_midnight_ts(date)
-        }
-        "yesterday" => {
-            let yesterday = (now - chrono::Duration::days(1)).date_naive();
-            local_midnight_ts(yesterday)
-        }
-        _ => {
-            // Both `7d` and `-7d` mean "7 days ago": a leading '-' is an
-            // offset-direction hint, not a sign to add to `now`. Use checked
-            // arithmetic so pathological magnitudes are rejected instead of
-            // panicking or overflowing while parsing CLI input (#280).
-            if let Some(days_str) = s.strip_suffix('d')
-                && let Ok(days) = days_str.parse::<i64>()
-            {
-                return relative_past_days(&now, days);
-            }
-            if let Some(hours_str) = s.strip_suffix('h')
-                && let Ok(hours) = hours_str.parse::<i64>()
-            {
-                return relative_past_hours(&now, hours);
-            }
-            None
-        }
-    }
-}
-
+/// Timeline and sessions parse their time flags with search's grammar
+/// (parse_time_bound); these pin the relative forms they rely on.
 #[cfg(test)]
 mod timeline_datetime_parse_tests {
-    use super::parse_datetime_flexible;
+    use super::{TimeBound, parse_time_bound};
 
     #[test]
     fn signed_relative_offsets_use_magnitude() {
-        let positive = parse_datetime_flexible("7d").expect("positive relative days parse");
-        let negative = parse_datetime_flexible("-7d").expect("negative relative days parse");
+        let positive = parse_time_bound("7d", TimeBound::Since).expect("7d parses");
+        let negative = parse_time_bound("-7d", TimeBound::Since).expect("-7d parses");
 
         assert!(
             positive.abs_diff(negative) < 2_000,
@@ -124522,10 +133847,25 @@ mod timeline_datetime_parse_tests {
         );
     }
 
+    /// `--since 5m` used to fall back to the 7-day default with exit 0.
+    #[test]
+    fn minutes_are_minutes_ago() {
+        let now = chrono::Utc::now().timestamp_millis();
+        for raw in ["5m", "-5m", "5 minutes ago"] {
+            let start = parse_time_bound(raw, TimeBound::Since).expect("minutes parse");
+            assert!(
+                (now - start - 300_000).abs() < 60_000,
+                "{raw} should be five minutes ago, got {} ms before now",
+                now - start
+            );
+        }
+        assert!(parse_time_bound("5x", TimeBound::Since).is_none());
+    }
+
     #[test]
     fn overflowing_relative_offsets_are_rejected_without_panicking() {
-        assert!(parse_datetime_flexible("-9223372036854775808d").is_none());
-        assert!(parse_datetime_flexible("9223372036854775807h").is_none());
+        assert!(parse_time_bound("-9223372036854775808d", TimeBound::Since).is_none());
+        assert!(parse_time_bound("9223372036854775807h", TimeBound::Since).is_none());
     }
 }
 
@@ -124638,7 +133978,7 @@ fn schedule_binary_path() -> CliResult<PathBuf> {
     if exe.is_absolute() {
         Ok(exe)
     } else {
-        Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+        Ok(dunce::canonicalize(&exe).unwrap_or(exe))
     }
 }
 
@@ -124666,7 +134006,7 @@ fn run_schedule_command(subcmd: ScheduleCommand, cli: &Cli) -> CliResult<()> {
                 nightly: !no_nightly,
                 semantic: !no_semantic,
                 binary: schedule_binary_path()?,
-                data_dir: std::fs::canonicalize(&resolved_data_dir).unwrap_or(resolved_data_dir),
+                data_dir: dunce::canonicalize(&resolved_data_dir).unwrap_or(resolved_data_dir),
                 db_path: cli.db.clone(),
             };
             let report = schedule::install(&spec, dry_run).map_err(schedule_error_to_cli)?;
@@ -125074,6 +134414,7 @@ mod subcommand_robot_output_tests {
                 ],
                 vec!["cass", "export-html", "session.jsonl", "--json"],
                 vec!["cass", "sources", "setup", "--json"],
+                vec!["cass", "models", "install", "--dry-run", "--json"],
             ];
 
             for args in cases {
@@ -125105,6 +134446,9 @@ mod subcommand_robot_output_tests {
                         | AnalyticsCommand::Validate { common, .. },
                     ) => resolve_subcommand_structured_format(&cli, common.json),
                     Commands::Sources(SourcesCommand::Setup { json, .. }) => {
+                        resolve_subcommand_structured_format(&cli, *json)
+                    }
+                    Commands::Models(ModelsCommand::Install { json, .. }) => {
                         resolve_subcommand_structured_format(&cli, *json)
                     }
                     other => panic!("unexpected command variant for args {args:?}: {other:?}"),
@@ -125145,7 +134489,7 @@ mod subcommand_robot_output_tests {
             // #266: `cass sources reingest` re-ingests an already-synced mirror
             // without re-running rsync. The `--from-mirror` spelling is accepted
             // by clap as a hidden alias-free no-op understanding; the canonical
-            // flags are --source/--full/--json.
+            // flags are --source/--full/--data-dir/--json.
             let cli = Cli::try_parse_from([
                 "cass",
                 "sources",
@@ -125154,6 +134498,8 @@ mod subcommand_robot_output_tests {
                 "--source",
                 "laptop",
                 "--full",
+                "--data-dir",
+                "/tmp/cass-mirrors",
                 "--json",
             ])
             .expect("parse sources reingest");
@@ -125161,6 +134507,7 @@ mod subcommand_robot_output_tests {
                 from_mirror,
                 source,
                 full,
+                data_dir,
                 json,
             })) = cli.command.as_ref()
             else {
@@ -125169,6 +134516,7 @@ mod subcommand_robot_output_tests {
             assert!(*from_mirror);
             assert_eq!(source.as_deref(), Some(["laptop".to_string()].as_slice()));
             assert!(*full);
+            assert_eq!(data_dir.as_deref(), Some(Path::new("/tmp/cass-mirrors")));
             assert!(*json);
         });
     }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# dpfvr_ubs_gate_e2e.sh — exercise the ubs-changed-files CI gate logic locally.
+# dpfvr_ubs_gate_e2e.sh — exercise scripts/gate.sh's changed-file UBS logic.
 #
-# Per coding_agent_session_search-dpfvr. The full job runs in GitHub Actions;
-# this script reproduces the gate's diff/filter/invocation logic against
-# representative scenarios so we can verify behavior without pushing a PR.
+# Per coding_agent_session_search-dpfvr. The gate runs through rch (GitHub
+# Actions is permanently off); this script reproduces the gate's
+# diff/filter/invocation logic against representative scenarios locally.
 
 set -euo pipefail
 
@@ -12,7 +12,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # These cases exercise the production batched-gate parsers directly. Inputs are
 # terminal-output fixtures, not substitute cargo/ubs executables or live proof.
-if [ "${1:-}" = --batched-only ] || [ "${1:-}" = --formatter-only ]; then
+if [ "${1:-}" = --batched-only ] || [ "${1:-}" = --formatter-only ] || [ "${1:-}" = --scanner-engine-only ] || [ "${1:-}" = --dispatcher-only ]; then
     proof_dir="$(mktemp -d -t cass-gate-parser.XXXXXX)"
     gate="$PROJECT_ROOT/scripts/gate.sh"
     pass=0
@@ -30,6 +30,77 @@ if [ "${1:-}" = --batched-only ] || [ "${1:-}" = --formatter-only ]; then
             fail=$((fail + 1))
         fi
     }
+    if [ "${1:-}" = --dispatcher-only ]; then
+        # These real Unix executables supply no remote-stage receipts. They
+        # exercise client selection and rejection, never compilation proof.
+        ln -s /bin/true "$proof_dir/client with spaces"
+        for entry in \
+            'dispatcher-empty|/bin/true|none' \
+            'dispatcher-error|/bin/false|1' \
+            "dispatcher-spaces|$proof_dir/client with spaces|none" \
+            'dispatcher-literal-value|/bin/true --version|127'; do
+            IFS='|' read -r label client remote_rc <<< "$entry"
+            check_exit "$label" 1 env GATE_RCH="$client" GATE_RETRIES=1 \
+                GATE_RECEIPT_FILE="$proof_dir/$label.receipt" \
+                bash "$gate" --lib-filter semantic_reader --integration semantic_reader_ann
+            if [ "$remote_rc" = none ]; then
+                if rg -q '^STAGE=rch ' "$proof_dir/$label.log"; then
+                    echo "FAIL $label selected client did not exit successfully"
+                    fail=$((fail + 1))
+                fi
+            elif ! rg -q "^STAGE=rch EXIT=$remote_rc " "$proof_dir/$label.log"; then
+                echo "FAIL $label did not preserve client exit $remote_rc"
+                fail=$((fail + 1))
+            fi
+            for stage in source-identity clippy lib-tests test-semantic_reader_ann ubs job-complete; do
+                if ! rg -q "^STAGE=$stage EXIT=missing " "$proof_dir/$label.log"; then
+                    echo "FAIL $label accepted a missing $stage receipt"
+                    fail=$((fail + 1))
+                fi
+            done
+        done
+        echo "Dispatcher controls: PASS=$pass FAIL=$fail fixtures=$proof_dir"
+        [ "$fail" -eq 0 ]
+        exit $?
+    fi
+    if [ "${1:-}" = --scanner-engine-only ]; then
+        # Real tools only: the absent path and ordinary system executables
+        # cannot satisfy the parser protocol. Never replace the scanner.
+        real_ast="$(command -v ast-grep)" || exit 2
+        check_exit scanner-engine-real 0 bash "$gate" --verify-ubs-rust-engine "$real_ast"
+        check_exit scanner-engine-missing 2 bash "$gate" --verify-ubs-rust-engine "$proof_dir/absent-ast-grep"
+        check_exit scanner-engine-empty 2 bash "$gate" --verify-ubs-rust-engine /bin/true
+        check_exit scanner-engine-error 2 bash "$gate" --verify-ubs-rust-engine /bin/false
+        check_exit scanner-engine-invalid-json 2 bash "$gate" --verify-ubs-rust-engine /bin/echo
+        check_exit scanner-engine-optimized-valid 0 env PYTHONOPTIMIZE=2 bash "$gate" --verify-ubs-rust-engine "$real_ast"
+        check_exit scanner-engine-optimized-empty 2 env PYTHONOPTIMIZE=2 bash "$gate" --verify-ubs-rust-engine /bin/true
+
+        # A direct call does not exercise declare -f serialization in the
+        # actual remote batch. Bash can accept a corrupted heredoc as shell
+        # syntax while passing a shell statement into the Python validator.
+        check_exit scanner-engine-printed-batch 0 bash "$gate" \
+            --ubs-files src/storage/sqlite.rs --print-remote-script
+        batch_functions="$proof_dir/scanner-engine-batch-functions.sh"
+        awk '/^test_log_counts \(\)/ { batch=1 } batch && /^echo SOURCE_HEAD=/ { exit } batch { print }' \
+            "$proof_dir/scanner-engine-printed-batch.log" > "$batch_functions"
+        check_exit scanner-engine-batch-shell 0 bash -n "$batch_functions"
+        check_serialized_engine() {
+            local label="$1" expected="$2" engine="$3" optimize="$4"
+            check_exit "$label" "$expected" env PYTHONOPTIMIZE="$optimize" bash -c \
+                'source "$1"; verify_ubs_rust_engine "$2" "$3"' \
+                _ "$batch_functions" "$engine" "$proof_dir"
+        }
+        check_serialized_engine scanner-engine-batch-real 0 "$real_ast" 0
+        check_serialized_engine scanner-engine-batch-missing 2 "$proof_dir/absent-ast-grep" 0
+        check_serialized_engine scanner-engine-batch-empty 2 /bin/true 0
+        check_serialized_engine scanner-engine-batch-error 2 /bin/false 0
+        check_serialized_engine scanner-engine-batch-invalid-json 2 /bin/echo 0
+        check_serialized_engine scanner-engine-batch-optimized-valid 0 "$real_ast" 2
+        check_serialized_engine scanner-engine-batch-optimized-empty 2 /bin/true 2
+        echo "Scanner engine gate: PASS=$pass FAIL=$fail fixtures=$proof_dir"
+        [ "$fail" -eq 0 ]
+        exit $?
+    fi
     if [ "${1:-}" = --formatter-only ]; then
         # Use real cargo-fmt and rustfmt for both format outcomes. Then inject
         # process failures through cargo-fmt's RUSTFMT override: the waiting
@@ -105,6 +176,76 @@ RECEIPT
     check_exit nonterminal-job-complete 1 bash "$gate" --verify-receipt "$proof_dir/not-terminal.txt" 0 "${expected[@]}"
     check_exit stale-docs-binary 1 bash "$gate" --verify-receipt "$receipt" 0 "${expected[@]}" docs-build docs-binary-identity docs-truth
 
+    # Exercise the actual scope builder without a fleet admission. Retained
+    # scanner downloads must not make the gate scan itself; production and
+    # test sources, including a deliberately bad unwrap, must remain selected.
+    scope_root="$proof_dir/scope"
+    mkdir -p "$scope_root/scripts" "$scope_root/src" "$scope_root/tests" \
+        "$scope_root/.rch-tmp/cass-gate-ubs.example/modules"
+    cp "$gate" "$scope_root/scripts/gate.sh"
+    cp "$PROJECT_ROOT/.ubsignore" "$scope_root/.ubsignore"
+    printf '%s\n' 'pub fn parse(raw: &str) -> u64 { raw.parse().unwrap() }' > "$scope_root/src/production.rs"
+    printf '%s\n' '#[test] fn selected_test() { assert!(true); }' > "$scope_root/tests/selected.rs"
+    printf '%s\n' 'raise RuntimeError("downloaded scanner fixture")' > "$scope_root/.rch-tmp/cass-gate-ubs.example/modules/scanner.py"
+    git -C "$scope_root" init -q --initial-branch=main
+    git -C "$scope_root" add scripts/gate.sh .ubsignore
+    git -C "$scope_root" -c user.name=gate-test -c user.email=gate-test@example.invalid \
+        -c commit.gpgsign=false commit -q -m 'isolated gate scope baseline'
+    check_exit inspect-real-batch 0 env GATE_BASE=HEAD bash "$scope_root/scripts/gate.sh" \
+        --no-lib --no-bin --no-goldens --integration '' --print-remote-script
+    check_exit printed-batch-is-shell 0 bash -n "$proof_dir/inspect-real-batch.log"
+    check_exit production-unwrap-still-selected 0 grep -F './src/production.rs' "$proof_dir/inspect-real-batch.log"
+    check_exit test-source-still-selected 0 grep -F './tests/selected.rs' "$proof_dir/inspect-real-batch.log"
+    # check_exit combines stdout/stderr, so select the actual invocation line
+    # rather than the separate receipt announcing the ignored cache path.
+    awk '/; echo STAGE=ubs EXIT=/ { print }' "$proof_dir/inspect-real-batch.log" > "$proof_dir/scope-invocation.txt"
+    check_exit acquired-scanner-not-selected 1 grep -F './.rch-tmp/' "$proof_dir/scope-invocation.txt"
+
+    # Execute the real batch's setup with an inherited worker profile. These
+    # are environment/quoting checks, not substitutes for Cargo or RCH proof.
+    # Leave every compiler, test, scanner and receipt requirement untouched.
+    check_exit requested-job-profile 0 env GATE_BASE=HEAD CARGO_BUILD_JOBS=1 \
+        CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+        bash "$scope_root/scripts/gate.sh" --no-lib --no-bin --no-goldens \
+        --integration '' --print-remote-script
+    awk '/^test_log_counts \(\)/ { batch=1 } batch && /^echo SOURCE_HEAD=/ { exit } batch { print }' "$proof_dir/requested-job-profile.log" \
+        > "$proof_dir/requested-job-setup.sh"
+    check_exit requested-profile-overrides-worker-defaults 0 env \
+        CARGO_BUILD_JOBS=7 CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+        CARGO_PROFILE_TEST_DEBUG=line-tables-only RCH_ENV_ALLOWLIST=RUSTFLAGS \
+        bash -c 'source "$1"; test "$CARGO_BUILD_JOBS" = 1 &&
+            test "$CARGO_INCREMENTAL" = 0 && test "$CARGO_PROFILE_DEV_DEBUG" = 0 &&
+            test "$CARGO_PROFILE_TEST_DEBUG" = 0 && test "$RCH_ENV_ALLOWLIST" = RUSTFLAGS' \
+        _ "$proof_dir/requested-job-setup.sh"
+    check_exit unset-job-profile 0 env -u CARGO_BUILD_JOBS -u CARGO_INCREMENTAL \
+        -u CARGO_PROFILE_DEV_DEBUG -u CARGO_PROFILE_TEST_DEBUG GATE_BASE=HEAD \
+        bash "$scope_root/scripts/gate.sh" --no-lib --no-bin --no-goldens \
+        --integration '' --print-remote-script
+    awk '/^test_log_counts \(\)/ { batch=1 } batch && /^echo SOURCE_HEAD=/ { exit } batch { print }' "$proof_dir/unset-job-profile.log" \
+        > "$proof_dir/unset-job-setup.sh"
+    check_exit unset-profile-preserves-worker-defaults 0 env \
+        CARGO_BUILD_JOBS=7 CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+        CARGO_PROFILE_TEST_DEBUG=line-tables-only bash -c 'source "$1";
+            test "$CARGO_BUILD_JOBS" = 7 && test "$CARGO_INCREMENTAL" = 1 &&
+            test "$CARGO_PROFILE_DEV_DEBUG" = line-tables-only &&
+            test "$CARGO_PROFILE_TEST_DEBUG" = line-tables-only' _ "$proof_dir/unset-job-setup.sh"
+    literal_profile='$(touch '"$proof_dir"'/job-env-injected)'
+    check_exit literal-job-profile 0 env GATE_BASE=HEAD "CARGO_PROFILE_DEV_DEBUG=$literal_profile" \
+        CARGO_PROFILE_TEST_DEBUG='' CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false \
+        CASS_RAW_MIRROR_MIN_FREE_BYTES=0 bash "$scope_root/scripts/gate.sh" \
+        --no-lib --no-bin --no-goldens --integration '' --print-remote-script
+    check_exit literal-job-profile-is-shell 0 bash -n "$proof_dir/literal-job-profile.log"
+    awk '/^test_log_counts \(\)/ { batch=1 } batch && /^echo SOURCE_HEAD=/ { exit } batch { print }' "$proof_dir/literal-job-profile.log" \
+        > "$proof_dir/literal-job-setup.sh"
+    check_exit literal-and-empty-profile-preserved 0 env CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+        bash -c 'source "$1"; test "$CARGO_PROFILE_DEV_DEBUG" = "$2" &&
+            test "${CARGO_PROFILE_TEST_DEBUG+x}" = x && test -z "$CARGO_PROFILE_TEST_DEBUG"' \
+        _ "$proof_dir/literal-job-setup.sh" "$literal_profile"
+    check_exit profile-cannot-execute-shell-input 1 test -e "$proof_dir/job-env-injected"
+    check_exit assertions-and-storage-policy-not-forwarded 1 \
+        grep -E '^export (CARGO_PROFILE_TEST_DEBUG_ASSERTIONS|CASS_RAW_MIRROR_MIN_FREE_BYTES)=' \
+        "$proof_dir/literal-job-profile.log"
+
     printf 'running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out\n' > "$proof_dir/tests-positive.txt"
     printf 'running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n' > "$proof_dir/tests-empty.txt"
     printf 'running 3 tests\n' > "$proof_dir/tests-truncated.txt"
@@ -173,7 +314,25 @@ TESTS
     check_exit nonzero-failures-in-ok-summary 1 bash "$gate" --verify-test-log "$proof_dir/tests-false-ok.txt"
     { cat "$proof_dir/tests-positive.txt"; echo 'test result: ok. 1 passed;'; } > "$proof_dir/tests-malformed-summary.txt"
     check_exit malformed-terminal-summary 1 bash "$gate" --verify-test-log "$proof_dir/tests-malformed-summary.txt"
-    check_exit repeated-integration-target 2 bash "$gate" --integration 'e2e_lexical_fail_open:a,e2e_lexical_fail_open:b'
+    cat > "$proof_dir/tests-named.txt" <<'TESTS'
+running 2 tests
+test indexer::tests::gh494_mid_run_resume ... ok
+test storage::sqlite::tests::fts_shadow_recreation - should panic ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 7000 filtered out
+TESTS
+    check_exit all-declared-filters-matched 0 bash "$gate" --verify-test-log "$proof_dir/tests-named.txt" indexer::tests::gh494 fts_shadow_recreation
+    check_exit mixed-filter-with-typo-rejected 1 bash "$gate" --verify-test-log "$proof_dir/tests-named.txt" indexer::tests::gh494 indexer::gh494_tests
+    check_exit mixed-filter-typo-named 0 rg -F 'gate: test filter matched 0 passing tests: indexer::gh494_tests' "$proof_dir/mixed-filter-with-typo-rejected.log"
+    {
+        echo 'running 1 test'
+        echo 'running 1 test'
+        echo 'test child::only_match ... ok'
+        echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+        echo 'test parent::real_match ... ok'
+        echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    } > "$proof_dir/tests-nested-filter.txt"
+    check_exit child-only-filter-match-rejected 1 bash "$gate" --verify-test-log "$proof_dir/tests-nested-filter.txt" parent::real_match child::only_match
+    check_exit repeated-integration-target 2 env GATE_BASE=HEAD bash "$scope_root/scripts/gate.sh" --integration 'e2e_lexical_fail_open:a,e2e_lexical_fail_open:b'
 
     # Exercise actual source admission and filesystem timestamps, without
     # invoking or substituting Cargo. An old build-script fingerprint must

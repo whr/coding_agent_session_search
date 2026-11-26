@@ -126,6 +126,12 @@ pub struct ExportModalState {
     pub timestamp: String,
     pub message_count: usize,
     pub title_preview: String,
+    /// Complete sanitized JSON title, retained before display truncation so
+    /// the exporter can inspect it again without losing safe context.
+    /// Plain-text titles use the existing display-length limit.
+    pub export_title: Option<String>,
+    /// Tool overlap in the title excerpt, once verified against cached details.
+    pub title_has_hidden_tools: Option<bool>,
 }
 
 impl Default for ExportModalState {
@@ -149,6 +155,8 @@ impl Default for ExportModalState {
             timestamp: String::new(),
             message_count: 0,
             title_preview: String::new(),
+            export_title: None,
+            title_has_hidden_tools: None,
         }
     }
 }
@@ -164,12 +172,12 @@ fn timestamp_to_utc(ts: i64) -> Option<chrono::DateTime<chrono::Utc>> {
 impl ExportModalState {
     /// Create new export modal state from a search hit and conversation view.
     pub fn from_hit(hit: &SearchHit, view: &ConversationView) -> Self {
-        let agent = if view.convo.agent_slug.trim().is_empty() {
+        let mut agent = if view.convo.agent_slug.trim().is_empty() {
             hit.agent.trim().to_string()
         } else {
             view.convo.agent_slug.trim().to_string()
         };
-        let workspace = view
+        let mut workspace = view
             .workspace
             .as_ref()
             .map(|ws| ws.path.display().to_string())
@@ -190,35 +198,66 @@ impl ExportModalState {
 
         // Prefer stable session metadata over first-message text so export titles and
         // filenames do not drift when the indexed conversation already has a real title.
+        let mut privacy = crate::export::ExportPrivacy::new(false);
+        let mut export_title = None;
+        let safe_title = |title: &str| {
+            !title.is_empty() && !crate::export::title_is_skill_injection(title, &view.messages)
+        };
         let title_preview = view
             .convo
             .title
             .as_deref()
             .map(str::trim)
-            .filter(|title| !title.is_empty())
+            .filter(|title| safe_title(title))
             .map(str::to_string)
             .or_else(|| {
                 let hit_title = hit.title.trim();
-                (!hit_title.is_empty()).then(|| hit_title.to_string())
+                // Pi-family search hits can outlive the tool call that
+                // supplied their title. Prefer the current archive excerpt.
+                (!matches!(agent.as_str(), "pi_agent" | "omp") && safe_title(hit_title))
+                    .then(|| hit_title.to_string())
+            })
+            .map(|mut title| {
+                privacy.redact_text(&mut title);
+                export_title = serde_json::from_str::<serde_json::Value>(&title)
+                    .is_ok()
+                    .then(|| title.clone());
+                title
             })
             .or_else(|| {
-                view.messages.first().map(|m| {
-                    let content = m.content.trim();
-                    // Use char_indices to safely truncate at UTF-8 boundary (57 chars + "...")
-                    if content.chars().count() > 60 {
-                        let end_idx = content
-                            .char_indices()
-                            .nth(56)
-                            .map(|(idx, _)| idx)
-                            .unwrap_or(content.len());
-                        format!("{}...", &content[..end_idx])
-                    } else {
-                        content.to_string()
-                    }
-                })
+                view.messages
+                    .iter()
+                    .find(|m| {
+                        !m.content.trim().is_empty()
+                            && !crate::export::is_skill_injection(&m.content)
+                            && !crate::export::archived_message_is_skill_injection(m)
+                    })
+                    .map(|m| {
+                        let mut content = m.content.trim().to_string();
+                        // Preserve the complete encoded JSON while inspecting it;
+                        // truncation can otherwise conceal its credential fields.
+                        privacy.redact_text(&mut content);
+                        export_title = serde_json::from_str::<serde_json::Value>(&content)
+                            .is_ok()
+                            .then(|| content.clone());
+                        // Use char_indices to truncate at a UTF-8 boundary (56 chars + "...").
+                        if content.chars().count() > 60 {
+                            let end_idx = content
+                                .char_indices()
+                                .nth(56)
+                                .map(|(idx, _)| idx)
+                                .unwrap_or(content.len());
+                            format!("{}...", &content[..end_idx])
+                        } else {
+                            content
+                        }
+                    })
             })
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| "Untitled Session".to_string());
+
+        privacy.redact_text(&mut agent);
+        privacy.redact_text(&mut workspace);
 
         // Format date for filename
         let started_dt = started_at.and_then(timestamp_to_utc);
@@ -274,17 +313,58 @@ impl ExportModalState {
             timestamp,
             message_count,
             title_preview,
+            export_title,
+            title_has_hidden_tools: None,
+        }
+    }
+
+    /// Prepare the alternate preview once when the modal opens or details load.
+    pub(crate) fn prepare_tool_off_preview(&mut self, view: &ConversationView) {
+        let projected = view.messages.iter().map(|message| {
+            crate::pi_archived_export_message(message, &view.convo.agent_slug, false)
+        });
+        self.title_has_hidden_tools = Some(crate::export::archived_title_has_hidden_pi_tools(
+            &self.title_preview,
+            view,
+            projected,
+        ));
+    }
+
+    pub(crate) fn withholds_title(&self) -> bool {
+        // Saving can run before details load. A live transcript cannot vouch
+        // for a tool-derived search-hit title from an older indexed version.
+        !self.include_tools
+            && self
+                .title_has_hidden_tools
+                .unwrap_or(matches!(self.agent_name.as_str(), "pi_agent" | "omp"))
+    }
+
+    pub(crate) fn displayed_title(&self) -> &str {
+        if self.withholds_title() {
+            "Conversation Export"
+        } else {
+            &self.title_preview
+        }
+    }
+
+    pub(crate) fn suggested_html_filename(&self) -> &str {
+        if self.encrypt || self.withholds_title() {
+            crate::export::SAFE_HTML_EXPORT_FILENAME
+        } else {
+            &self.filename_preview
         }
     }
 
     /// Navigate to next field.
     pub fn next_field(&mut self) {
         self.focused = self.focused.next(self.encrypt);
+        self.password_visible = false;
     }
 
     /// Navigate to previous field.
     pub fn prev_field(&mut self) {
         self.focused = self.focused.prev(self.encrypt);
+        self.password_visible = false;
     }
 
     /// Toggle the current checkbox field or start editing text fields.
@@ -304,6 +384,7 @@ impl ExportModalState {
                 self.encrypt = !self.encrypt;
                 if !self.encrypt {
                     self.password.clear();
+                    self.password_visible = false;
                 }
             }
             ExportField::ShowTimestamps => self.show_timestamps = !self.show_timestamps,
@@ -342,7 +423,9 @@ impl ExportModalState {
 
     /// Toggle password visibility.
     pub fn toggle_password_visibility(&mut self) {
-        self.password_visible = !self.password_visible;
+        if self.encrypt && matches!(self.focused, ExportField::Password) {
+            self.password_visible = !self.password_visible;
+        }
     }
 
     /// Add character to password.
@@ -367,7 +450,11 @@ impl ExportModalState {
     /// Get export options from current state.
     pub fn to_export_options(&self) -> ExportOptions {
         ExportOptions {
-            title: Some(self.title_preview.clone()),
+            title: (!self.withholds_title()).then(|| {
+                self.export_title
+                    .clone()
+                    .unwrap_or_else(|| self.title_preview.clone())
+            }),
             include_cdn: true,
             syntax_highlighting: true,
             include_search: true,
@@ -383,7 +470,7 @@ impl ExportModalState {
 
     /// Get the full output path.
     pub fn output_path(&self) -> PathBuf {
-        self.output_dir.join(&self.filename_preview)
+        self.output_dir.join(self.suggested_html_filename())
     }
 }
 
@@ -542,6 +629,150 @@ mod tests {
     }
 
     #[test]
+    fn export_redaction_tui_modal_default_filename_uses_safe_canonical_metadata() {
+        let mut hit = make_hit(None);
+        hit.title.clear();
+        let mut view = make_view(None, Some(1_700_000_000));
+        view.convo.title = Some("Session password=synthetic-export-title-84".into());
+        view.convo.workspace = Some(PathBuf::from("/tmp/password=synthetic-export-workspace-84"));
+        let state = ExportModalState::from_hit(&hit, &view);
+        assert!(state.title_preview.contains("[REDACTED]"));
+        for value in [state.title_preview, state.workspace, state.filename_preview] {
+            assert!(!value.contains("synthetic-export"));
+        }
+        view.convo.title = None;
+        view.messages[0].content =
+            format!("{}password=synthetic-export-body-84", "hello ".repeat(7));
+        let state = ExportModalState::from_hit(&hit, &view);
+        assert!(state.title_preview.contains("[REDACTED]"));
+        assert!(!state.filename_preview.contains("synthetic-export"));
+        assert!(
+            view.messages[0]
+                .content
+                .contains("synthetic-export-body-84")
+        );
+
+        let injected = format!(
+            "PRIVATEPREVIEWCANARY{}\nBase directory for this skill: /synthetic/private",
+            "界".repeat(80)
+        );
+        for field in ["canonical", "hit", "message", "all-injected"] {
+            let mut hit = make_hit(None);
+            hit.title.clear();
+            let mut view = make_view(None, Some(1_700_000_000));
+            view.convo.title = None;
+            view.messages[0].content = "Modal ordinary fallback café 界".to_string();
+            match field {
+                "canonical" => view.convo.title = Some(injected.clone()),
+                "hit" => hit.title.clone_from(&injected),
+                _ => {
+                    let mut ordinary = view.messages[0].clone();
+                    ordinary.id = Some(2);
+                    ordinary.idx = 1;
+                    view.messages[0].content.clone_from(&injected);
+                    if field == "message" {
+                        view.messages.push(ordinary);
+                    }
+                }
+            }
+            let before_hit_title = hit.title.clone();
+            let before_title = view.convo.title.clone();
+            let before_messages: Vec<_> = view.messages.iter().map(|m| m.content.clone()).collect();
+            let state = ExportModalState::from_hit(&hit, &view);
+            let expected = if field == "all-injected" {
+                "Untitled Session"
+            } else {
+                "Modal ordinary fallback café 界"
+            };
+            assert_eq!(state.title_preview, expected, "{field}");
+            assert_eq!(state.to_export_options().title.as_deref(), Some(expected));
+            assert!(state.export_title.is_none());
+            assert!(
+                !state
+                    .filename_preview
+                    .to_ascii_lowercase()
+                    .contains("privatepreviewcanary")
+            );
+            assert_eq!(hit.title, before_hit_title);
+            assert_eq!(view.convo.title, before_title);
+            assert_eq!(
+                view.messages
+                    .iter()
+                    .map(|m| m.content.clone())
+                    .collect::<Vec<_>>(),
+                before_messages
+            );
+        }
+    }
+
+    #[test]
+    fn export_redaction_tui_modal_redacts_json_message_before_truncation() -> anyhow::Result<()> {
+        let mut hit = make_hit(None);
+        hit.title.clear();
+        let mut view = make_view(None, Some(1_700_000_000));
+        view.convo.title = None;
+        let payload = serde_json::json!({
+            "registration_token":"tiny-title-551", "zz_note":"界".repeat(90)
+        })
+        .to_string();
+        let clean = serde_json::json!({
+            "registration_token":"[REDACTED]", "zz_note":"界".repeat(90)
+        })
+        .to_string();
+        for quoted in [false, true] {
+            let (text, expected) = if quoted {
+                (
+                    serde_json::to_string(&payload)?,
+                    serde_json::to_string(&clean)?,
+                )
+            } else {
+                (payload.clone(), clean.clone())
+            };
+            for field in ["conversation", "hit", "message"] {
+                view.convo.title = (field == "conversation").then(|| text.clone());
+                hit.title = if field == "hit" {
+                    text.clone()
+                } else {
+                    String::new()
+                };
+                view.messages[0].content.clone_from(&text);
+                let state = ExportModalState::from_hit(&hit, &view);
+                let expected = if field == "message" {
+                    format!("{}...", expected.chars().take(56).collect::<String>())
+                } else {
+                    expected.clone()
+                };
+                assert_eq!(state.title_preview, expected, "{field}");
+                let complete = if quoted {
+                    serde_json::to_string(&clean)?
+                } else {
+                    clean.clone()
+                };
+                assert_eq!(state.export_title.as_deref(), Some(complete.as_str()));
+                assert_eq!(state.to_export_options().title, Some(complete));
+                assert!(
+                    !state.filename_preview.contains("tiny-title-551"),
+                    "{field}"
+                );
+                assert_eq!(view.messages[0].content, text);
+                assert_eq!(
+                    view.convo.title.as_deref(),
+                    (field == "conversation").then_some(text.as_str())
+                );
+                assert_eq!(hit.title, if field == "hit" { text.as_str() } else { "" });
+            }
+        }
+        view.messages[0].content = "{ \"note\": \"café 界\", \"token_count\": 42 }".into();
+        let state = ExportModalState::from_hit(&hit, &view);
+        assert_eq!(state.title_preview, view.messages[0].content);
+        view.messages[0].content = "ordinary prose café 界 ".repeat(20);
+        let state = ExportModalState::from_hit(&hit, &view);
+        assert_eq!(state.export_title, None);
+        assert_eq!(state.to_export_options().title, Some(state.title_preview));
+        Ok(())
+    }
+
+    #[test]
     fn from_hit_prefers_conversation_title_for_title_preview() {
         let hit = make_hit(None);
         let mut view = make_view(None, Some(1_700_000_000));
@@ -602,6 +833,10 @@ mod tests {
         let state = ExportModalState::from_hit(&hit, &view);
 
         assert_eq!(state.title_preview, "Untitled Session");
+        assert_eq!(
+            state.to_export_options().title.as_deref(),
+            Some("Untitled Session")
+        );
     }
 
     #[test]

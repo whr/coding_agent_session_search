@@ -12,7 +12,7 @@ use util::cass_bin;
 mod deferred_watch_sources {
     use super::*;
     use std::fs;
-    use std::process::{Child, Stdio};
+    use std::process::Child;
     use std::time::Instant;
 
     struct WatchChild(Child);
@@ -25,7 +25,7 @@ mod deferred_watch_sources {
     }
 
     fn cass(home: &Path, data: &Path) -> std::process::Command {
-        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        let mut cmd = std::process::Command::new(cass_bin());
         cmd.env_clear()
             .env("HOME", home)
             .env("USERPROFILE", home)
@@ -33,6 +33,7 @@ mod deferred_watch_sources {
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("CODEX_HOME", home.join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
             .env("CASS_IGNORE_SOURCES_CONFIG", "1")
             .env("CASS_AUTO_REFRESH", "0")
             .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
@@ -71,19 +72,47 @@ mod deferred_watch_sources {
     }
 
     fn start_watch(home: &Path, data: &Path, streaming: bool) -> (WatchChild, std::path::PathBuf) {
-        let log_path = home.join("watch.log");
-        let log = fs::File::create(&log_path).expect("watch log");
+        start_watch_with_env(home, data, streaming, &[])
+    }
+
+    fn start_watch_with_env(
+        home: &Path,
+        data: &Path,
+        streaming: bool,
+        environment: &[(&str, &str)],
+    ) -> (WatchChild, std::path::PathBuf) {
+        // Retain each process's evidence across restarts. In particular a
+        // successor must not truncate the stall event that explains why its
+        // predecessor exited. Files avoid a full stderr/stdout pipe stalling
+        // the watcher itself while the test waits for an indexing event.
+        let (log, log_path) = tempfile::Builder::new()
+            .prefix("watch-")
+            .suffix(".stderr.log")
+            .tempfile_in(home)
+            .expect("watch log")
+            .keep()
+            .expect("retain watch log");
+        let stdout =
+            fs::File::create(log_path.with_extension("stdout.jsonl")).expect("watch JSON output");
         let mut command = cass(home, data);
         command
             // JSON mode suppresses the INFO readiness signal unless requested.
             .arg("--verbose")
-            .args(["index", "--watch", "--watch-interval", "1", "--json"])
+            .args([
+                "index",
+                "--watch",
+                "--watch-interval",
+                "1",
+                "--json",
+                "--no-progress-events",
+            ])
             .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "8")
             .env("CASS_STREAMING_INDEX", if streaming { "1" } else { "0" })
-            .env("RUST_LOG", "info");
+            .env("RUST_LOG", "info")
+            .envs(environment.iter().copied());
         let mut child = WatchChild(
             command
-                .stdout(Stdio::null())
+                .stdout(stdout)
                 .stderr(log)
                 .spawn()
                 .expect("start watch"),
@@ -134,18 +163,479 @@ mod deferred_watch_sources {
         result
     }
 
+    #[cfg(unix)]
+    fn wait_for_hit(child: &mut WatchChild, home: &Path, data: &Path, log: &Path, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let logs = fs::read_to_string(log).expect("read resident watcher log");
+            assert!(
+                child.0.try_wait().expect("watch process status").is_none(),
+                "resident watcher exited before indexing {needle}: {logs}"
+            );
+            let result = search(home, data, needle);
+            let count = content_hit_count(&result, needle);
+            assert!(count <= 1, "duplicate canonical search hit: {result}");
+            if count == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lost watch update {needle}: {logs}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    #[cfg(unix)]
+    fn append_user(path: &Path, needle: &str) {
+        use std::io::Write;
+
+        let message = serde_json::json!({
+            "timestamp": "2025-09-30T15:43:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": needle}]
+            }
+        });
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open source for an actual append");
+        writeln!(file, "{message}").expect("append complete source event");
+    }
+
+    #[cfg(unix)]
+    fn append_claude_user(path: &Path, needle: &str, session_id: &str) {
+        use std::io::Write;
+
+        let message = serde_json::json!({
+            "type": "user", "cwd": "/workspace", "sessionId": session_id,
+            "message": {"role": "user", "content": needle},
+            "timestamp": "2025-11-12T18:32:00.000Z"
+        });
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open Claude source for append");
+        writeln!(file, "{message}").expect("append complete Claude source event");
+    }
+
+    #[cfg(unix)]
+    fn snapshot_mirror(data: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::time::SystemTime)> {
+        let root = data.join("raw-mirror/v1");
+        let mut paths = vec![root.join(".usage-generation")];
+        for directory in ["manifests", "capture-cache", "blobs"] {
+            for entry in walkdir::WalkDir::new(root.join(directory)) {
+                let entry = entry.expect("enumerate preserved mirror files");
+                if entry.file_type().is_file() {
+                    paths.push(entry.into_path());
+                }
+            }
+        }
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::read(&path).expect("read preserved mirror file");
+                let modified = fs::metadata(&path)
+                    .expect("preserved mirror metadata")
+                    .modified()
+                    .expect("preserved mirror modification time");
+                (path, bytes, modified)
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn assert_openclaw_watch_preserves_historical_activity(state_override: bool) {
+        use coding_agent_search::franken_sync::{Connection, FrankenError};
+        use coding_agent_search::franken_sync::compat::ParamValue;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const OLD: i64 = 1_780_000_000_000;
+        const SEED: &str = "History title\nopenclawwatchseedclock";
+        const EARLIER: &str = "Earlier title\nopenclawwatcholdhistoryclock";
+        const APPEND: &str = "openclawwatchhistoricalappendclock";
+        const WAL_APPEND: &str = "openclawwatchwalhistoryclock";
+        const FRESH: &str = "Fresh title\nopenclawwatchfreshclock";
+        const LATE_SEED: &str = "Late title\nopenclawwatchlateagentseed";
+        const LATE_APPEND: &str = "openclawwatchlateagentwal";
+
+        fn insert(writer: &Connection, session: &str, seq: i64, at: i64, content: &str) {
+            let event = serde_json::json!({
+                "type": "message", "message": {"role": "user", "content": content}
+            })
+            .to_string();
+            writer
+                .execute_compat(
+                    "INSERT INTO transcript_events VALUES (?1, ?2, ?3, ?4)",
+                    &[
+                        ParamValue::from(session),
+                        ParamValue::from(seq),
+                        ParamValue::from(event.as_str()),
+                        ParamValue::from(at),
+                    ],
+                )
+                .expect("commit provider transcript event");
+        }
+
+        fn provider_bundle(database: &Path) -> Vec<Option<(Vec<u8>, SystemTime)>> {
+            ["", "-wal", "-shm"]
+                .into_iter()
+                .map(|suffix| {
+                    let mut name = database.as_os_str().to_os_string();
+                    name.push(suffix);
+                    let path = std::path::PathBuf::from(name);
+                    match fs::read(&path) {
+                        Ok(bytes) => Some((
+                            bytes,
+                            fs::metadata(&path).unwrap().modified().unwrap(),
+                        )),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => panic!("cannot snapshot {}: {error}", path.display()),
+                    }
+                })
+                .collect()
+        }
+
+        fn canonical_rows(data: &Path) -> Vec<(i64, String, String, i64, i64, String, i64)> {
+            let storage = SqliteStorage::open_readonly(&data.join("agent_search.db"))
+                .expect("inspect canonical history");
+            storage
+                .raw()
+                .query_map_collect(
+                    "SELECT c.id, c.external_id, c.source_path, m.id, m.idx, m.content, m.created_at \
+                     FROM conversations c JOIN messages m ON m.conversation_id = c.id \
+                     ORDER BY c.id, m.idx",
+                    &[],
+                    |row| {
+                        Ok((
+                            row.get_typed(0)?,
+                            row.get_typed(1)?,
+                            row.get_typed(2)?,
+                            row.get_typed(3)?,
+                            row.get_typed(4)?,
+                            row.get_typed(5)?,
+                            row.get_typed(6)?,
+                        ))
+                    },
+                )
+                .expect("read canonical message identities")
+        }
+
+        fn wait_for_database_polling(child: &mut WatchChild, log: &Path, database: &Path) {
+            let expected = format!(
+                "polling {} for database commits",
+                database.parent().unwrap().display()
+            );
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let logs = fs::read_to_string(log).expect("read database poll enrollment");
+                assert!(
+                    child.0.try_wait().expect("watch status during enrollment").is_none(),
+                    "watcher exited before database poll enrollment: {logs}"
+                );
+                if logs.contains(&expected) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "database never enrolled in polling: {expected}: {logs}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        let home = TempDir::new().expect("isolated OpenClaw watch home");
+        let canonical_home = fs::canonicalize(home.path()).expect("canonical fixture home");
+        let data = canonical_home.as_path().join("cass-data");
+        let state_dir = canonical_home.as_path().join(".openclaw");
+        let database = state_dir.join("agents/openclaw/agent/openclaw-agent.sqlite");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let seed_writer = Connection::open(database.to_string_lossy().into_owned()).unwrap();
+        seed_writer.execute("PRAGMA journal_mode = DELETE").unwrap();
+        seed_writer
+            .execute(
+                "CREATE TABLE transcript_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL, \
+                 event_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, seq))",
+            )
+            .unwrap();
+        insert(&seed_writer, "historical", 1, OLD + 1_000, SEED);
+        insert(&seed_writer, "earlier", 1, OLD - 90_000, EARLIER);
+        seed_writer.close().unwrap();
+        assert_cmd::Command::from_std(cass(canonical_home.as_path(), &data))
+            .env("CASS_RAW_MIRROR_MIN_FREE_BYTES", "0")
+            .args(["index", "--full", "--json", "--no-progress-events"])
+            .timeout(Duration::from_secs(120))
+            .assert()
+            .success();
+        let initial = canonical_rows(&data);
+        assert_eq!(initial.len(), 2);
+        let writer = Connection::open(database.to_string_lossy().into_owned()).unwrap();
+        writer.execute("PRAGMA journal_mode = WAL").unwrap();
+        writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+
+        let override_path = state_dir.to_string_lossy().into_owned();
+        let mut environment = vec![("CASS_RAW_MIRROR_MIN_FREE_BYTES", "0")];
+        if state_override {
+            environment.push(("OPENCLAW_STATE_DIR", override_path.as_str()));
+        }
+        let (mut child, log) =
+            start_watch_with_env(canonical_home.as_path(), &data, true, &environment);
+        // Linux native events can hide missing broad-root polling. Require the
+        // actual fallback enrollment on every platform before committing.
+        wait_for_database_polling(&mut child, &log, &database);
+        let before_commit = provider_bundle(&database);
+        let fresh_at = i64::try_from(
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis(),
+        )
+        .unwrap();
+        assert!(OLD + 3_000 < fresh_at - 10_000);
+        insert(&writer, "historical", 2, OLD + 2_000, APPEND);
+        insert(&writer, "fresh-control", 1, fresh_at, FRESH);
+        // An ordinary watcher read can briefly own a WAL reader mark.
+        // Retry only busy checkpoint outcomes, never the committed inserts.
+        let checkpoint_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(
+                child.0.try_wait().expect("watcher status during checkpoint").is_none(),
+                "watcher exited before provider checkpoint completed"
+            );
+            let checkpoint: Result<Vec<(i64, i64, i64)>, FrankenError> =
+                writer.query_map_collect("PRAGMA wal_checkpoint(TRUNCATE)", &[], |row| {
+                    Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?))
+                });
+            match &checkpoint {
+                Ok(rows) if rows.as_slice() == [(0, 0, 0)] => break,
+                Ok(rows) if matches!(rows.as_slice(), [(1, _, _)]) => {}
+                Err(FrankenError::Busy) => {}
+                _ => panic!("unexpected provider checkpoint outcome: {checkpoint:?}"),
+            }
+            assert!(
+                Instant::now() < checkpoint_deadline,
+                "provider checkpoint remained busy: {checkpoint:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Keep main-DB mtime behind the published watch watermark. A later
+        // WAL-only notification must not depend on that older main-file mtime.
+        let database_at = u64::try_from(fresh_at - 10_000).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&database)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(database_at))
+            .unwrap();
+        let checkpointed = provider_bundle(&database);
+        assert_ne!(checkpointed[0], before_commit[0]);
+        wait_for_hit(&mut child, canonical_home.as_path(), &data, &log, "openclawwatchfreshclock");
+        wait_for_hit(&mut child, canonical_home.as_path(), &data, &log, APPEND);
+        assert_eq!(provider_bundle(&database), checkpointed);
+
+        let watermark_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state: Value = match fs::read(data.join("watch_state.json")) {
+                Ok(bytes) => serde_json::from_slice(&bytes).expect("watch-state JSON"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+                Err(error) => panic!("cannot read watch state: {error}"),
+            };
+            if state["m"]["ow"].as_i64().is_some_and(|value| value >= fresh_at) {
+                break;
+            }
+            assert!(Instant::now() < watermark_deadline, "watch watermark: {state}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        insert(&writer, "historical", 3, OLD + 3_000, WAL_APPEND);
+        let wal_committed = provider_bundle(&database);
+        assert_eq!(wal_committed[0], checkpointed[0], "main DB must not change");
+        assert_ne!(wal_committed[1], checkpointed[1]);
+        assert!(wal_committed[1].as_ref().unwrap().0.len() > 32);
+        wait_for_hit(&mut child, canonical_home.as_path(), &data, &log, WAL_APPEND);
+        assert_eq!(provider_bundle(&database), wal_committed);
+
+        let late_provider = if state_override {
+            // Install a complete new agent store under the already-watched
+            // broad root. Preparing it outside that root avoids exposing a
+            // half-created schema to an unrelated native notification.
+            let staged_agent = canonical_home.join("late-agent-staging");
+            let staged_database = staged_agent.join("agent/openclaw-agent.sqlite");
+            fs::create_dir_all(staged_database.parent().unwrap()).unwrap();
+            let late_seed_writer =
+                Connection::open(staged_database.to_string_lossy().into_owned()).unwrap();
+            late_seed_writer.execute("PRAGMA journal_mode = DELETE").unwrap();
+            late_seed_writer
+                .execute(
+                    "CREATE TABLE transcript_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL, \
+                     event_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, seq))",
+                )
+                .unwrap();
+            insert(&late_seed_writer, "historical", 1, OLD - 60_000, LATE_SEED);
+            // Persist WAL mode before any watcher can contend with the change.
+            late_seed_writer.execute("PRAGMA journal_mode = WAL").unwrap();
+            late_seed_writer.close().unwrap();
+            let late_agent = state_dir.join("agents/late");
+            fs::rename(&staged_agent, &late_agent).unwrap();
+            let late_database = late_agent.join("agent/openclaw-agent.sqlite");
+            let late_writer =
+                Connection::open(late_database.to_string_lossy().into_owned()).unwrap();
+            late_writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+            let late_seeded = provider_bundle(&late_database);
+
+            wait_for_database_polling(&mut child, &log, &late_database);
+            wait_for_hit(
+                &mut child,
+                canonical_home.as_path(),
+                &data,
+                &log,
+                "openclawwatchlateagentseed",
+            );
+            assert_eq!(provider_bundle(&late_database), late_seeded);
+            fs::File::options()
+                .write(true)
+                .open(&late_database)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_millis(database_at))
+                .unwrap();
+            let late_before = provider_bundle(&late_database);
+            insert(&late_writer, "historical", 2, OLD - 59_000, LATE_APPEND);
+            let late_committed = provider_bundle(&late_database);
+            assert_eq!(late_committed[0], late_before[0], "late commit must remain WAL-only");
+            assert_ne!(late_committed[1], late_before[1]);
+            assert!(late_committed[1].as_ref().unwrap().0.len() > 32);
+            wait_for_hit(
+                &mut child,
+                canonical_home.as_path(),
+                &data,
+                &log,
+                LATE_APPEND,
+            );
+            assert_eq!(provider_bundle(&late_database), late_committed);
+            for needle in ["openclawwatchlateagentseed", LATE_APPEND] {
+                assert_eq!(
+                    content_hit_count(&search(canonical_home.as_path(), &data, needle), needle),
+                    1,
+                    "newly discovered agent history must remain searchable: {needle}"
+                );
+            }
+            Some((late_writer, late_database, late_committed))
+        } else {
+            None
+        };
+        assert_eq!(provider_bundle(&database), wal_committed);
+
+        for needle in [
+            "openclawwatchseedclock",
+            "openclawwatcholdhistoryclock",
+            "openclawwatchfreshclock",
+            APPEND,
+            WAL_APPEND,
+        ] {
+            assert_eq!(
+                content_hit_count(&search(canonical_home.as_path(), &data, needle), needle),
+                1,
+                "each historical or new message must remain searchable once: {needle}"
+            );
+        }
+        child.0.kill().expect("stop watcher before canonical inspection");
+        child.0.wait().expect("reap watcher");
+
+        let after = canonical_rows(&data);
+        assert_eq!(
+            after.len(),
+            if state_override { 7 } else { 5 },
+            "no hidden or duplicate canonical messages"
+        );
+        assert!(initial.iter().all(|row| after.contains(row)));
+        assert_eq!(
+            after.iter().map(|row| row.0).collect::<std::collections::BTreeSet<_>>().len(),
+            if state_override { 4 } else { 3 }
+        );
+        let canonical_source = fs::canonicalize(&database).unwrap();
+        let canonical_late_source = late_provider
+            .as_ref()
+            .map(|(_, database, _)| fs::canonicalize(database).unwrap());
+        assert!(after.iter().all(|row| {
+            let source = fs::canonicalize(&row.2).unwrap();
+            if row.1 == "late/historical" {
+                canonical_late_source.as_ref() == Some(&source)
+            } else {
+                source == canonical_source
+            }
+        }));
+        let historical: Vec<_> = after
+            .iter()
+            .filter(|row| row.1 == "historical")
+            .map(|row| (row.4, row.5.as_str(), row.6))
+            .collect();
+        assert_eq!(
+            historical,
+            [(0, SEED, OLD + 1_000), (1, APPEND, OLD + 2_000), (2, WAL_APPEND, OLD + 3_000)]
+        );
+        if state_override {
+            let late_history: Vec<_> = after
+                .iter()
+                .filter(|row| row.1 == "late/historical")
+                .map(|row| (row.4, row.5.as_str(), row.6))
+                .collect();
+            assert_eq!(
+                late_history,
+                [(0, LATE_SEED, OLD - 60_000), (1, LATE_APPEND, OLD - 59_000)]
+            );
+        }
+        let watch_state = fs::read(data.join("watch_state.json")).unwrap();
+        for _ in 0..2 {
+            assert_cmd::Command::from_std(cass(canonical_home.as_path(), &data))
+                .env("CASS_RAW_MIRROR_MIN_FREE_BYTES", "0")
+                .args(["index", "--watch-once"])
+                .arg(&database)
+                .args(["--json", "--no-progress-events"])
+                .timeout(Duration::from_secs(120))
+                .assert()
+                .success();
+            assert_eq!(canonical_rows(&data), after, "unchanged refresh is idempotent");
+            assert_eq!(fs::read(data.join("watch_state.json")).unwrap(), watch_state);
+            assert_eq!(provider_bundle(&database), wal_committed);
+            if let Some((_, late_database, late_snapshot)) = &late_provider {
+                assert_eq!(provider_bundle(late_database), *late_snapshot);
+            }
+        }
+        writer.close_without_checkpoint().unwrap();
+        if let Some((late_writer, _, _)) = late_provider {
+            late_writer.close_without_checkpoint().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_openclaw_native_commits_with_historical_activity_are_searchable() {
+        assert_openclaw_watch_preserves_historical_activity(false);
+    }
+
+    // The state override supplies a broad agents root; both its initial store
+    // and a later-created agent must enroll in held-open WAL polling.
+    #[cfg(unix)]
+    #[test]
+    fn watch_openclaw_state_override_preserves_historical_activity() {
+        assert_openclaw_watch_preserves_historical_activity(true);
+    }
+
     fn assert_deferred_source_retried(skipped_at_startup: bool, streaming: bool) {
         let home = indexed_watch_home();
         let data = home.path().join("cass-data");
-        let deferred = home.path().join(".codex/sessions/rollout-deferred.jsonl");
+        // Claude retains whole-source deferral. Complete guarded Codex reads
+        // have their own positive/partial-tail regression below (GH #563).
+        let deferred = home.path().join(".claude/projects/-test/deferred.jsonl");
+        fs::create_dir_all(deferred.parent().unwrap()).unwrap();
         if skipped_at_startup {
-            write_codex_session(&deferred, "deferredwatchneedle", "deferred-watch");
+            write_claude_session_with_id(&deferred, "deferredwatchneedle", "deferred-watch");
         }
         let (mut child, log_path) = start_watch(home.path(), &data, streaming);
         if !skipped_at_startup {
             // Exactly one source write after the actual watcher is installed.
             // Neither this source nor its directory is touched again.
-            write_codex_session(&deferred, "deferredwatchneedle", "deferred-watch");
+            write_claude_session_with_id(&deferred, "deferredwatchneedle", "deferred-watch");
         }
         let before = fs::read(&deferred).expect("deferred source bytes");
         let modified = fs::metadata(&deferred)
@@ -159,7 +649,7 @@ mod deferred_watch_sources {
             let skips = logs
                 .lines()
                 .filter(|line| {
-                    line.contains("rollout-deferred.jsonl")
+                    line.contains("deferred.jsonl")
                         && line
                             .contains("skipping session source that appears to be actively written")
                 })
@@ -221,11 +711,12 @@ mod deferred_watch_sources {
     fn watch_retains_writer_held_source_after_another_deferred_source_is_indexed() {
         let home = indexed_watch_home();
         let data = home.path().join("cass-data");
-        let sessions = home.path().join(".codex/sessions");
-        let completed = sessions.join("rollout-completed.jsonl");
-        let held = sessions.join("rollout-held.jsonl");
-        write_codex_session(&completed, "completedwatchneedle", "completed-watch");
-        write_codex_session(&held, "heldwatchneedle", "held-watch");
+        let sessions = home.path().join(".claude/projects/-test");
+        fs::create_dir_all(&sessions).unwrap();
+        let completed = sessions.join("completed.jsonl");
+        let held = sessions.join("held.jsonl");
+        write_claude_session_with_id(&completed, "completedwatchneedle", "completed-watch");
+        write_claude_session_with_id(&held, "heldwatchneedle", "held-watch");
         let writer = fs::OpenOptions::new()
             .append(true)
             .open(&held)
@@ -259,7 +750,7 @@ mod deferred_watch_sources {
             let writer_skips = logs
                 .lines()
                 .filter(|line| {
-                    line.contains("rollout-held.jsonl")
+                    line.contains("held.jsonl")
                         && line.contains("WritableFileDescriptor")
                         && line
                             .contains("skipping session source that appears to be actively written")
@@ -278,7 +769,7 @@ mod deferred_watch_sources {
             std::thread::sleep(Duration::from_millis(500));
         }
         let logs = fs::read_to_string(&log_path).expect("read watch deferral evidence");
-        for source in ["rollout-completed.jsonl", "rollout-held.jsonl"] {
+        for source in ["completed.jsonl", "held.jsonl"] {
             assert!(
                 logs.lines().any(|line| {
                     line.contains(source)
@@ -326,6 +817,948 @@ mod deferred_watch_sources {
             fs::metadata(&held).unwrap().modified().unwrap(),
             held_modified
         );
+    }
+
+    // The real cass child sees this test process's append descriptor in /proc.
+    // No writer-close event is allowed to make either positive assertion pass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_codex_with_held_writer_indexes_and_retries_unterminated_watch_tail() {
+        use std::io::Write;
+
+        fn canonical_messages(data: &Path, source: &Path) -> Vec<(i64, i64, i64, String)> {
+            let storage = SqliteStorage::open_readonly(&data.join("agent_search.db"))
+                .expect("read held-writer canonical history");
+            storage
+                .raw()
+                .query_map_collect(
+                    "SELECT c.id, m.id, m.idx, m.content \
+                     FROM conversations c JOIN messages m ON m.conversation_id = c.id \
+                     WHERE c.source_path = ?1 ORDER BY c.id, m.idx",
+                    &[source.to_string_lossy().as_ref().into()],
+                    |row| {
+                        Ok((
+                            row.get_typed(0)?,
+                            row.get_typed(1)?,
+                            row.get_typed(2)?,
+                            row.get_typed(3)?,
+                        ))
+                    },
+                )
+                .expect("read canonical source identities")
+        }
+
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let source = home
+            .path()
+            .join(".codex/sessions/rollout-idle-writer.jsonl");
+        write_codex_session(&source, "heldcodexinitialneedle", "held-codex");
+        let mut writer = fs::OpenOptions::new().append(true).open(&source).unwrap();
+        writer
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
+        let bytes = fs::read(&source).unwrap();
+        let modified = fs::metadata(&source).unwrap().modified().unwrap();
+        assert_cmd::Command::from_std(cass(home.path(), &data))
+            .args(["index", "--json", "--no-progress-events"])
+            .timeout(Duration::from_secs(120))
+            .assert()
+            .success();
+        assert_eq!(
+            content_hit_count(
+                &search(home.path(), &data, "heldcodexinitialneedle"),
+                "heldcodexinitialneedle"
+            ),
+            1
+        );
+        let initial_rows = canonical_messages(&data, &source);
+        assert_eq!(initial_rows.len(), 2);
+
+        // An unchanged rerun must retain the same conversation/message IDs,
+        // even though the provider still holds its source open for appending.
+        assert_cmd::Command::from_std(cass(home.path(), &data))
+            .args(["index", "--json", "--no-progress-events"])
+            .timeout(Duration::from_secs(120))
+            .assert()
+            .success();
+        assert_eq!(canonical_messages(&data, &source), initial_rows);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::metadata(&source).unwrap().modified().unwrap(), modified);
+
+        let (mut watcher, log_path) = start_watch_with_env(
+            home.path(),
+            &data,
+            true,
+            &[("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "3600")],
+        );
+        let append = serde_json::json!({
+            "timestamp":"2025-09-30T15:45:00.000Z",
+            "type":"response_item",
+            "payload":{"type":"message","role":"user","content":[
+                {"type":"input_text","text":"heldcodexappendneedle"}
+            ]}
+        })
+        .to_string();
+        let split = append.len() - 1;
+        writer.write_all(&append.as_bytes()[..split]).unwrap();
+        writer.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let logs = fs::read_to_string(&log_path).unwrap();
+            assert!(watcher.0.try_wait().unwrap().is_none(), "{logs}");
+            if logs.lines().any(|line| {
+                line.contains("rollout-idle-writer.jsonl")
+                    && line.contains("skipping session source that appears to be actively written")
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unfinished source was not deferred: {logs}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            content_hit_count(
+                &search(home.path(), &data, "heldcodexappendneedle"),
+                "heldcodexappendneedle"
+            ),
+            0
+        );
+        assert_eq!(canonical_messages(&data, &source), initial_rows);
+
+        writer.write_all(&append.as_bytes()[split..]).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+        wait_for_hit(
+            &mut watcher,
+            home.path(),
+            &data,
+            &log_path,
+            "heldcodexappendneedle",
+        );
+        let final_rows = canonical_messages(&data, &source);
+        assert_eq!(final_rows.len(), 3);
+        assert_eq!(&final_rows[..2], initial_rows.as_slice());
+        assert_eq!(
+            final_rows
+                .iter()
+                .filter(|row| row.3 == "heldcodexappendneedle")
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read(&source).unwrap(),
+            [bytes, append.into_bytes(), vec![b'\n']].concat()
+        );
+        drop(writer);
+    }
+
+    /// GH #538: exercise a resident watcher, including repeated source discovery
+    /// and recovery after interruption. The raw-mirror unit workload covers the
+    /// reporter's 20,816-file inventory; this test keeps 128 real preserved
+    /// sources alongside a small canonical archive so DB fixture creation does
+    /// not hide the watch-cycle behavior under test.
+    // The persisted capture cache has strong inode/ctime fingerprints on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn gh538_live_watch_preserves_idle_mirror_and_recovers_repeated_updates() {
+        use coding_agent_search::raw_mirror::{RawMirrorCaptureInput, capture_source_file};
+
+        const STALL_ABORT_SECS: u64 = 20;
+
+        fn age_source(path: &Path, seconds: u64) {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open fixture for timestamp update")
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds)),
+                )
+                .expect("set fixture modification time");
+        }
+
+        fn staging_modified(data: &Path) -> std::time::SystemTime {
+            fs::metadata(data.join("raw-mirror/v1/tmp"))
+                .expect("mirror staging directory")
+                .modified()
+                .expect("staging directory modification time")
+        }
+
+        fn capture_count(logs: &str) -> usize {
+            logs.lines()
+                .filter(|line| {
+                    line.contains("captured discovered provider source into raw mirror before connector parse")
+                })
+                .count()
+        }
+
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let archived_sources = home.path().join("preserved-sources");
+        fs::create_dir(&archived_sources).expect("preserved fixture directory");
+        for index in 0..128 {
+            let source = archived_sources.join(format!("rollout-{index:04}.jsonl"));
+            write_codex_session(
+                &source,
+                &format!("preservedsource{index:04}"),
+                &format!("preserved-source-{index:04}"),
+            );
+            capture_source_file(RawMirrorCaptureInput {
+                data_dir: &data,
+                provider: "codex",
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &source,
+                db_links: &[],
+            })
+            .expect("capture real archived source");
+        }
+        let expected_idle_mirror = snapshot_mirror(&data);
+        let expected_idle_staging = staging_modified(&data);
+        assert!(
+            expected_idle_mirror.len() >= 388,
+            "fixture must contain 129 manifests, their source caches/blobs, and its generation fence"
+        );
+
+        let stall_abort_secs = STALL_ABORT_SECS.to_string();
+        let environment = [
+            ("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0"),
+            ("CASS_INDEX_STALL_DETECT_SECS", "5"),
+            ("CASS_INDEX_STALL_ABORT_SECS", stall_abort_secs.as_str()),
+            ("CASS_INDEX_FINALIZE_ABORT_SECS", stall_abort_secs.as_str()),
+            ("RUST_LOG", "info,coding_agent_search::indexer=debug"),
+        ];
+        let (mut child, log_path) = start_watch_with_env(home.path(), &data, true, &environment);
+        let watch_started = Instant::now();
+        let sessions = home.path().join(".codex/sessions");
+
+        // Each marker generates a real filesystem notification under the
+        // watched root. Its old timestamp admits rediscovery of the unchanged
+        // baseline without modifying that source's strong cache fingerprint.
+        // An unrelated suffix keeps the marker out of the connector's input.
+        // Keep doing real discovery work beyond the configured abort window,
+        // even when the first three cycles finish quickly on this machine.
+        let mut cycle = 0;
+        while cycle < 3 || watch_started.elapsed() <= Duration::from_secs(STALL_ABORT_SECS) {
+            let previous = capture_count(&fs::read_to_string(&log_path).unwrap());
+            let marker = sessions.join(format!("rediscover-{cycle}.marker"));
+            fs::write(&marker, b"root discovery notification").expect("emit filesystem event");
+            age_source(&marker, 1_600_000_000);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let logs = fs::read_to_string(&log_path).expect("read capture evidence");
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "watch exited: {logs}"
+                );
+                if capture_count(&logs) > previous {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "duplicate discovery never ran: {logs}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(
+                snapshot_mirror(&data),
+                expected_idle_mirror,
+                "unchanged discovery cycle {cycle} rewrote preserved evidence or its mutation fence"
+            );
+            assert_eq!(
+                staging_modified(&data),
+                expected_idle_staging,
+                "unchanged discovery cycle {cycle} created transient staging work"
+            );
+            cycle += 1;
+        }
+
+        let live = sessions.join("rollout-gh538-live.jsonl");
+        write_codex_session(&live, "watchnewgh538", "gh538-live");
+        wait_for_hit(&mut child, home.path(), &data, &log_path, "watchnewgh538");
+        for needle in ["watchappendonegh538", "watchappendtwogh538"] {
+            append_user(&live, needle);
+            wait_for_hit(&mut child, home.path(), &data, &log_path, needle);
+        }
+        assert_ne!(
+            fs::read(data.join("raw-mirror/v1/.usage-generation")).unwrap(),
+            expected_idle_mirror
+                .iter()
+                .find(|(path, _, _)| path.ends_with(".usage-generation"))
+                .unwrap()
+                .1,
+            "actual source changes must advance the mutation fence"
+        );
+        assert_eq!(
+            content_hit_count(
+                &search(home.path(), &data, "baselinewatch"),
+                "baselinewatch"
+            ),
+            1,
+            "replayed discovery must preserve the baseline without duplication"
+        );
+        // An interrupted resident process must release its leases, and a
+        // successor must discover an append made while no watcher was alive.
+        child.0.kill().expect("interrupt resident watcher");
+        child.0.wait().expect("reap interrupted resident watcher");
+        append_user(&live, "watchrestartgh538");
+        let (mut restarted, restart_log) =
+            start_watch_with_env(home.path(), &data, true, &environment);
+        wait_for_hit(
+            &mut restarted,
+            home.path(),
+            &data,
+            &restart_log,
+            "watchrestartgh538",
+        );
+        append_user(&live, "watchafterrestartgh538");
+        wait_for_hit(
+            &mut restarted,
+            home.path(),
+            &data,
+            &restart_log,
+            "watchafterrestartgh538",
+        );
+        for needle in [
+            "watchnewgh538",
+            "watchappendonegh538",
+            "watchappendtwogh538",
+        ] {
+            assert_eq!(
+                content_hit_count(&search(home.path(), &data, needle), needle),
+                1,
+                "restart lost or duplicated an earlier watch update"
+            );
+        }
+        let logs = fs::read_to_string(&restart_log).expect("read recovered watcher log");
+        assert!(
+            !logs.contains("index-stalled"),
+            "recovered watcher stalled: {logs}"
+        );
+        assert!(restarted.0.try_wait().unwrap().is_none());
+        for (path, bytes, modified) in expected_idle_mirror {
+            if path.ends_with(".usage-generation") {
+                continue;
+            }
+            assert_eq!(
+                fs::read(&path).expect("preserved mirror evidence after restart"),
+                bytes,
+                "watch updates or recovery modified archived evidence: {}",
+                path.display()
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().modified().unwrap(),
+                modified,
+                "watch updates or recovery rewrote archived evidence: {}",
+                path.display()
+            );
+        }
+    }
+
+    /// A full raw mirror must not block provider ingestion. Exercise startup,
+    /// native notifications and restart
+    /// with capture actually refused throughout, then inspect canonical rows
+    /// as well as lexical hits so de-duplicated search results cannot hide
+    /// duplicated conversations or messages in storage.
+    #[cfg(unix)]
+    #[test]
+    fn gh538_live_watch_ingests_startup_append_and_restart_over_mirror_cap() {
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let sessions = home.path().join(".codex/sessions");
+        let baseline = sessions.join("rollout-baseline.jsonl");
+        let preserved = snapshot_mirror(&data);
+        assert!(
+            preserved.len() >= 4,
+            "the baseline must have a real manifest, source cache, blob and generation"
+        );
+        let environment = [
+            ("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0"),
+            ("CASS_RAW_MIRROR_MAX_BYTES", "1"),
+            ("CASS_RAW_MIRROR_MIN_FREE_BYTES", "67108864"),
+        ];
+
+        // These changes predate native watcher registration. No standalone
+        // index command is run after this point, including across restarts.
+        append_user(&baseline, "capbaselineappendgh538");
+        let startup = sessions.join("rollout-cap-startup.jsonl");
+        write_codex_session(&startup, "capstartupgh538", "cap-startup-gh538");
+        let projects = home.path().join(".claude/projects");
+        let startup_project = projects.join("cap-startup");
+        fs::create_dir_all(&startup_project).expect("Claude project present before startup");
+        let claude_startup = startup_project.join("cap-startup.jsonl");
+        write_claude_session_with_id(
+            &claude_startup,
+            "claudequotaopen538",
+            "claude-cap-startup-gh538",
+        );
+        let (mut child, log_path) = start_watch_with_env(home.path(), &data, true, &environment);
+        for needle in [
+            "capbaselineappendgh538",
+            "capstartupgh538",
+            "claudequotaopen538",
+        ] {
+            wait_for_hit(&mut child, home.path(), &data, &log_path, needle);
+        }
+
+        // A directory created after native watcher installation and a sibling
+        // subsequently created in that same directory exercise both event
+        // shapes from the report. Payload times remain older than ingestion.
+        let nested = sessions.join("2026/10/31");
+        fs::create_dir_all(&nested).expect("create new watched source directory");
+        let live = nested.join("rollout-cap-live.jsonl");
+        write_codex_session(&live, "caplivegh538", "cap-live-gh538");
+        wait_for_hit(&mut child, home.path(), &data, &log_path, "caplivegh538");
+        let sibling = nested.join("rollout-cap-sibling.jsonl");
+        write_codex_session(&sibling, "capsiblinggh538", "cap-sibling-gh538");
+        wait_for_hit(&mut child, home.path(), &data, &log_path, "capsiblinggh538");
+        for needle in ["capappendonegh538", "capappendtwogh538"] {
+            append_user(&live, needle);
+            wait_for_hit(&mut child, home.path(), &data, &log_path, needle);
+        }
+        let live_project = projects.join("cap-live");
+        fs::create_dir(&live_project).expect("new Claude project while watcher is resident");
+        let claude_live = live_project.join("cap-live.jsonl");
+        write_claude_session_with_id(&claude_live, "claudequotalive538", "claude-cap-live-gh538");
+        wait_for_hit(
+            &mut child,
+            home.path(),
+            &data,
+            &log_path,
+            "claudequotalive538",
+        );
+        for needle in ["claudequotaone538", "claudequotatwo538"] {
+            append_claude_user(&claude_live, needle, "claude-cap-live-gh538");
+            wait_for_hit(&mut child, home.path(), &data, &log_path, needle);
+        }
+        let first_logs = fs::read_to_string(&log_path).expect("first watch evidence");
+        assert!(
+            first_logs.contains("raw_mirror_capture_paused"),
+            "the fixture must reach a real cap refusal: {first_logs}"
+        );
+        child.0.kill().expect("interrupt watcher between updates");
+        child.0.wait().expect("reap interrupted watcher");
+
+        append_user(&live, "caprestartgh538");
+        append_claude_user(
+            &claude_live,
+            "claudequotarestart538",
+            "claude-cap-live-gh538",
+        );
+        let offline_dir = sessions.join("2026/11/01");
+        fs::create_dir_all(&offline_dir).expect("new source directory while watcher is stopped");
+        let offline = offline_dir.join("rollout-cap-offline.jsonl");
+        write_codex_session(&offline, "capofflinegh538", "cap-offline-gh538");
+        let (mut restarted, restart_log) =
+            start_watch_with_env(home.path(), &data, true, &environment);
+        for needle in [
+            "caprestartgh538",
+            "capofflinegh538",
+            "claudequotarestart538",
+        ] {
+            wait_for_hit(&mut restarted, home.path(), &data, &restart_log, needle);
+        }
+        append_user(&live, "capafterrestartgh538");
+        wait_for_hit(
+            &mut restarted,
+            home.path(),
+            &data,
+            &restart_log,
+            "capafterrestartgh538",
+        );
+        append_claude_user(&claude_live, "claudequotaafter538", "claude-cap-live-gh538");
+        wait_for_hit(
+            &mut restarted,
+            home.path(),
+            &data,
+            &restart_log,
+            "claudequotaafter538",
+        );
+        for needle in [
+            "baselinewatch",
+            "capbaselineappendgh538",
+            "capstartupgh538",
+            "caplivegh538",
+            "capsiblinggh538",
+            "capappendonegh538",
+            "capappendtwogh538",
+            "caprestartgh538",
+            "capofflinegh538",
+            "capafterrestartgh538",
+            "claudequotaopen538",
+            "claudequotalive538",
+            "claudequotaone538",
+            "claudequotatwo538",
+            "claudequotarestart538",
+            "claudequotaafter538",
+        ] {
+            assert_eq!(
+                content_hit_count(&search(home.path(), &data, needle), needle),
+                1,
+                "old and new content must remain searchable exactly once: {needle}"
+            );
+        }
+        let status = assert_cmd::Command::from_std(cass(home.path(), &data))
+            .args(["status", "--json"])
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("status after searchable publication");
+        assert!(
+            status.status.success(),
+            "status failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let status: Value = serde_json::from_slice(&status.stdout).expect("status JSON");
+        assert_eq!(status["pending"]["watch_active"], true, "{status}");
+        assert_eq!(status["pending"]["sessions"], 0, "{status}");
+        assert_eq!(status["index"]["status"], "ready", "{status}");
+        // The five Codex fixture conversations each contain one
+        // "acknowledged" assistant message. They remain canonical evidence
+        // but are intentionally excluded from lexical search as hard noise.
+        assert_eq!(status["database"]["messages"], 23, "{status}");
+        assert_eq!(status["index"]["documents"], 18, "{status}");
+        assert_eq!(status["index"]["live_documents"], 18, "{status}");
+        assert_eq!(
+            content_hit_count(&search(home.path(), &data, "ready"), "ready"),
+            2,
+            "both Claude assistant bodies must remain searchable"
+        );
+        assert_eq!(
+            content_hit_count(&search(home.path(), &data, "acknowledged"), "acknowledged"),
+            0,
+            "canonical acknowledgements must stay out of the lexical sink"
+        );
+
+        let restarted_logs = fs::read_to_string(&restart_log).expect("restart watch evidence");
+        assert!(
+            restarted_logs.contains("raw_mirror_capture_paused"),
+            "capture must remain refused after restart: {restarted_logs}"
+        );
+        assert!(
+            !restarted_logs.contains("index-stalled"),
+            "{restarted_logs}"
+        );
+        restarted
+            .0
+            .kill()
+            .expect("stop watcher before canonical inspection");
+        restarted
+            .0
+            .wait()
+            .expect("reap watcher before canonical inspection");
+
+        let storage = SqliteStorage::open_readonly(&data.join("agent_search.db"))
+            .expect("inspect canonical archive after watcher exit");
+        let source_paths: Vec<String> = storage
+            .raw()
+            .query_map_collect("SELECT source_path FROM conversations", &[], |row| {
+                row.get_typed(0)
+            })
+            .expect("read canonical conversation identities");
+        assert_eq!(
+            source_paths.len(),
+            7,
+            "no duplicate canonical conversations"
+        );
+        let rows: Vec<(String, String)> = storage
+            .raw()
+            .query_map_collect(
+                "SELECT c.source_path, m.content FROM conversations c \
+                 JOIN messages m ON m.conversation_id = c.id ORDER BY c.id, m.idx",
+                &[],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+            )
+            .expect("read every canonical message, including repeated assistant text");
+        let expected: [(&Path, &[&str]); 7] = [
+            (
+                &baseline,
+                &["baselinewatch", "acknowledged", "capbaselineappendgh538"],
+            ),
+            (&startup, &["capstartupgh538", "acknowledged"]),
+            (
+                &live,
+                &[
+                    "caplivegh538",
+                    "acknowledged",
+                    "capappendonegh538",
+                    "capappendtwogh538",
+                    "caprestartgh538",
+                    "capafterrestartgh538",
+                ],
+            ),
+            (&sibling, &["capsiblinggh538", "acknowledged"]),
+            (&offline, &["capofflinegh538", "acknowledged"]),
+            (&claude_startup, &["claudequotaopen538", "ready"]),
+            (
+                &claude_live,
+                &[
+                    "claudequotalive538",
+                    "ready",
+                    "claudequotaone538",
+                    "claudequotatwo538",
+                    "claudequotarestart538",
+                    "claudequotaafter538",
+                ],
+            ),
+        ];
+        assert_eq!(rows.len(), 23, "no hidden or duplicate canonical messages");
+        assert_eq!(
+            rows.iter()
+                .filter(|(_, content)| content == "acknowledged")
+                .count(),
+            5,
+            "all five excluded lexical acknowledgements remain canonical"
+        );
+        for (path, messages) in expected {
+            let canonical = fs::canonicalize(path).expect("canonical fixture path");
+            let actual: Vec<&str> = rows
+                .iter()
+                .filter(|(source, _)| fs::canonicalize(source).unwrap() == canonical)
+                .map(|(_, content)| content.as_str())
+                .collect();
+            assert_eq!(
+                actual,
+                messages,
+                "canonical contents for {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            snapshot_mirror(&data),
+            preserved,
+            "cap pressure must retain existing evidence without publishing new raw captures"
+        );
+    }
+
+    /// Native directory watches follow filesystem objects. Replacing an agent
+    /// root must restore delivery for its new inode while retaining the old
+    /// canonical history, including across a later process restart.
+    #[cfg(unix)]
+    #[test]
+    fn gh538_live_watch_recovers_replaced_root_and_retains_history() {
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let agent_root = home.path().join(".codex");
+        let preserved_root = home.path().join("preserved-codex");
+        let baseline_relative = Path::new("sessions/rollout-baseline.jsonl");
+        let baseline_bytes = fs::read(agent_root.join(baseline_relative)).expect("baseline source");
+        let preserved_mirror = snapshot_mirror(&data);
+        let environment = [
+            ("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0"),
+            ("CASS_RAW_MIRROR_MAX_BYTES", "1"),
+            ("CASS_RAW_MIRROR_MIN_FREE_BYTES", "67108864"),
+        ];
+        let (mut child, log) = start_watch_with_env(home.path(), &data, true, &environment);
+        wait_for_hit(&mut child, home.path(), &data, &log, "baselinewatch");
+
+        // Preserve, rather than delete, every original source. No watched
+        // ancestor of the replacement remains at its original filesystem
+        // identity; subsequent writes need a newly established registration.
+        fs::rename(&agent_root, &preserved_root).expect("park original agent root");
+        let sessions = agent_root.join("sessions");
+        fs::create_dir_all(&sessions).expect("replace agent source root");
+        let source = sessions.join("rollout-replacement.jsonl");
+        write_codex_session(&source, "rootreplacementgh538", "root-replacement-gh538");
+        wait_for_hit(&mut child, home.path(), &data, &log, "rootreplacementgh538");
+        for needle in ["rootappendonegh538", "rootappendtwogh538"] {
+            append_user(&source, needle);
+            wait_for_hit(&mut child, home.path(), &data, &log, needle);
+        }
+        child
+            .0
+            .kill()
+            .expect("interrupt watcher after root recovery");
+        child.0.wait().expect("reap interrupted watcher");
+
+        append_user(&source, "rootdowntimegh538");
+        let (mut restarted, restart_log) =
+            start_watch_with_env(home.path(), &data, true, &environment);
+        wait_for_hit(
+            &mut restarted,
+            home.path(),
+            &data,
+            &restart_log,
+            "rootdowntimegh538",
+        );
+        append_user(&source, "rootafterrestartgh538");
+        wait_for_hit(
+            &mut restarted,
+            home.path(),
+            &data,
+            &restart_log,
+            "rootafterrestartgh538",
+        );
+        for needle in [
+            "baselinewatch",
+            "rootreplacementgh538",
+            "rootappendonegh538",
+            "rootappendtwogh538",
+            "rootdowntimegh538",
+            "rootafterrestartgh538",
+        ] {
+            assert_eq!(
+                content_hit_count(&search(home.path(), &data, needle), needle),
+                1,
+                "historical and replacement content must remain searchable once: {needle}"
+            );
+        }
+        restarted.0.kill().expect("stop recovered watcher");
+        restarted.0.wait().expect("reap recovered watcher");
+
+        let storage = SqliteStorage::open_readonly(&data.join("agent_search.db"))
+            .expect("inspect recovered canonical archive");
+        let conversations: i64 = storage
+            .raw()
+            .query_row_map("SELECT COUNT(*) FROM conversations", &[], |row| {
+                row.get_typed(0)
+            })
+            .expect("count historical and replacement conversations");
+        assert_eq!(
+            conversations, 2,
+            "root recovery must not duplicate a conversation"
+        );
+        let rows: Vec<(i64, String)> = storage
+            .raw()
+            .query_map_collect(
+                "SELECT idx, content FROM messages ORDER BY conversation_id, idx",
+                &[],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+            )
+            .expect("inspect every canonical message");
+        assert_eq!(
+            rows,
+            [
+                (0, "baselinewatch"),
+                (1, "acknowledged"),
+                (0, "rootreplacementgh538"),
+                (1, "acknowledged"),
+                (2, "rootappendonegh538"),
+                (3, "rootappendtwogh538"),
+                (4, "rootdowntimegh538"),
+                (5, "rootafterrestartgh538"),
+            ]
+            .map(|(idx, content)| (idx, content.to_string())),
+            "recovery must preserve message order, repeated text and exactly one canonical row"
+        );
+        assert_eq!(
+            fs::read(preserved_root.join(baseline_relative)).expect("preserved original source"),
+            baseline_bytes
+        );
+        assert_eq!(snapshot_mirror(&data), preserved_mirror);
+    }
+
+    /// A real contended filesystem lease must remain diagnosable and abortable,
+    /// then leave the next watcher able to recover the unfinished source. This
+    /// exercises the production watcher/watchdog/lock path, not a timer that
+    /// impersonates a blocked syscall. It does not reproduce macOS's lstat wait.
+    #[cfg(unix)]
+    #[test]
+    fn gh538_live_watch_diagnoses_blocked_mirror_and_recovers_after_watchdog_abort() {
+        use std::os::unix::fs::FileTypeExt;
+
+        const ABORT_SECS: u64 = 20;
+
+        fn watch_state(data: &Path) -> Option<Vec<u8>> {
+            match fs::read(data.join("watch_state.json")) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("read watch watermark: {error}"),
+            }
+        }
+
+        fn stall_event(logs: &str, event: &str) -> Option<Value> {
+            logs.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|value| value["event"] == event)
+        }
+
+        fn blocked_lock_elapsed(payload: &Value, lock_path: &Path) -> Option<u64> {
+            let expected = lock_path.to_str().expect("UTF-8 fixture lock path");
+            payload
+                .pointer("/diagnostics/raw_mirror_io")?
+                .as_array()?
+                .iter()
+                .find(|operation| {
+                    operation["operation"] == "acquire_mutation_lock"
+                        && operation["path"] == expected
+                })?
+                .get("elapsed_ms")?
+                .as_u64()
+        }
+
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let environment = [
+            ("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0"),
+            ("CASS_INDEX_STALL_DETECT_SECS", "4"),
+            ("CASS_INDEX_STALL_ABORT_SECS", "20"),
+            ("CASS_INDEX_FINALIZE_ABORT_SECS", "20"),
+        ];
+        let (mut child, log_path) = start_watch_with_env(home.path(), &data, true, &environment);
+        // Readiness is emitted only after startup indexing and native watcher
+        // registration. Contend with an actual watch event, not startup work.
+        // The legacy diagnostic candidate is not the live engine checkpoint.
+        // A FIFO there makes an unguarded diagnostic read block indefinitely:
+        // reporting the underlying stall must never stall the watchdog itself.
+        let diagnostic_root = data.join("index");
+        fs::create_dir_all(&diagnostic_root).expect("legacy diagnostic directory");
+        let diagnostic_fifo = diagnostic_root.join("lexical_rebuild_state.json");
+        assert!(
+            !diagnostic_fifo.exists(),
+            "the test must not overwrite an existing checkpoint"
+        );
+        assert_cmd::Command::new("mkfifo")
+            .arg(&diagnostic_fifo)
+            .timeout(Duration::from_secs(5))
+            .assert()
+            .success();
+        assert!(
+            fs::symlink_metadata(&diagnostic_fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        // Keep the same spelling passed to --data-dir. macOS may expose the
+        // temp directory through /var while canonicalize returns /private/var.
+        let lock_path = data.join("raw-mirror/v1/.mutation.lock");
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open existing mirror lease");
+        lease.try_lock().expect("hold real mirror mutation lease");
+        let watermark_before = watch_state(&data);
+        let generation_before = fs::read(data.join("raw-mirror/v1/.usage-generation"))
+            .expect("mirror generation before blocked update");
+        let blocked = home.path().join(".codex/sessions/rollout-blocked.jsonl");
+        write_codex_session(&blocked, "blockedwatchgh538", "blocked-watch-gh538");
+
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let logs = fs::read_to_string(&log_path).expect("read blocked watcher log");
+            if let Some(event) = stall_event(&logs, "stall_detected") {
+                assert!(
+                    blocked_lock_elapsed(&event, &lock_path).is_some_and(|ms| ms >= 4_000),
+                    "stall diagnostics must name the still-blocked operation and exact path: {event}"
+                );
+                break;
+            }
+            assert!(
+                child.0.try_wait().expect("blocked watch status").is_none(),
+                "watcher exited without diagnosing the held lease: {logs}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "no blocked-I/O diagnosis: {logs}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            content_hit_count(
+                &search(home.path(), &data, "blockedwatchgh538"),
+                "blockedwatchgh538"
+            ),
+            0,
+            "the waiting capture must not be presented as completed indexing"
+        );
+        assert_eq!(
+            content_hit_count(
+                &search(home.path(), &data, "baselinewatch"),
+                "baselinewatch"
+            ),
+            1,
+            "a blocked capture must leave the published generation searchable"
+        );
+        assert_eq!(watch_state(&data), watermark_before);
+        let competing = assert_cmd::Command::from_std(cass(home.path(), &data))
+            .args(["index", "--json"])
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("competing index command");
+        assert_eq!(
+            competing.status.code(),
+            Some(7),
+            "the blocked watcher must retain index ownership: {}",
+            String::from_utf8_lossy(&competing.stderr)
+        );
+
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("watchdog exit status") {
+                break status;
+            }
+            let logs = fs::read_to_string(&log_path).expect("read watchdog evidence");
+            assert!(
+                Instant::now() < deadline,
+                "lock polling must not manufacture progress or defeat the watchdog: {logs}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let logs = fs::read_to_string(&log_path).expect("watchdog stderr");
+        let stdout = fs::read_to_string(log_path.with_extension("stdout.jsonl"))
+            .expect("watchdog JSON stdout");
+        assert_eq!(status.code(), Some(70), "stdout={stdout}\nstderr={logs}");
+        for evidence in [&logs, &stdout] {
+            let abort = stall_event(evidence, "stall_aborting")
+                .unwrap_or_else(|| panic!("missing structured abort event: {evidence}"));
+            assert_eq!(abort["exit_code"], 70);
+            assert_eq!(abort["abort_threshold_secs"], ABORT_SECS);
+            assert_eq!(
+                abort.pointer("/diagnostics/filesystem_probe/status"),
+                Some(&serde_json::json!("pending")),
+                "blocked diagnostic I/O must be reported without delaying the watchdog: {abort}"
+            );
+            assert!(
+                blocked_lock_elapsed(&abort, &lock_path).is_some_and(|ms| ms >= ABORT_SECS * 1000),
+                "abort must retain the same in-flight operation: {abort}"
+            );
+        }
+        let envelope = logs
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|value| value["kind"] == "index-stalled")
+            .expect("exit-70 machine-readable envelope");
+        assert_eq!(envelope["code"], 70);
+        assert_eq!(envelope["retryable"], true);
+        assert_eq!(watch_state(&data), watermark_before);
+        assert_eq!(
+            fs::read(data.join("raw-mirror/v1/.usage-generation")).unwrap(),
+            generation_before,
+            "waiting must not publish a mutation generation"
+        );
+        lease.unlock().expect("release contended mirror lease");
+        drop(lease);
+
+        // No second write/event for the blocked source: restart itself must
+        // recover it, with the OS lease released by the watchdog's exit.
+        let (mut restarted, restart_log) =
+            start_watch_with_env(home.path(), &data, true, &environment);
+        wait_for_hit(
+            &mut restarted,
+            home.path(),
+            &data,
+            &restart_log,
+            "blockedwatchgh538",
+        );
+        append_user(&blocked, "afterblockedrestartgh538");
+        wait_for_hit(
+            &mut restarted,
+            home.path(),
+            &data,
+            &restart_log,
+            "afterblockedrestartgh538",
+        );
+        for needle in ["baselinewatch", "blockedwatchgh538"] {
+            assert_eq!(
+                content_hit_count(&search(home.path(), &data, needle), needle),
+                1,
+                "abort/restart lost or duplicated a committed result"
+            );
+        }
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), logs);
     }
 }
 
@@ -460,16 +1893,21 @@ fn write_codex_session(path: &Path, user_text: &str, session_id: &str) {
 }
 
 fn write_claude_session(path: &Path, user_text: &str) {
+    write_claude_session_with_id(path, user_text, "sess-1");
+}
+
+fn write_claude_session_with_id(path: &Path, user_text: &str, session_id: &str) {
     let sample = format!(
         concat!(
-            "{{\"type\":\"user\",\"cwd\":\"/workspace\",\"sessionId\":\"sess-1\",\"gitBranch\":\"main\",",
+            "{{\"type\":\"user\",\"cwd\":\"/workspace\",\"sessionId\":\"{session_id}\",\"gitBranch\":\"main\",",
             "\"message\":{{\"role\":\"user\",\"content\":\"{user_text}\"}},",
             "\"timestamp\":\"2025-11-12T18:31:18.000Z\"}}\n",
             "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-opus-4\",",
             "\"content\":[{{\"type\":\"text\",\"text\":\"ready\"}}]}},",
             "\"timestamp\":\"2025-11-12T18:31:20.000Z\"}}\n"
         ),
-        user_text = user_text
+        user_text = user_text,
+        session_id = session_id,
     );
     std::fs::write(path, sample).expect("write claude session");
 }

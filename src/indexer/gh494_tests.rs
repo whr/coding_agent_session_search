@@ -49,6 +49,7 @@ fn gh494_refused_rebuild_preserves_and_bootstraps_prior_publication_authority() 
         None,
         LexicalRebuildStartupOptions {
             defer_initial_content_fingerprint: true,
+            force_fresh: true,
         },
         None,
     )
@@ -340,6 +341,228 @@ fn gh494_legacy_cursor_without_its_generation_replays_instead_of_guessing() {
     gh494_missing_staged_generation_replays_canonical_content(false, true);
 }
 
+/// GH #494 retest: a refused finalize leaves its staged candidate with an EOF
+/// checkpoint. When the candidate holds MORE documents than that checkpoint
+/// counted, no replay remains to reconcile them, so resuming it can only end
+/// in the same GH #457 count refusal on every later run. The resume must
+/// retain the candidate and rebuild from zero instead. An EOF checkpoint whose
+/// count matches its candidate still resumes into publication.
+fn gh494_eof_resume_with_candidate_count(surplus: bool) {
+    #[cfg(windows)]
+    const DISK_FULL: i32 = 112;
+    #[cfg(not(windows))]
+    const DISK_FULL: i32 = libc::ENOSPC;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("db.sqlite");
+    let storage = FrankenStorage::open(&db_path).unwrap();
+    ensure_fts_schema(&storage);
+    seed_lexical_rebuild_fixture(&storage);
+    drop(storage);
+    let index_path = index_dir(&data_dir).unwrap();
+    let old_messages = (0..3)
+        .map(|idx| {
+            let mut message = norm_msg(idx, 1_700_000_000_000 + idx);
+            message.content = format!("priorgenerationneedle {idx}");
+            message
+        })
+        .collect();
+    let old_conversation = norm_conv(Some("prior-generation"), old_messages);
+    let mut old = TantivyIndex::open_or_create(&index_path).unwrap();
+    old.add_messages_with_conversation_id(&old_conversation, &old_conversation.messages, Some(900))
+        .unwrap();
+    old.commit().unwrap();
+    drop(old);
+
+    // A complete staged candidate whose publication is refused at the swap.
+    #[cfg(target_os = "linux")]
+    let fault = inject_lexical_publish_rename_failure_once(
+        LexicalPublishRenameSite::LinuxParkPriorLiveToCanonicalSidecar,
+        DISK_FULL,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let fault = inject_lexical_publish_rename_failure_once(
+        LexicalPublishRenameSite::NonLinuxPublishStagedLive,
+        DISK_FULL,
+    );
+    rebuild_tantivy_from_db(&db_path, &data_dir, 2, None)
+        .expect_err("the first publication must reach the injected refusal");
+    drop(fault);
+    let scratch = staged_lexical_rebuild_scratch_path(&index_path);
+    assert_eq!(gh494_query_count(&scratch, "fixture"), 4);
+    let mut interrupted = load_lexical_rebuild_state(&index_path).unwrap().unwrap();
+    assert!(!interrupted.completed);
+    // The terminal commit's progress may still be a pending commit, which
+    // the next run promotes; the reporter's refused state was exactly that.
+    assert_eq!(
+        interrupted.reported_processed_conversations(),
+        2,
+        "cursor at EOF"
+    );
+    assert_eq!(interrupted.reported_indexed_docs(), 4);
+    if surplus {
+        // The reporter's state: the candidate holds every document, and the
+        // carried checkpoint counted fewer of them.
+        match interrupted.pending.as_mut() {
+            Some(pending) => pending.indexed_docs = 3,
+            None => interrupted.indexed_docs = 3,
+        }
+        persist_lexical_rebuild_state(&index_path, &interrupted).unwrap();
+    }
+    let candidate_manifest = fs::read(scratch.join("MANIFEST")).unwrap();
+
+    let rebuilt = rebuild_tantivy_from_db(&db_path, &data_dir, 2, None).unwrap();
+    assert_eq!(rebuilt.indexed_docs, 4);
+    assert_eq!(rebuilt.observed_conversations, 2);
+    assert_eq!(gh494_query_count(&index_path, "fixture"), 4);
+    assert_eq!(gh494_query_count(&index_path, "priorgenerationneedle"), 0);
+    let completed = load_lexical_rebuild_state(&index_path).unwrap().unwrap();
+    assert!(completed.completed);
+    assert_eq!(completed.indexed_docs, 4);
+    let quarantines: Vec<_> = fs::read_dir(index_path.parent().unwrap())
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".lexical-rebuild-quarantine-")
+        })
+        .collect();
+    if !surplus {
+        assert!(
+            quarantines.is_empty(),
+            "a matching EOF checkpoint resumes its candidate; it is not discarded"
+        );
+        return;
+    }
+    assert_eq!(quarantines.len(), 1);
+    let retained = load_lexical_rebuild_state(&quarantines[0].path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.indexed_docs, 3);
+    assert_eq!(retained.processed_conversations, 2);
+    assert!(!retained.completed);
+    assert_eq!(
+        fs::read(quarantines[0].path().join("index").join("MANIFEST")).unwrap(),
+        candidate_manifest,
+        "the refused candidate is retained byte-for-byte"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn gh494_eof_resume_with_a_surplus_rebuilds_instead_of_repeating_the_count_refusal() {
+    gh494_eof_resume_with_candidate_count(true);
+}
+
+#[test]
+#[serial_test::serial]
+fn gh494_eof_resume_with_a_matching_count_publishes_its_candidate() {
+    gh494_eof_resume_with_candidate_count(false);
+}
+
+/// GH #494 / #530: an uncounted committed prefix cannot be repaired by
+/// replaying suffix identities. Reject it before replay, retain its untouched
+/// generation and original cursor, and perform one clean replay in this run.
+#[test]
+#[serial_test::serial]
+fn gh494_mid_run_resume_with_an_uncounted_prefix_rebuilds_in_the_same_run() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("db.sqlite");
+    let storage = FrankenStorage::open(&db_path).unwrap();
+    ensure_fts_schema(&storage);
+    seed_lexical_rebuild_fixture(&storage);
+    let first_conversation_id =
+        resolve_legacy_lexical_rebuild_conversation_id_from_offset(&storage, 1)
+            .unwrap()
+            .expect("the fixture's first conversation");
+    drop(storage);
+    rebuild_tantivy_from_db(&db_path, &data_dir, 2, None).unwrap();
+    let index_path = index_dir(&data_dir).unwrap();
+    let mut checkpoint = load_lexical_rebuild_state(&index_path).unwrap().unwrap();
+    assert_eq!(checkpoint.indexed_docs, 4);
+    assert_eq!(checkpoint.processed_conversations, 2);
+
+    // An interrupted staged candidate that already holds every document
+    // (two per conversation), with a checkpoint whose cursor stops after the
+    // first conversation and counts only one of that conversation's two.
+    let scratch = staged_lexical_rebuild_scratch_path(&index_path);
+    fs::create_dir(&scratch).unwrap();
+    for entry in walkdir::WalkDir::new(&index_path).min_depth(1) {
+        let entry = entry.unwrap();
+        let target = scratch.join(entry.path().strip_prefix(&index_path).unwrap());
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(target).unwrap();
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+    fs::write(scratch.join("failure-evidence"), "uncounted-prefix").unwrap();
+    let candidate_manifest = fs::read(scratch.join("MANIFEST")).unwrap();
+    checkpoint.completed = false;
+    checkpoint.pending = None;
+    checkpoint.committed_offset = 1;
+    checkpoint.committed_conversation_id = Some(first_conversation_id);
+    checkpoint.processed_conversations = 1;
+    checkpoint.indexed_docs = 1;
+    checkpoint.execution_mode = Some(LexicalRebuildExecutionMode::StagedSingleIndex);
+    persist_lexical_rebuild_state(&index_path, &checkpoint).unwrap();
+
+    let rebuilt = rebuild_tantivy_from_db(&db_path, &data_dir, 2, None)
+        .expect("an uncertifiable mid-run candidate is rebuilt from zero in the same run");
+    assert_eq!(rebuilt.observed_conversations, 2);
+    assert_eq!(rebuilt.indexed_docs, 4);
+    let completed = load_lexical_rebuild_state(&index_path).unwrap().unwrap();
+    assert!(completed.completed);
+    assert_eq!(completed.processed_conversations, 2);
+    assert_eq!(completed.indexed_docs, 4);
+    verify_published_lexical_doc_count(&index_path, 4, "gh494 rebuilt publication").unwrap();
+    assert_eq!(gh494_query_count(&index_path, "fixture"), 4);
+
+    let quarantines: Vec<_> = fs::read_dir(index_path.parent().unwrap())
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".lexical-rebuild-quarantine-")
+        })
+        .collect();
+    assert_eq!(
+        quarantines.len(),
+        1,
+        "exactly the refused candidate must be retained"
+    );
+    let quarantine = quarantines[0].path();
+    assert_eq!(
+        fs::read(quarantine.join("index").join("failure-evidence")).unwrap(),
+        b"uncounted-prefix"
+    );
+    let retained = load_lexical_rebuild_state(&quarantine).unwrap().unwrap();
+    assert!(!retained.completed);
+    assert_eq!(
+        retained.processed_conversations, 1,
+        "the ambiguous prefix must be refused before replaying the suffix"
+    );
+    assert_eq!(retained.indexed_docs, 1);
+    assert_eq!(
+        fs::read(quarantine.join("index").join("MANIFEST")).unwrap(),
+        candidate_manifest,
+        "resume validation must not modify the refused generation"
+    );
+
+    // A plain rerun reuses the certified generation instead of refusing again.
+    let rerun = rebuild_tantivy_from_db(&db_path, &data_dir, 2, None).unwrap();
+    assert_eq!(rerun.indexed_docs, 4);
+    assert!(!rerun.exact_checkpoint_persisted);
+}
+
 #[test]
 #[serial_test::serial]
 fn gh494_explicit_live_resume_ignores_unrelated_scratch_generation() {
@@ -375,10 +598,25 @@ fn gh494_explicit_live_resume_ignores_unrelated_scratch_generation() {
     let resumed = rebuild_tantivy_from_db(&db_path, &data_dir, 2, None).unwrap();
     assert_eq!(resumed.indexed_docs, 4);
     assert_eq!(gh494_query_count(&index_path, "fixture"), 4);
+    // The explicit live lane still owns pending-commit reconciliation above.
+    // Its unverified cursor now forces an off-live restart, retaining the
+    // unrelated scratch bytes as evidence instead of adopting or deleting them.
+    let quarantines: Vec<_> = fs::read_dir(index_path.parent().unwrap())
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".lexical-rebuild-quarantine-")
+        })
+        .collect();
+    assert_eq!(quarantines.len(), 1);
     assert_eq!(
-        fs::read(scratch.join("MANIFEST")).unwrap(),
+        fs::read(quarantines[0].path().join("index").join("MANIFEST")).unwrap(),
         unrelated_manifest
     );
+    assert!(!scratch.exists());
 }
 
 #[test]
@@ -806,13 +1044,27 @@ fn gh494_completed_marker_cannot_hide_a_live_document_count_mismatch() {
     let mut checkpoint = load_lexical_rebuild_state(&index_path).unwrap().unwrap();
     checkpoint.indexed_docs += 1;
     persist_lexical_rebuild_state(&index_path, &checkpoint).unwrap();
-    let error = rebuild_tantivy_from_db(&db_path, &data_dir, 2, None)
-        .expect_err("completed marker cannot certify a mismatched publication");
-    assert!(
-        error.to_string().contains("reuse_completed_generation"),
-        "{error:#}"
-    );
-    verify_published_lexical_doc_count(&index_path, 4, "gh494 mismatch kept live").unwrap();
+    let repaired = rebuild_tantivy_from_db(&db_path, &data_dir, 2, None)
+        .expect("an inconsistent completed marker must trigger verified repair");
+    assert!(repaired.exact_checkpoint_persisted);
+    assert_eq!(repaired.observed_conversations, 2);
+    assert_eq!(repaired.observed_messages, Some(4));
+    assert_eq!(repaired.indexed_docs, 4);
+    verify_published_lexical_doc_count(&index_path, 4, "gh494 mismatch repaired").unwrap();
+    let completed = load_lexical_rebuild_state(&index_path).unwrap().unwrap();
+    assert!(completed.completed);
+    assert_eq!(completed.indexed_docs, 4);
+    assert!(has_usable_lexical_publication_receipt(
+        &index_path,
+        &db_path
+    ));
+    let canonical = gh496_documents(&db_path);
+    assert_eq!(canonical.len(), 4);
+    let published = lexical_reconcile::canary::exact::PublishedSnapshot::open(&index_path).unwrap();
+    assert_eq!(published.doc_count(), canonical.len() as u64);
+    for document in &canonical {
+        assert!(published.verify_content(document).unwrap());
+    }
 }
 
 #[test]
@@ -955,4 +1207,307 @@ fn gh494_pending_staged_commit_advances_from_the_candidate_manifest() {
         load_lexical_rebuild_state(&live).unwrap().unwrap(),
         reconciled
     );
+}
+
+#[test]
+fn gh523_killed_staged_rebuild_resumes_from_its_last_commit_not_its_heartbeat() {
+    let tmp = TempDir::new().unwrap();
+    let live = tmp.path().join("index");
+    let scratch = staged_lexical_rebuild_scratch_path(&live);
+    // A prior live generation sits beside the candidate, as on any host that
+    // already had an index when the rebuild started.
+    let mut prior = TantivyIndex::open_or_create(&live).unwrap();
+    prior.commit().unwrap();
+    drop(prior);
+    let conversation = |id: &str, first_idx: i64, count: i64| {
+        let messages = (first_idx..first_idx + count)
+            .map(|idx| norm_msg(idx, 1_700_000_000_000 + idx))
+            .collect();
+        norm_conv(Some(id), messages)
+    };
+    let new_state = || {
+        let mut state = LexicalRebuildState::new(
+            LexicalRebuildDbState {
+                db_path: "/fixture/agent_search.db".to_string(),
+                total_conversations: 3,
+                total_messages: 6,
+                storage_fingerprint: "content-v1:3:3:6".to_string(),
+            },
+            LEXICAL_REBUILD_PAGE_SIZE,
+        );
+        state.set_execution_mode(LexicalRebuildExecutionMode::StagedSingleIndex);
+        state
+    };
+    let runtime = LexicalRebuildPipelineRuntimeSnapshot::default();
+
+    // The candidate durably committed conversation 1 (2 documents).
+    let first = conversation("first", 0, 2);
+    let mut candidate = TantivyIndex::open_or_create(&scratch).unwrap();
+    candidate
+        .add_messages_with_conversation_id(&first, &first.messages, Some(1))
+        .unwrap();
+    candidate.commit().unwrap();
+    let mut state = new_state();
+    state.record_pending_commit(Some(1), 1, 2, index_meta_fingerprint(&scratch).unwrap());
+    state.finalize_commit(index_meta_fingerprint(&scratch).unwrap());
+
+    // A heartbeat records progress the writer holds but has not committed,
+    // then `timeout` kills the run before the next commit.
+    let mut heartbeat = state.clone();
+    persist_pending_lexical_rebuild_progress(
+        &live,
+        &scratch,
+        &mut heartbeat,
+        Some(3),
+        3,
+        6,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(
+        heartbeat.pending.as_ref().unwrap().base_meta_fingerprint,
+        index_meta_fingerprint(&scratch).unwrap(),
+        "the pending base must describe the directory the next commit writes"
+    );
+    let reconciled = reconcile_pending_lexical_commit(&live, heartbeat).unwrap();
+    assert_eq!(
+        (reconciled.processed_conversations, reconciled.indexed_docs),
+        (1, 2),
+        "uncommitted heartbeat progress must replay, not be promoted"
+    );
+    assert!(reconciled.pending.is_none());
+
+    // A checkpoint an older cass wrote took the base from the live
+    // generation, which always differs from the candidate. It is not promoted
+    // past what the candidate committed either.
+    let mut legacy = state.clone();
+    legacy.record_pending_commit(Some(3), 3, 6, index_meta_fingerprint(&live).unwrap());
+    let reconciled = reconcile_pending_lexical_commit(&live, legacy).unwrap();
+    assert_eq!(
+        (reconciled.processed_conversations, reconciled.indexed_docs),
+        (1, 2)
+    );
+
+    // A commit that did land after its pending record is still promoted.
+    let mut landed = state;
+    persist_pending_lexical_rebuild_progress(&live, &scratch, &mut landed, Some(3), 3, 6, &runtime)
+        .unwrap();
+    let rest = conversation("rest", 2, 4);
+    candidate
+        .add_messages_with_conversation_id(&rest, &rest.messages, Some(3))
+        .unwrap();
+    candidate.commit().unwrap();
+    drop(candidate);
+    let reconciled = reconcile_pending_lexical_commit(&live, landed).unwrap();
+    assert_eq!(
+        (reconciled.processed_conversations, reconciled.indexed_docs),
+        (3, 6)
+    );
+    assert_eq!(
+        reconciled.committed_meta_fingerprint,
+        index_meta_fingerprint(&scratch).unwrap()
+    );
+}
+
+// A real ingest shape: the archive and the live generation both grow, and the
+// run dies before its final checkpoint refresh. Seen as exit 70 stall kills.
+fn gh494_commit_inline_without_checkpoint_refresh(fixture: &Gh496Fixture) {
+    gh496_append(fixture);
+    let documents = gh496_documents(&fixture.db_path);
+    let mut index = TantivyIndex::open_or_create(&fixture.index_path).unwrap();
+    index.upsert_prebuilt_documents_slice(&documents).unwrap();
+    index.commit().unwrap();
+}
+
+fn gh494_start_rebuild(index_path: &Path, db_path: &Path) {
+    let fresh = LexicalRebuildState::new(
+        deferred_lexical_rebuild_db_state(db_path, 3),
+        LEXICAL_REBUILD_PAGE_SIZE,
+    );
+    persist_lexical_rebuild_state_for_active_run_start(index_path, &fresh).unwrap();
+}
+
+fn gh494_completed_fixture() -> (Gh496Fixture, LexicalRebuildState) {
+    let fixture = gh496_fixture();
+    rebuild_tantivy_from_db(&fixture.db_path, &fixture.data_dir, 2, None).unwrap();
+    let published = load_lexical_rebuild_state(&fixture.index_path)
+        .unwrap()
+        .unwrap();
+    assert!(published.completed);
+    assert!(published.completed_source_epoch.is_some());
+    (fixture, published)
+}
+
+#[test]
+#[serial_test::serial]
+fn gh494_rebuild_start_does_not_revoke_a_live_generation_ahead_of_its_receipt() {
+    let (fixture, published) = gh494_completed_fixture();
+    gh494_commit_inline_without_checkpoint_refresh(&fixture);
+    let live = index_meta_fingerprint(&fixture.index_path).unwrap();
+    assert_ne!(live, published.committed_meta_fingerprint);
+    assert!(!has_usable_lexical_publication_receipt(
+        &fixture.index_path,
+        &fixture.db_path
+    ));
+    let before = crate::search_lexical_self_heal_diagnosis(&fixture.index_path, &fixture.db_path)
+        .unwrap()
+        .expect("the generation is ahead of its checkpoint");
+    assert!(before.existing_index_search_allowed, "{}", before.reason);
+
+    gh494_start_rebuild(&fixture.index_path, &fixture.db_path);
+
+    assert!(
+        !load_lexical_rebuild_state(&fixture.index_path)
+            .unwrap()
+            .unwrap()
+            .completed
+    );
+    let after = crate::search_lexical_self_heal_diagnosis(&fixture.index_path, &fixture.db_path)
+        .unwrap()
+        .expect("the rebuild is incomplete");
+    assert!(
+        after.permits_existing_index_during_active_rebuild(),
+        "{}",
+        after.reason
+    );
+    let receipt: LexicalRebuildState = serde_json::from_slice(
+        &fs::read(fixture.index_path.join(LEXICAL_PUBLISHED_STATE_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt.committed_meta_fingerprint, live);
+    assert_eq!(
+        Some(u64::try_from(receipt.indexed_docs).unwrap()),
+        crate::search::tantivy::searchable_index_live_doc_count(&fixture.index_path)
+    );
+    assert_eq!(
+        receipt.completed_source_epoch, None,
+        "a new native generation cannot inherit an older source proof"
+    );
+    assert_eq!(receipt.resume_binding, published.resume_binding);
+}
+
+#[test]
+#[serial_test::serial]
+fn gh494_refused_rebuild_after_an_unrefreshed_inline_commit_keeps_serving() {
+    #[cfg(windows)]
+    const DISK_FULL: i32 = 112;
+    #[cfg(not(windows))]
+    const DISK_FULL: i32 = libc::ENOSPC;
+    let (fixture, _) = gh494_completed_fixture();
+    gh494_commit_inline_without_checkpoint_refresh(&fixture);
+    let live = index_meta_fingerprint(&fixture.index_path).unwrap();
+    #[cfg(target_os = "linux")]
+    let fault = inject_lexical_publish_rename_failure_once(
+        LexicalPublishRenameSite::LinuxParkPriorLiveToCanonicalSidecar,
+        DISK_FULL,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let fault = inject_lexical_publish_rename_failure_once(
+        LexicalPublishRenameSite::NonLinuxPublishStagedLive,
+        DISK_FULL,
+    );
+    let error = rebuild_tantivy_from_db_with_options(
+        &fixture.db_path,
+        &fixture.data_dir,
+        3,
+        None,
+        LexicalRebuildStartupOptions {
+            defer_initial_content_fingerprint: true,
+            force_fresh: true,
+        },
+        None,
+    )
+    .expect_err("refuse the actual swap");
+    drop(fault);
+    assert!(
+        error.to_string().contains("publish_staged_generation"),
+        "{error:#}"
+    );
+    assert!(
+        !load_lexical_rebuild_state(&fixture.index_path)
+            .unwrap()
+            .unwrap()
+            .completed
+    );
+    assert_eq!(index_meta_fingerprint(&fixture.index_path).unwrap(), live);
+    let diagnosis =
+        crate::search_lexical_self_heal_diagnosis(&fixture.index_path, &fixture.db_path)
+            .unwrap()
+            .expect("the rebuild is incomplete");
+    assert!(
+        diagnosis.permits_existing_index_during_active_rebuild(),
+        "{}",
+        diagnosis.reason
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn gh494_rebuild_start_certifies_nothing_search_was_not_already_serving() {
+    // Progress is no proof: an interrupted rebuild stays uncertified on restart.
+    let (fixture, published) = gh494_completed_fixture();
+    gh494_commit_inline_without_checkpoint_refresh(&fixture);
+    let mut interrupted = published.clone();
+    interrupted.completed = false;
+    persist_lexical_rebuild_state(&fixture.index_path, &interrupted).unwrap();
+    gh494_start_rebuild(&fixture.index_path, &fixture.db_path);
+    assert!(!has_usable_lexical_publication_receipt(
+        &fixture.index_path,
+        &fixture.db_path
+    ));
+
+    // A generation smaller than the certified one is not its descendant.
+    let (fixture, mut published) = gh494_completed_fixture();
+    gh494_commit_inline_without_checkpoint_refresh(&fixture);
+    let live_docs = crate::search::tantivy::searchable_index_live_doc_count(&fixture.index_path)
+        .map(|docs| usize::try_from(docs).unwrap())
+        .unwrap();
+    published.indexed_docs = live_docs + 1;
+    published.db.total_messages = live_docs + 1;
+    persist_lexical_rebuild_state(&fixture.index_path, &published).unwrap();
+    gh494_start_rebuild(&fixture.index_path, &fixture.db_path);
+    assert!(!has_usable_lexical_publication_receipt(
+        &fixture.index_path,
+        &fixture.db_path
+    ));
+
+    // A scratch candidate is unverified however its counts look, and the size
+    // check alone must not be what refuses it.
+    let (fixture, mut published) = gh494_completed_fixture();
+    gh496_stage_prefix(&fixture.db_path, &fixture.index_path, 1);
+    let scratch = staged_lexical_rebuild_scratch_path(&fixture.index_path);
+    published.indexed_docs = 1;
+    persist_lexical_rebuild_state(&scratch, &published).unwrap();
+    gh494_start_rebuild(&scratch, &fixture.db_path);
+    assert!(!has_usable_lexical_publication_receipt(
+        &scratch,
+        &fixture.db_path
+    ));
+}
+
+#[test]
+#[serial_test::serial]
+fn gh494_rebased_receipt_still_refuses_a_replaced_archive() {
+    let (fixture, _) = gh494_completed_fixture();
+    gh494_commit_inline_without_checkpoint_refresh(&fixture);
+    gh494_start_rebuild(&fixture.index_path, &fixture.db_path);
+    assert!(has_usable_lexical_publication_receipt(
+        &fixture.index_path,
+        &fixture.db_path
+    ));
+
+    let replacement_path = fixture.data_dir.join("replacement.db");
+    let replacement = FrankenStorage::open(&replacement_path).unwrap();
+    gh496_insert_conversation(&replacement, 9, 2, 32);
+    replacement.close().unwrap();
+    fs::rename(
+        &fixture.db_path,
+        fixture.data_dir.join("retained-original.db"),
+    )
+    .unwrap();
+    fs::rename(replacement_path, &fixture.db_path).unwrap();
+    assert!(!has_usable_lexical_publication_receipt(
+        &fixture.index_path,
+        &fixture.db_path
+    ));
 }

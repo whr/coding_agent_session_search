@@ -7,6 +7,9 @@ use std::process::{self, Command};
 
 use toml::Value;
 
+#[path = "build_support/source_ingest_contract.rs"]
+mod source_ingest_contract;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ValidationMode {
     ActivePathOverride,
@@ -48,7 +51,7 @@ const CONTRACTS: &[DependencyContract] = &[
         crate_package_name: "fsqlite",
         manifest_package_field: Some("fsqlite"),
         // Exact upstream source pin (established with the fsqlite 0.2.1
-        // migration, bead bo000; now at 0.4.6. 0.3.15 was evaluated on
+        // migration, bead bo000; now at 0.4.12. 0.3.15 was evaluated on
         // 2026-09-02 (bead gh382-fsqlite-pin) and NOT adopted: cass's own
         // writable open still looped on a large archive with a large WAL
         // (reclaim sweep x per-page WAL rescan, cass GH #382 / bead g3zyo).
@@ -76,13 +79,26 @@ const CONTRACTS: &[DependencyContract] = &[
         // connections, including the dedicated async owner (GH#477).
         // 0.4.6 stops a live B-tree page from being freed and granted again
         // across a WAL generation (bd-b5vmw) and fixes the lost-index-entry
-        // race (bd-11sz4). It does not yet carry the GH#503 legacy FTS5
+        // race (bd-11sz4). 0.4.7 keeps index entries whole past register
+        // 65,535 in large multi-row INSERTs (bd-2eebi), fixes the serialized
+        // DDL index race (bd-4iaoi), carries the GH#503 legacy FTS5
         // shadow-autoindex repair open (ENGINE_REPAIRS_MISSING_FTS5_SHADOW_
-        // AUTOINDEX stays false) or the bounded published-page plane.
+        // AUTOINDEX is true), bounds the published-page plane (5s1la) and
+        // stops the first sqlite_master query reading the whole file (k2k20).
+        // 0.4.7 also slowed strict read-only opens on a stale WAL index to
+        // ~30 s, so CASS skipped it; 0.4.9 (replacing the withdrawn 0.4.8)
+        // refuses that index promptly again (48c6cf6b2) and lets the first
+        // write after stock SQLite's empty, unindexed WAL index establish the
+        // WAL generation instead of failing BusyRecovery forever (GH#443,
+        // cass#509). 0.4.12 carries the 0.4.10 data-integrity advisory fix
+        // (stale retained right-edge leaf corrupting a table b-tree on
+        // explicit-transaction inserts, bd-obwsy), ROLLBACK returning
+        // reserved AUTOINCREMENT rowids (bd-gwoit) and reading a WAL a stock
+        // writer truncated to zero bytes as empty (bd-yxqs9, cass GH#519).
         // fsqlite resolves from crates.io at the exact version below.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.4.6",
+        expected_version: "0.4.12",
         // `async-api` exposes frankensqlite::AsyncConnection, which
         // src/search/query.rs uses (as SearchSqliteConnection) for the
         // no-hit alternate-agent suggestions without a full storage open.
@@ -100,10 +116,10 @@ const CONTRACTS: &[DependencyContract] = &[
         dep_key: "fsqlite-types",
         crate_package_name: "fsqlite-types",
         manifest_package_field: Some("fsqlite-types"),
-        // The 0.4.6 release publishes the entire family at one version.
+        // The 0.4.12 release publishes the entire family at one version.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.4.6",
+        expected_version: "0.4.12",
         expected_features: &[],
         expected_default_features: None,
         repo_rel: "../frankensqlite",
@@ -121,7 +137,7 @@ const CONTRACTS: &[DependencyContract] = &[
         // Match the production shared types from the published family.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.4.6",
+        expected_version: "0.4.12",
         expected_features: &[],
         expected_default_features: None,
         repo_rel: "../frankensqlite",
@@ -162,16 +178,36 @@ const CONTRACTS: &[DependencyContract] = &[
         // rollout read cap, which 0.3.1 fixed at 100 MiB regardless of
         // CASS_CODEX_MAX_SOURCE_BYTES. 0.3.3 (2026-09-28) indexes OpenCode 2.x
         // sessions from session_v2/session_message (cass#504) and decodes
-        // OpenClaw's zstd-compressed transcript events (FAD#25).
-        // crates.io refuses git dependencies, hence version-only.
-        expected_git: "",
-        expected_rev: "",
-        expected_version: "0.3.3",
+        // OpenClaw's zstd-compressed transcript events (FAD#25). 0.3.4
+        // (2026-10-05) indexes native Codebuff transcripts, whose timestamps
+        // are a locale time of day, taking each instant from the message ID
+        // (cass#511); 0.3.5 keeps indexing a Codebuff store's other chats when
+        // one transcript does not parse, and names that transcript. 0.3.6
+        // (codex-zstd) reads Codex rollouts compressed to .jsonl.zst (cass#513).
+        // 0.3.7 adds the pi_durable connector (FAD#28; its SQLite stores need
+        // pi-durable) and pi_agent_rust SQLite sessions (pi-sqlite). 0.3.8
+        // resolves `..`, relative and symlink-alias CASS_EXCLUDE_PATHS
+        // entries for the Claude, Pi and Codex readers (cass 0f1k0).
+        // 0.3.10 exposes SQLite connector runtime shutdown before Windows
+        // process teardown (cass#519) and preserves the full read-error chain.
+        // GH#520 needs the post-0.3.10 mirror-root metadata API. Narrow
+        // OpenClaw backports preserve explicit-file scope (#350/#543),
+        // historical sessions, opaque mirrors, and physical-store deduplication.
+        // GH#552 adds structured ChatGPT voice transcripts and stable native
+        // message identity without taking unrelated newer connector changes.
+        // GH#553 adds bounded complete-record recovery after torn JSONL prefixes.
+        // GH#560 adds host-approved inactive-tail recovery to the primary Codex parser.
+        // GH#573 adds native ZCode SQLite sessions on the same runtime family.
+        // Keep the source contract exact until a registry release carries them.
+        expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
+        expected_rev: "a0dd013a8c1e374d6a80949637e5e51cbb45550b",
+        expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.
         expected_features: &[
             "chatgpt",
             "codebuff",
+            "codex-zstd",
             "connectors",
             "copilot-vscdb",
             "crush",
@@ -182,7 +218,10 @@ const CONTRACTS: &[DependencyContract] = &[
             "hermes",
             "openclaw-sqlite",
             "opencode",
+            "pi-durable",
+            "pi-sqlite",
             "shelley",
+            "zcode",
         ],
         expected_default_features: None,
         repo_rel: "../franken_agent_detection",
@@ -199,7 +238,7 @@ const CONTRACTS: &[DependencyContract] = &[
         manifest_package_field: None,
         // crates.io-only exact pin: every source (direct dep, frankensqlite
         // transitive, frankensearch transitive) resolves to a single published
-        // release. SQLite 0.4.x, FAD 0.3.0 and FrankenSearch 0.6.1 use
+        // release. SQLite 0.4.x, FAD 0.3.0 and FrankenSearch 0.7.1 use
         // asupersync 0.5.x native contexts; mixing the old runtime would
         // split caller context, cancellation and capability identity.
         // Empty `expected_git` signals `validate_manifest_dependency_spec`
@@ -221,15 +260,12 @@ const CONTRACTS: &[DependencyContract] = &[
         dep_key: "frankensearch",
         crate_package_name: "frankensearch",
         manifest_package_field: None,
-        // Coordinated registry candidate with asupersync 0.5.0. Preserve
-        // explicit native MiniLM, Quill and cass-compat lexical behavior.
-        // The producer's 0.6.1 publication and CASS qualification must finish
-        // before release; a manifest pin alone is not runtime acceptance.
-        // Empty `expected_git` signals `validate_manifest_dependency_spec`
-        // to skip git/rev checks.
-        expected_git: "",
-        expected_rev: "",
-        expected_version: "0.6.1",
+        // GH #548: the query executor and explicit legacy_v9 adapter are
+        // not yet published. Preserve the reviewed Git source, existing
+        // feature set and v9 CASS identity contract together.
+        expected_git: "https://github.com/Dicklesworthstone/frankensearch",
+        expected_rev: "d3d58a9f788e67b9cc0956efbf657f3257ab89e4",
+        expected_version: "0.7.1",
         // cass #308: the ort/ONNX `fastembed` stack was removed; semantic
         // embedding + reranking are now pure-Rust via frankensearch's `native`
         // feature, kept always-on here (no AVX/ONNX static-init hazard, so no
@@ -335,15 +371,14 @@ const CONTRACTS: &[DependencyContract] = &[
         dep_key: "toon",
         crate_package_name: "tru",
         manifest_package_field: Some("tru"),
-        // GH#416: registry pin. crates.io 0.2.4 differs from the previously
-        // pinned git rev d7185c78 by exactly one TEST assertion line
-        // (src/decode/event_builder.rs); production sources are
-        // byte-identical (verified by tree diff, not the version field).
+        // GH#416: registry pin. 0.3.0 splits the crate into `lib`, `serde`
+        // and `cli` features; CASS needs only the serde_json conversions, so
+        // the CLI (clap) and the former vergen-gix build graph stay out.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.2.4",
-        expected_features: &[],
-        expected_default_features: None,
+        expected_version: "0.3.0",
+        expected_features: &["serde"],
+        expected_default_features: Some(false),
         repo_rel: "../toon_rust",
         manifest_rel: "Cargo.toml",
         patch_url: None,
@@ -406,65 +441,55 @@ fn emit_source_ingest_contract(manifest_dir: &Path) {
         .unwrap_or_else(|error| fatal(format!("cannot parse ingest dependency lock: {error}")));
     let crate_name = env::var("CARGO_PKG_NAME").unwrap_or_default();
     let crate_version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
-    let pinned_dependencies =
-        lock.get("package")
-            .and_then(Value::as_array)
-            .is_some_and(|packages| {
-                !packages.is_empty()
-                    && packages.iter().all(|package| {
-                        package.get("source").and_then(Value::as_str).is_some()
-                            || (package.get("name").and_then(Value::as_str)
-                                == Some(crate_name.as_str())
-                                && package.get("version").and_then(Value::as_str)
-                                    == Some(crate_version.as_str()))
-                    })
-            });
+    let packages = lock
+        .get("package")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // The first package that disables reuse, named so `cass capabilities` can
+    // tell an operator why (GH#426): a source build with a local path override
+    // reparses every source on every incremental run.
+    let reuse_blocker = if packages.is_empty() {
+        Some("Cargo.lock lists no packages".to_string())
+    } else {
+        packages
+            .iter()
+            .find(|package| {
+                source_ingest_contract::dependency_blocks_reuse(
+                    package.get("name").and_then(Value::as_str),
+                    package.get("version").and_then(Value::as_str),
+                    package.get("source").and_then(Value::as_str),
+                    &crate_name,
+                    &crate_version,
+                )
+            })
+            .map(|package| {
+                format!(
+                    "{} {} has no registry or git source (local path dependency or [patch])",
+                    package.get("name").and_then(Value::as_str).unwrap_or("?"),
+                    package
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                )
+            })
+    };
+    let pinned_dependencies = reuse_blocker.is_none();
     println!("cargo:rustc-env=CASS_SOURCE_INGEST_REUSE={pinned_dependencies}");
-    let mut inputs = BTreeSet::from([
-        PathBuf::from("Cargo.toml"),
-        PathBuf::from("Cargo.lock"),
-        PathBuf::from("build.rs"),
-    ]);
-    let mut directories = vec![PathBuf::from("src")];
-    while let Some(directory) = directories.pop() {
-        println!("cargo:rerun-if-changed={}", directory.display());
-        let entries = fs::read_dir(manifest_dir.join(&directory))
-            .unwrap_or_else(|error| fatal(format!("cannot read ingest inputs: {error}")));
-        for entry in entries {
-            let entry = entry
-                .unwrap_or_else(|error| fatal(format!("cannot inspect ingest input: {error}")));
-            let path = directory.join(entry.file_name());
-            let kind = entry.file_type().unwrap_or_else(|error| {
-                fatal(format!("cannot inspect ingest input type: {error}"))
-            });
-            if kind.is_dir() {
-                directories.push(path);
-            } else {
-                inputs.insert(path);
-            }
-        }
-    }
+    println!(
+        "cargo:rustc-env=CASS_SOURCE_INGEST_REUSE_BLOCKER={}",
+        reuse_blocker.unwrap_or_default()
+    );
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cass-source-ingest-contract-v1\0");
-    for input in inputs {
-        println!("cargo:rerun-if-changed={}", input.display());
-        let name = input.to_string_lossy().replace('\\', "/");
-        let bytes = fs::read(manifest_dir.join(&input))
-            .unwrap_or_else(|error| fatal(format!("cannot read ingest input {name}: {error}")));
-        hasher.update(&(name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
-    }
-    let features: BTreeSet<_> = env::vars()
-        .filter(|(name, _)| name.starts_with("CARGO_FEATURE_"))
-        .collect();
-    for (name, value) in features {
-        hasher.update(name.as_bytes());
-        hasher.update(b"=");
-        hasher.update(value.as_bytes());
-        hasher.update(b"\0");
-    }
+    source_ingest_contract::emit_contract(
+        manifest_dir,
+        env::vars(),
+        |bytes| {
+            hasher.update(bytes);
+        },
+        |input| println!("cargo:rerun-if-changed={}", input.display()),
+    )
+    .unwrap_or_else(|error| fatal(format!("cannot compute source ingest contract: {error}")));
     println!(
         "cargo:rustc-env=CASS_SOURCE_INGEST_CONTRACT={}",
         hasher.finalize()
@@ -560,7 +585,7 @@ fn validate_path_dependency_contracts(
 
 fn validate_fsqlite_source_pin(manifest_dir: &Path, manifest: &Value, packaged_manifest: bool) {
     // The fsqlite engine family must resolve exclusively from crates.io at
-    // the uniform published 0.4.6 version, including the shared types.
+    // the uniform published 0.4.12 version, including the shared types.
     // One source per package remains load-bearing for read-only integrity.
     const EXPECTED_REGISTRY_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
@@ -629,7 +654,7 @@ fn validate_fsqlite_source_pin(manifest_dir: &Path, manifest: &Value, packaged_m
         if !(name == "fsqlite" || name.starts_with("fsqlite-")) {
             continue;
         }
-        let expected_version = "0.4.6";
+        let expected_version = "0.4.12";
         let version = package.get("version").and_then(Value::as_str).unwrap_or("");
         if !seen.insert(name) {
             violations.push(format!(

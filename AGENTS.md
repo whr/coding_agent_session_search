@@ -1,3 +1,9 @@
+## Permanent CI/automation policy: DSR only
+
+GitHub Actions must NEVER be used for ANY purpose in this project. Do not create, enable, dispatch, rerun, or rely on GitHub Actions workflows, whether they use GitHub-hosted runners or self-hosted runners registered with Actions. This is permanent policy, not a billing, quota, or outage workaround.
+
+Use [DSR (Doodlestein Self-Releaser)](https://github.com/Dicklesworthstone/doodlestein_self_releaser) directly for CI, checks, builds, tests, releases, deployment automation, scheduled jobs, and other automation. DSR is the execution path, not a fallback after trying Actions. Existing workflow YAML may remain as input for local DSR/`act` execution; that does not authorize execution through GitHub Actions. Do not delete those definitions merely to enforce this policy. Keep all existing quality gates and evidence requirements when routing work through DSR.
+
 # AGENTS.md — coding_agent_session_search (cass)
 
 > Guidelines for AI coding agents working in this Rust codebase.
@@ -161,7 +167,7 @@ The `.env` file exists and **MUST NEVER be overwritten**.
 | `frankensqlite` (`fsqlite`) | Pure-Rust SQLite reimplementation — primary storage backend |
 | `rusqlite` | Dev-dependency only: C-SQLite interop fixtures in tests. Production never links it (historical salvage uses the external `sqlite3` CLI) |
 | `frankensearch` | Unified search engine: lexical BM25 + semantic + RRF fusion |
-| `franken_agent_detection` | Agent session auto-detection across 15+ providers |
+| `franken_agent_detection` | Agent session auto-detection across 35 providers |
 | `frankentorch` (via `frankensearch`) | Pure-Rust native MiniLM embeddings and reranking |
 | `frankenhnsw` (via `frankensearch`) | HNSW approximate nearest neighbors |
 | `half` + `wide` + `memmap2` | f16 quantized vectors, portable SIMD, memory-mapped I/O |
@@ -184,41 +190,61 @@ The `.env` file exists and **MUST NEVER be overwritten**.
 **Optional local sibling checkouts** (under `/data/projects/`, via commented local patches only):
 - `frankensqlite` — Pure-Rust SQLite with BEGIN CONCURRENT (MVCC multi-writer)
 - `frankensearch` — Unified search: BM25 lexical + semantic embeddings + RRF fusion + reranking
-- `franken_agent_detection` — Auto-discovers agent sessions from 15+ providers
+- `franken_agent_detection` — Auto-discovers agent sessions from 35 providers
 - `frankentui` (`ftui` + `ftui-extras` + `ftui-runtime` + `ftui-tty`) — Terminal UI framework
 - `asupersync` — Async runtime (multi-thread, fs, spawn_blocking, signals)
 - `toon` — Token-optimized serialization
 
 **Dependency source contract:**
 
-Dependency update (2026-09-28): Cargo.toml and Cargo.lock pin the entire
-SQLite family, including `fsqlite-types`, at `=0.4.6`, with Asupersync `=0.5.0`.
-All 26 public SQLite packages are published at 0.4.6; the v0.4.6 tag points to
-`7a28b76dd9c9c747a2b2524db527da9a3e3b583d`. FAD `=0.3.2` accepts the family.
-The lockfile resolves the 20 SQLite packages used by CASS at 0.4.6.
-Full runtime qualification and the strict UBS gate remain pending. Do not
-publish a release candidate until those gates pass.
+Dependency update (2026-10-17): Cargo.toml and Cargo.lock pin the entire
+SQLite family, including `fsqlite-types`, at `=0.4.12`, with Asupersync `=0.5.0`.
+The v0.4.12 tag points to `26aa19afcbd5afdb01658a10bb33417ad0b513be`. 0.4.12
+carries the 0.4.10 data-integrity advisory fix (explicit-transaction inserts
+appended through a stale retained right-edge leaf and corrupted a table
+b-tree, bd-obwsy; 0.4.9 and the shipped v0.10.0's 0.4.6 are affected),
+ROLLBACK returning reserved AUTOINCREMENT rowids (bd-gwoit), reading a WAL
+a stock writer truncated to zero bytes as empty (bd-yxqs9, GH#519), and
+explicit-rowid writes to a table holding the largest rowid (9308c4bb6).
+FAD `=0.3.10` (git rev `a0dd013a8c1e374d6a80949637e5e51cbb45550b` for native ZCode indexing (GH#573), host-approved inactive Codex tail recovery (GH#560), bounded complete-record recovery after torn Pi/OMP, Codex and Claude JSONL prefixes (GH#553), GH#552 structured ChatGPT voice transcripts and stable message identities, GH#520 remote-mirror source identity, Continue connector, and narrow OpenClaw explicit-file scope (GH#350/GH#543), historical native-session reconciliation, opaque mirror discovery, and physical-store migration backports) asks for fsqlite `^0.4.1`, so it accepts the family, and exposes early SQLite bridge shutdown
+for Windows process teardown (GH#519).
+The OpenClaw backport changes only its connector source file; package and
+dependency constraints are unchanged. Its native Rust/CLI qualification remains
+pending after dependency compiler SIGKILLs and execution-workspace loss.
+The lockfile resolves the 20 SQLite packages used by CASS at 0.4.12.
+CASS runtime qualification of 0.4.12 passed (gi7k7, 2026-10-19): a real
+`cass index --full` verified by stock sqlite3 on 0.4.12 and 0.4.9; the Linux,
+macOS and Windows storage subsets (the Windows failures are identical on
+0.4.9, v107y); release index timing on macOS inside its A/A null. The strict
+UBS gate (5v57k) remains pending. Do not publish a release candidate until it
+passes.
 SQLite `0.4.2` adds explicit derived WAL-index recovery for read-only opens
 (GH#477). The published SQLite 0.4.1 includes the GH#462 reserved-page WAL
 repair, but damaged-archive recovery remains unproven. SQLite 0.4.4 adds
 durable pending-freelist repairs; 0.4.6 stops a live B-tree page from being
 freed and granted again across a WAL generation (bd-b5vmw) and fixes the
-lost-index-entry race (bd-11sz4). Upstream bd-4iaoi (fix pending for 0.4.7,
-also present in 0.4.4): explicit `BEGIN IMMEDIATE`/`EXCLUSIVE` DDL can miss
-rows a same-process connection autocommits concurrently. Not yet released:
-the GH#503 legacy shadow-autoindex repair open (cbd0b98dc), the bounded
-published-page plane (ad3f23ca9, bead 5s1la) and the first-`sqlite_master`
-full-file read fix (ec4956420, bead xcqqa). The strict family guard requires
-uniform 0.4.6 registry versions.
+lost-index-entry race (bd-11sz4). 0.4.7 keeps index entries whole in large
+multi-row INSERTs (register writes past 65,535 were dropped since February:
+bd-2eebi), fixes the serialized-DDL index race (bd-4iaoi), lets the
+deferred-FTS5 repair open bind the GH#503 legacy shadow autoindex (cbd0b98dc;
+`doctor --rebuild-canonical-fts` now repairs that catalog in place), bounds
+the published-page plane (ad3f23ca9, bead 5s1la) and stops a connection's
+first `sqlite_master` query from reading the whole file (ec4956420, k2k20).
+CASS skipped 0.4.7 because its strict read-only opens spent ~30 s on a stale
+WAL index (0853f5e8e). 0.4.9 refuses that index promptly again (48c6cf6b2) and
+lets the first write after stock SQLite opened the archive read-only
+establish the WAL generation instead of failing `BusyRecovery` on every later
+commit (frankensqlite GH#443, 4b48c95d8; cass GH#509/#508).
+The strict family guard requires uniform 0.4.12 registry versions.
 
 | Dependency | Pinned source |
 |------------|-----------------|
-| `frankensqlite` (`fsqlite`) / `fsqlite-types` and the whole SQLite family | crates.io `=0.4.6` (tag v0.4.6 = `7a28b76dd9c9c747a2b2524db527da9a3e3b583d`); `build.rs` refuses a mixed family. Carries 0.4.1's GH#462 reserved-page WAL repair, 0.4.2's derived WAL-index recovery for read-only opens (GH#477), 0.4.4's durable pending-freelist repairs and 0.4.6's page-referenced-twice (bd-b5vmw) and lost-index-entry (bd-11sz4) fixes. CASS runtime qualification of 0.4.6 is pending. 0.4.6 includes upstream's likely fix (fd8c16a94) for a long-lived connection left refusing every BEGIN (2l1b0.75, frankensqlite GH#429), not yet verified on the owner-archive scenario; the legacy OMP analytics phase keeps its own fresh writer regardless |
-| `franken-agent-detection` | crates.io `=0.3.3` (indexes OpenCode 2.x sessions from `session_v2`/`session_message`, GH#504; decodes OpenClaw zstd-compressed transcript events; indexes Claude Code prompts typed mid-turn, GH#500; honors `CASS_EXCLUDE_PATHS` in the Codex and Pi-family connectors, GH#486; caps session reads while reading, and lets cass set the Codex rollout budget so `CASS_CODEX_MAX_SOURCE_BYTES` above 100 MiB works) |
+| `frankensqlite` (`fsqlite`) / `fsqlite-types` and the whole SQLite family | crates.io `=0.4.12` (tag v0.4.12 = `26aa19afcbd5afdb01658a10bb33417ad0b513be`); `build.rs` refuses a mixed family. Carries 0.4.12's bd-obwsy (the 0.4.10 advisory), bd-gwoit, bd-yxqs9 and largest-rowid explicit-write (9308c4bb6) fixes, plus 0.4.1's GH#462 reserved-page WAL repair, 0.4.2's derived WAL-index recovery for read-only opens (GH#477), 0.4.4's durable pending-freelist repairs, 0.4.6's page-referenced-twice (bd-b5vmw) and lost-index-entry (bd-11sz4) fixes, 0.4.7's large multi-row INSERT index fix (bd-2eebi), serialized-DDL race fix (bd-4iaoi), GH#503 shadow-autoindex repair open, bounded published-page plane (5s1la) and first-`sqlite_master` full-file read fix (k2k20), and 0.4.9's prompt stale-WAL-index refusal (48c6cf6b2) and stock-empty-WAL-index first-write fix (4b48c95d8, cass GH#509). CASS runtime qualification of 0.4.12 passed (gi7k7). 0.4.6 included upstream's likely fix (fd8c16a94) for a long-lived connection left refusing every BEGIN (2l1b0.75, frankensqlite GH#429), not yet verified on the owner-archive scenario; the legacy OMP analytics phase keeps its own fresh writer regardless |
+| `franken-agent-detection` | `=0.3.10` at git rev `a0dd013a8c1e374d6a80949637e5e51cbb45550b` (GH#573 native ZCode indexing and OpenCode disambiguation on the same SQLite/runtime family; GH#560 host-approved inactive Codex tail recovery; GH#553 bounded complete-record recovery after torn Pi/OMP, Codex and Claude JSONL prefixes; GH#552 structured ChatGPT voice transcripts and stable message identities; OpenClaw explicit JSONL file isolation (GH#350/GH#543), historical native-session reconciliation, opaque mirror discovery, and physical-store migration deduplication, native qualification pending; GH#520 remote-mirror source identity, Continue `continue` and Kiro CLI `kiro` connectors, early SQLite connector runtime shutdown and full OpenCode read-error chains, GH#519), features `zcode` (native ZCode session SQLite; no raw mirroring), `pi-durable` and `pi-sqlite` (the `pi_durable` connector for Pi's durable-harness stores, FAD#28; `pi_agent_rust` SQLite sessions; Pi compaction/branch provenance, FAD#27) and `codex-zstd` (reads Codex rollouts compressed to `rollout-*.jsonl.zst` by Codex's `local_thread_store_compression`, with the id of their plain form, GH#513; indexes native Codebuff transcripts, whose timestamps are a locale time of day, with each instant taken from the message ID, and keeps indexing a store's other chats when one transcript does not parse, GH#511; indexes OpenCode 2.x sessions from `session_v2`/`session_message`, GH#504; decodes OpenClaw zstd-compressed transcript events; indexes Claude Code prompts typed mid-turn, GH#500; honors `CASS_EXCLUDE_PATHS` in the Codex and Pi-family connectors, GH#486, and resolves `..`, relative and symlink-alias spellings of an entry, 0f1k0; caps session reads while reading, and lets cass set the Codex rollout budget so `CASS_CODEX_MAX_SOURCE_BYTES` above 100 MiB works) |
 | `asupersync` | crates.io `=0.5.0` (the line fsqlite 0.4.x requires) |
-| `frankensearch` | crates.io `=0.6.1`, resolving `frankensearch-quill 0.3.4`, `frankenhnsw 0.3.5` and the `frankentorch-*` family; features `hash`, `cass-compat`, `quill`, `ann`, `native`. Quill 0.3.4 is a hotfix published from tag `frankensearch-quill-v0.3.4`: 0.3.2 (frankensearch-v0.6.1 + the GH#499 tombstone-domain fix), plus 0.3.3's standard CASS Boolean grammar (NOT > AND > OR, parentheses), plus the union seek_danger fix (a disjunction under a conjunction lost matches on concat-merged segments). The next quill release from frankensearch main must be >= 0.3.5 and must carry both (frankensearch#56, and the union issue linked there) |
+| `frankensearch` | `=0.7.1` at Git revision `d3d58a9f788e67b9cc0956efbf657f3257ab89e4`; the complete Frankensearch family must resolve from that one revision. GH #548 adds tokenizer-aligned normalization and complete bounded positional prefixes. CASS explicitly selects `cass::legacy_v9` for schema markers, paths, projection, upserts, deletes and reconcile canaries, preserving existing indexes while upstream v10 defaults remain unchanged. Keep the exact source contract in Cargo.toml, Cargo.lock, build.rs, README and integration tests synchronized; do not substitute the same-version registry package, which lacks these APIs. Features remain `hash`, `cass-compat`, `quill`, `ann`, `native`. A registry publication carrying the new APIs is required before returning CASS to registry-only dependencies. |
 | `frankentui` (`ftui`, `ftui-runtime`, `ftui-tty`, `ftui-extras`) | crates.io `=0.5.0` (2026-08-21; previously git `5f78cfa0` / 0.3.1 — the 0.5 API compiled with zero call-site changes) |
-| `toon` (`tru`) | crates.io `=0.2.4` (2026-08-24; production sources byte-identical to the previously pinned git rev `d7185c78` — registry 0.2.3 was rejected because its tree differs from the rev in real source despite the matching version field) |
+| `toon` (`tru`) | crates.io `=0.3.0` (2026-11-21) with `default-features = false, features = ["serde"]`: 0.3.0 splits the crate into `lib`, `serde` and `cli` features, and CASS needs only the `serde_json` conversions, so the CLI and its build-time dependencies stay out of the graph. Previously `=0.2.4`, whose production sources were byte-identical to the earlier git rev `d7185c78` |
 
 ### Release Profile
 
@@ -316,7 +342,7 @@ If you see errors, **carefully understand and resolve each issue**. Read suffici
 
 ### UBS Pre-Merge Gate
 
-Per `coding_agent_session_search-dpfvr`, every PR is meant to run `ubs --ci --fail-on-warning` against the changed files in CI (`.github/workflows/ci.yml::ubs-changed-files`). The gate is **blocking** — warnings stop merges. **Current state:** the general workflows (`CI`, Release, Coverage, Benchmarks, Browser Tests, Fuzzing, Install Test, Fresh Clone Build) are `disabled_manually`; only narrow issue-specific regression workflows run on push, and none of them is a merge gate. Until CI is re-enabled this gate — like fmt/clippy/tests — is agent-run through `rch` before pushing. Run it as ONE fleet admission with `scripts/gate.sh` (fmt, clippy `-D warnings`, lib tests, targeted integration tests, goldens; `--lib-filter`, `--integration name:filter,...`, `--regen-goldens`; `GATE_RETRIES=40` retries fleet refusals) and cite its `STAGE=<name> EXIT=<code>` receipt lines in the bead closure and the commit message — never spend an admission on a bare `cargo check`.
+Per `coding_agent_session_search-dpfvr`, every change runs `ubs --ci --fail-on-warning` against the changed files (the `ubs` stage of `scripts/gate.sh`). The gate is **blocking** — warnings stop merges. **GitHub Actions is permanently off** (owner, 2026-10-09: "NO GH ACTIONS, PERIOD!!! EVER!!! we ONLY ever use /dsr"). `.github/workflows/` stays empty: never add a workflow for anything (verification, patch application, publication), never park a fix in one, and never make a bead's closure wait on a workflow run. `scripts/gate.sh` refuses to run on a tree that carries a workflow file, and `tests/no_github_actions.rs` fails on one (all 67 were removed 2026-10-21 with the owner's approval, after finished fixes parked in them sat unapplied on main: bead nqbwq). Windows and macOS proof comes from the dsr build hosts (`dsr health all`), releases from `dsr build` / `dsr release` / `dsr fallback`. This gate — like fmt/clippy/tests — is agent-run through `rch` before pushing. Run it as ONE fleet admission with `scripts/gate.sh` (fmt, clippy `-D warnings`, lib tests, targeted integration tests, goldens; `--lib-filter`, `--integration name:filter,...`, `--regen-goldens`; `GATE_RETRIES=40` retries fleet refusals) and cite its `STAGE=<name> EXIT=<code>` receipt lines in the bead closure and the commit message — never spend an admission on a bare `cargo check`.
 
 **Local pre-flight before pushing:**
 
@@ -332,7 +358,7 @@ ubs $(git diff --name-only --cached)
 
 If a known-acceptable warning needs to ship despite the gate, suppress at the UBS config level (`tests/policies/no_mock_allowlist.json` or per-file inline pragma) — never bypass by removing the gate.
 
-The pinned UBS version lives in `.github/workflows/ubs-version.txt`; the CI installer reads that file when the workflow is enabled. Local installs should match.
+The pinned UBS version lives in `scripts/ubs-version.txt`. Local installs should match.
 
 ---
 
@@ -407,19 +433,16 @@ Use `FrankenConnectionManager` for concurrent access:
 
 ## E2E Browser Tests
 
-**IMPORTANT:** E2E browser tests (Playwright) should only be run on GitHub Actions CI, NOT locally.
+**IMPORTANT:** Do not run the E2E browser tests (Playwright) on the shared development machine.
 
-Running browser tests locally:
+Running browser tests there:
 - Consumes significant system resources (spawns browser instances)
 - Can freeze or slow down the development machine
-- May have different results than CI due to environment differences
+- May have different results than a clean host due to environment differences
 
-**Push to a branch and let GitHub Actions run the tests.** The CI workflow in `.github/workflows/browser-tests.yml` handles:
-- Installing browsers
-- Running tests in parallel across Chromium, Firefox, and WebKit
-- Uploading test artifacts and reports
+GitHub Actions is permanently off, so pushing a branch never runs them. Run browser specs on a dsr build host, one spec file at a time while debugging (`test.only()`), and name the host in the receipt.
 
-If you need to debug a specific test, use `test.only()` and run a single spec file, but prefer CI for full test runs.
+The lane is one command on that host: `scripts/browser_e2e_lane.sh --project chromium --project firefox --project webkit` builds the release `cass` and `cass-pages-perf-bundle`, regenerates the HTML exports and the Pages bundle (with password, recovery and revoked key slots) from that binary, runs the HTML-export, encryption, Pages and CDN-fallback specs, and writes `tests/e2e-lane-receipt.json` (host, commit, binary SHA-256, Playwright and browser versions, per-spec counts, each skip with its reason). A skipped test did not run; it is not a pass.
 
 ---
 
@@ -666,6 +689,7 @@ cass robot-docs guide         # LLM-optimized docs
 | Qwen Code | `qwen.rs` | JSONL |
 | Factory (Droid) | `factory.rs` | JSONL |
 | OpenHands | `openhands.rs` | JSON event stream |
+| ZCode CLI / Desktop | FAD `zcode` (feature `zcode`) | schema-admitted SQLite (`db.sqlite`), no raw mirroring |
 | Antigravity | `antigravity.rs` | JSONL / SQLite |
 | Grok Build | `grok.rs` | ACP updates JSONL |
 | Goose | `goose.rs` | SQLite (`sessions.db`, v1.20+) / legacy per-session JSONL |
@@ -675,9 +699,11 @@ cass robot-docs guide         # LLM-optimized docs
 | Codebuff / Freebuff | FAD `codebuff` (feature `codebuff`) | Manicode chat JSON |
 | Devin CLI | FAD `devin` (feature `devin`) | SQLite (`sessions.db`) |
 | Shelley | FAD `shelley` (feature `shelley`) | SQLite |
+| Pi Durable | FAD `pi_durable` (SQLite stores with feature `pi-durable`) | SQLite / JSONL commit log |
 | Kiro CLI | FAD `kiro` | event-log JSONL + JSON snapshot |
+| Continue | FAD `continue` | JSON session snapshots |
 
-All 32 connectors registered at runtime are listed by `cass capabilities --json` under `connectors`.
+All 35 connectors registered at runtime are listed by `cass capabilities --json` under `connectors`.
 
 ### HTML Export (Robot Mode)
 
@@ -1363,4 +1389,4 @@ NEVER EVER DO THAT AGAIN. The answer is literally ALWAYS the same: those are cha
 
 Also, if I ask you to explicitly use your built-in TODO functionality, don't complain about this and say you need to use beads. You can use built-in TODOs if I tell you specifically to do so. Always comply with such orders.
 
-For any web requests you must make with curl or otherwise, always set your user agent string to be "OpenAI File Downloader, XaiImageApiFetch/1.0"
+For any web requests you must make with curl or otherwise, identify yourself honestly: use a User-Agent that names this project, e.g. "coding_agent_session_search-agent (+https://github.com/Dicklesworthstone/coding_agent_session_search)". Never borrow another product's or company's crawler or client User-Agent, and never spoof a client to get past a block.

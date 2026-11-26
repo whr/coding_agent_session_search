@@ -223,6 +223,10 @@ fn cass_cmd(test_home: &Path) -> Command {
         .env("XDG_DATA_HOME", test_home)
         .env("XDG_CONFIG_HOME", test_home)
         .env("HOME", test_home)
+        // HOME does not isolate Claude Code or Codex on Windows (their roots
+        // come from the profile known folder) or under inherited overrides.
+        .env("CLAUDE_CONFIG_DIR", test_home.join(".claude"))
+        .env("CODEX_HOME", test_home.join(".codex"))
         .current_dir(test_home);
     cmd
 }
@@ -329,6 +333,20 @@ fn write_candidate_promotion_backup_fixture(
             "redacted_target_path": "[cass-data]/agent_search.db-wal",
             "size_bytes": fs::metadata(&live_wal_path).expect("live wal metadata").len(),
             "checksum_blake3": test_file_blake3(&live_wal_path),
+            "copied_to_backup": true,
+            "promoted_to_live": false
+        }));
+    }
+    let live_shm_path = live_db_path.with_file_name("agent_search.db-shm");
+    if live_shm_path.exists() {
+        artifacts.push(json!({
+            "artifact_kind": "prior_live_archive_shm_backup",
+            "asset_class": "backup_bundle",
+            "source_path": data_dir.join("agent_search.db-shm").to_string_lossy(),
+            "backup_path": live_shm_path.to_string_lossy(),
+            "target_path": data_dir.join("agent_search.db-shm").to_string_lossy(),
+            "size_bytes": fs::metadata(&live_shm_path).expect("live shm metadata").len(),
+            "checksum_blake3": test_file_blake3(&live_shm_path),
             "copied_to_backup": true,
             "promoted_to_live": false
         }));
@@ -1131,17 +1149,19 @@ fn doctor_repair_leaked_pages_refuses_a_doubled_reference() {
 /// sqlite_master autoindex row). The fixture is a synthetic two-message
 /// archive written by cass, with that one table rewritten by stock SQLite
 /// (writable_schema); its paths come from the generating machine's scratch
-/// directory. While the pinned engine refuses the catalog even for the shadow
-/// repair (doctor_recover::ENGINE_REPAIRS_MISSING_FTS5_SHADOW_AUTOINDEX),
-/// status must not send users to that repair, and the dry-run must not plan
-/// what --yes cannot do: both refuse with the same explanation and leave the
-/// bytes alone. When an engine bump flips the constant, this test must be
-/// rewritten to prove the in-place repair instead.
+/// directory. Ordinary opens still refuse that catalog, but since
+/// frankensqlite 0.4.7 the deferred-FTS5 repair open binds the missing
+/// autoindex (doctor_recover::ENGINE_REPAIRS_MISSING_FTS5_SHADOW_AUTOINDEX),
+/// so status routes to the shadow repair, the dry-run plans it without
+/// touching the bytes, and --yes rebuilds the derived shadow from the
+/// unchanged canonical rows. Afterwards the archive opens normally, a repeat
+/// dry-run finds the shadow healthy and plans no rebuild, and the
+/// conversation indexes and searches again.
 #[test]
-fn doctor_rebuild_canonical_fts_is_truthful_about_the_503_legacy_shadow_catalog() {
+fn doctor_rebuild_canonical_fts_repairs_the_503_legacy_shadow_catalog_in_place() {
     let tracker = PhaseTracker::new(
         "cli_doctor",
-        "doctor_rebuild_canonical_fts_is_truthful_about_the_503_legacy_shadow_catalog",
+        "doctor_rebuild_canonical_fts_repairs_the_503_legacy_shadow_catalog_in_place",
     );
     let temp = tempfile::tempdir().expect("tempdir");
     let test_home = temp.path();
@@ -1160,7 +1180,7 @@ fn doctor_rebuild_canonical_fts_is_truthful_about_the_503_legacy_shadow_catalog(
 
     let phase = tracker.start(
         "status",
-        Some("the read-only probe names GH #503 and not the shadow repair"),
+        Some("the read-only probe routes the legacy catalog to the shadow repair"),
     );
     let status = cass_cmd(test_home)
         .args([
@@ -1180,54 +1200,125 @@ fn doctor_rebuild_canonical_fts_is_truthful_about_the_503_legacy_shadow_catalog(
         open_error.contains("missing implicit autoindex slot 1 for table `fts_messages_config`"),
         "{open_error}"
     );
-    assert!(open_error.contains("GH #503"), "{open_error}");
     assert!(
-        !open_error.contains("rebuild-canonical-fts"),
+        open_error.contains("cass doctor --rebuild-canonical-fts --dry-run --json"),
+        "{open_error}"
+    );
+    assert!(
+        !open_error.contains("cannot rebuild that shadow in place"),
         "{open_error}"
     );
     tracker.end(
         "status",
-        Some("the read-only probe names GH #503 and not the shadow repair"),
+        Some("the read-only probe routes the legacy catalog to the shadow repair"),
+        phase,
+    );
+
+    let data_dir_arg = data_dir.to_str().expect("utf8");
+    let run = |args: &[&str]| {
+        let out = cass_cmd(test_home)
+            .args(args)
+            .args(["--data-dir", data_dir_arg])
+            .output()
+            .expect("run cass");
+        assert!(
+            out.status.success(),
+            "{args:?}: exit={:?} stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).expect("one JSON document")
+    };
+
+    let phase = tracker.start(
+        "dry_run",
+        Some("the dry-run plans the rebuild and leaves the archive untouched"),
+    );
+    let plan = run(&["doctor", "--rebuild-canonical-fts", "--dry-run", "--json"]);
+    assert_eq!(plan["status"], "shadow_structure_corrupt", "{plan}");
+    assert_eq!(
+        plan["planned_action"], "drop_recreate_rebuild_from_canonical",
+        "{plan}"
+    );
+    assert_eq!(test_file_blake3(&db_path), legacy_blake3);
+    tracker.end(
+        "dry_run",
+        Some("the dry-run plans the rebuild and leaves the archive untouched"),
         phase,
     );
 
     let phase = tracker.start(
         "repair",
-        Some("dry-run and --yes refuse alike and leave the archive untouched"),
+        Some("--yes rebuilds the derived shadow; the archive opens normally"),
     );
-    for mode in ["--dry-run", "--yes"] {
-        let out = cass_cmd(test_home)
-            .args([
-                "doctor",
-                "--rebuild-canonical-fts",
-                mode,
-                "--json",
-                "--data-dir",
-                data_dir.to_str().expect("utf8"),
-            ])
-            .output()
-            .expect("run cass doctor --rebuild-canonical-fts");
-        assert_eq!(
-            out.status.code(),
-            Some(13),
-            "{mode}: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let error = doctor_error_json(&out.stderr);
-        assert_eq!(test_error_kind(&error), Some("storage"), "{mode}: {error}");
-        let rendered = error.to_string();
-        assert!(rendered.contains("legacy catalog"), "{mode}: {rendered}");
-        assert!(rendered.contains("GH #503"), "{mode}: {rendered}");
-        assert_eq!(
-            test_file_blake3(&db_path),
-            legacy_blake3,
-            "{mode} must not modify the archive"
+    let repaired = run(&["doctor", "--rebuild-canonical-fts", "--yes", "--json"]);
+    assert_eq!(
+        repaired["status"], "rebuilt_from_corrupt_shadow",
+        "{repaired}"
+    );
+    assert_eq!(repaired["inserted_messages"], 2, "{repaired}");
+    let status = run(&["status", "--json"]);
+    assert_eq!(status["database"]["opened"], true, "{status}");
+    assert_eq!(status["database"]["conversations"], 1, "{status}");
+    assert_eq!(status["database"]["messages"], 2, "{status}");
+    // The canonical rows are the fixture's, byte for byte.
+    let conn = FrankenConnection::open(db_path.to_string_lossy().into_owned()).expect("open");
+    let messages: Vec<(i64, String)> = conn
+        .query("SELECT idx, content FROM messages ORDER BY conversation_id, idx")
+        .expect("messages")
+        .into_iter()
+        .map(|row| (row.get_typed(0).unwrap(), row.get_typed(1).unwrap()))
+        .collect();
+    drop(conn);
+    assert_eq!(
+        messages,
+        [
+            (0, "legacyshadowneedle how do I rebuild".to_string()),
+            (1, "canonicalreplyneedle run the repair".to_string()),
+        ]
+    );
+    // The rebuilt shadow indexes every canonical message, and the plan is the
+    // one any healthy shadow gets (record its generation), not a rebuild.
+    let settled = run(&["doctor", "--rebuild-canonical-fts", "--dry-run", "--json"]);
+    assert_eq!(settled["parity"]["status"], "healthy", "{settled}");
+    assert_eq!(settled["parity"]["canonical_messages"], 2, "{settled}");
+    assert_eq!(settled["parity"]["indexed_messages"], 2, "{settled}");
+    assert_eq!(
+        settled["planned_action"], "verify_and_record_generation",
+        "{settled}"
+    );
+    tracker.end(
+        "repair",
+        Some("--yes rebuilds the derived shadow; the archive opens normally"),
+        phase,
+    );
+
+    let phase = tracker.start(
+        "search",
+        Some("the repaired archive indexes and both messages search again"),
+    );
+    let indexed = run(&["index", "--full", "--json", "--no-progress-events"]);
+    assert_eq!(indexed["success"], true, "{indexed}");
+    // The conversation's title carries the first needle, so that query also
+    // matches the second message; each message must come back by its text.
+    for (needle, text) in [
+        ("legacyshadowneedle", "legacyshadowneedle how do I rebuild"),
+        (
+            "canonicalreplyneedle",
+            "canonicalreplyneedle run the repair",
+        ),
+    ] {
+        let found = run(&["search", needle, "--mode", "lexical", "--json"]);
+        let hits = found["hits"].as_array().cloned().unwrap_or_default();
+        assert!(
+            hits.iter().any(|hit| hit["content"] == text),
+            "{needle}: {found}"
         );
     }
     tracker.end(
-        "repair",
-        Some("dry-run and --yes refuse alike and leave the archive untouched"),
+        "search",
+        Some("the repaired archive indexes and both messages search again"),
         phase,
     );
     tracker.complete();
@@ -1350,6 +1441,50 @@ fn doctor_exit_codes_match_the_advertised_contract() {
         "exit 5 must come with failed checks: {payload:#}"
     );
     assert_advertised(5, "doctor");
+
+    // A repair blocked by an active operation lock exits 7 (`index-busy`); the
+    // full report stays on stdout with `operation_outcome.exit_code_kind = "lock-busy"`.
+    let lock_dir = data_dir.join("doctor").join("locks");
+    fs::create_dir_all(&lock_dir).expect("create doctor lock dir");
+    let lock_path = lock_dir.join("doctor-repair.lock");
+    let mut lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open doctor lock");
+    lock_file
+        .try_lock_exclusive()
+        .expect("hold doctor mutation lock");
+    writeln!(
+        lock_file,
+        "schema_version=1\npid={}\nstarted_at_ms=1733001111000\nupdated_at_ms=1733001112000\ndb_path={}\nmode=safe_auto_run\ncommand=cass doctor --fix",
+        std::process::id(),
+        data_dir.join("agent_search.db").display()
+    )
+    .expect("write lock metadata");
+    lock_file.flush().expect("flush lock");
+    let locked = run(
+        "fix blocked by held doctor lock",
+        &["doctor", "--json", "--fix", "--data-dir", data_dir_arg],
+    );
+    assert_eq!(
+        locked.status.code(),
+        Some(7),
+        "repair blocked by active lock"
+    );
+    let locked_payload: Value =
+        serde_json::from_slice(&locked.stdout).expect("doctor json on lock-busy");
+    assert_eq!(
+        locked_payload["operation_outcome"]["kind"], "repair-blocked",
+        "exit 7 must report repair-blocked: {locked_payload:#}"
+    );
+    assert_eq!(
+        locked_payload["operation_outcome"]["exit_code_kind"], "lock-busy",
+        "exit 7 must report lock-busy exit_code_kind: {locked_payload:#}"
+    );
+    assert_advertised(7, "index-busy");
 
     // robot-docs doctor documents only advertised codes.
     let docs = run("robot-docs doctor", &["robot-docs", "doctor"]);
@@ -2581,6 +2716,76 @@ fn doctor_check_json_reports_read_only_truth_surface_without_writes() {
             })),
         "semantic_model check should be structured as a non-archive derived-asset finding: {payload:#}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_owner_matches_symlink_parent_archive_without_conflating_a_decoy() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let data = home.path().join("cass-data");
+    fs::create_dir(&data)?;
+    let physical = home.path().join("physical");
+    fs::create_dir_all(physical.join("nested"))?;
+    let alias = home.path().join("alias");
+    std::os::unix::fs::symlink(physical.join("nested"), &alias)?;
+    let archive = physical.join("archive.db");
+    let spelling = alias.join("../archive.db");
+    let decoy = home.path().join("archive.db");
+    let metadata = format!(
+        "pid={}\nstarted_at_ms=1793670000000\ndb_path={}\nmode=index\n",
+        std::process::id(),
+        archive.display()
+    );
+    let lock_path = data.join("index-run.lock");
+    let mut held = fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    held.write_all(metadata.as_bytes())?;
+    held.flush()?;
+    held.try_lock_exclusive()?;
+    let before = doctor_no_write_snapshot(home.path());
+
+    for (requested, matches) in [(&archive, true), (&spelling, true), (&decoy, false)] {
+        let output = cass_cmd(home.path())
+            .args(["doctor", "--check", "--json", "--data-dir"])
+            .arg(&data)
+            .arg("--db")
+            .arg(requested)
+            .timeout(Duration::from_secs(30))
+            .output()?;
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        let operation = &report["operation_state"];
+        let owner = operation["owners"]
+            .as_array()
+            .and_then(|owners| {
+                owners
+                    .iter()
+                    .find(|owner| owner["lock_kind"] == "index_run")
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing index owner: {report}; stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })?;
+        assert_eq!(
+            output.status.code(),
+            Some(5),
+            "missing archive health failure"
+        );
+        assert_eq!(owner["active"], true);
+        assert_eq!(
+            owner["db_path_matches_requested"], matches,
+            "{requested:?}: {report}"
+        );
+        assert_eq!(operation["active_index_maintenance"], matches);
+        assert_eq!(fs::read(&lock_path)?, metadata.as_bytes());
+    }
+    assert_eq!(doctor_no_write_snapshot(home.path()), before);
+    assert!(!archive.exists() && !decoy.exists());
+    Ok(())
 }
 
 #[test]
@@ -3863,10 +4068,11 @@ fn doctor_check_rejects_mutating_or_rebuild_flags() {
     assert!(!out.status.success(), "doctor check must reject --fix");
     let payload = doctor_error_json(&out.stderr);
     assert_eq!(out.status.code(), Some(2));
-    assert_eq!(payload["status"].as_str(), Some("error"));
-    assert_eq!(payload["kind"].as_str(), Some("argument_parsing"));
+    assert_eq!(test_error_code(&payload), Some(2));
+    assert_eq!(payload["error"]["kind"].as_str(), Some("usage"));
+    assert_eq!(payload["error"]["retryable"].as_bool(), Some(false));
     assert!(
-        payload["error"]
+        payload["error"]["detail"]
             .as_str()
             .is_some_and(|message| message.contains("--check") && message.contains("--fix")),
         "parse error should explain the rejected mutating check flags: {payload:#}"
@@ -4077,7 +4283,7 @@ fn doctor_backups_list_and_verify_candidate_promotion_manifest() {
     assert!(
         matches!(
             verification["sidecar_bundle_status"].as_str(),
-            Some("single-file-db" | "complete-with-wal")
+            Some("single-file-db" | "complete-with-wal" | "complete-with-sidecars")
         ),
         "unexpected sidecar status: {verification:#}"
     );
@@ -4759,6 +4965,180 @@ fn doctor_fix_refuses_repeated_repair_when_failure_marker_exists() {
     assert!(
         marker_path.exists(),
         "repeat refusal must preserve the original failure marker"
+    );
+}
+
+/// zp0fp (GH #374): on an archive that cannot be opened but has a verified
+/// raw mirror, `doctor --fix` builds an isolated reconstruct candidate and
+/// leaves the live archive alone. Its post-repair probes used to open that
+/// untouched, unreadable archive, report the build as a failed repair, and
+/// leave the failure marker that then blocked promoting the very candidate.
+/// Now the run is not a verification failure, writes no marker, the dry-run
+/// plan offers the promotion with no blockers, and applying its fingerprint
+/// without the repeated-repair override restores a readable, searchable
+/// archive. Planted negative: before the fix, `doctor --fix` returned
+/// `verification-failed` and the plan was blocked by `marker-present`.
+/// Each step's `recommended_action` names the next command (zp0fp C).
+#[test]
+fn doctor_fix_candidate_build_on_unreadable_archive_leaves_promotion_unblocked() {
+    let test_home = tempfile::tempdir().expect("tempdir");
+    let home = test_home.path();
+    let data_dir = home.join("cass-data");
+    let data = data_dir.to_str().expect("utf8");
+    for (index, keyword) in ["zpalpha", "zpbravo", "zpcharlie"].iter().enumerate() {
+        util::seed_codex_session(
+            &home.join(".codex"),
+            &format!("rollout-zp0fp-{index}.jsonl"),
+            keyword,
+            true,
+        );
+    }
+    let run = |args: &[&str]| {
+        cass_cmd(home)
+            .args(args)
+            .args(["--data-dir", data])
+            .env("CASS_AUTO_REFRESH", "0")
+            .output()
+            .expect("run cass")
+    };
+    let indexed = run(&["index", "--full", "--json"]);
+    assert!(indexed.status.success(), "{indexed:?}");
+    let counts = |output: std::process::Output| {
+        let stats: Value = serde_json::from_slice(&output.stdout).expect("stats JSON");
+        (stats["conversations"].clone(), stats["messages"].clone())
+    };
+    let indexed_counts = counts(run(&["stats", "--json"]));
+
+    let db_path = data_dir.join("agent_search.db");
+    let mut damaged = fs::read(&db_path).expect("read archive");
+    damaged[..100].fill(0);
+    fs::write(&db_path, &damaged).expect("damage archive header");
+
+    // The read-only check names the step that builds the candidate (it used
+    // to say only "Run process-isolated archive coverage probes").
+    let checked = run(&["doctor", "check", "--json"]);
+    let checked_payload: Value =
+        serde_json::from_slice(&checked.stdout).expect("doctor check JSON");
+    let check_action = checked_payload["recommended_action"]
+        .as_str()
+        .expect("recommended_action");
+    assert!(
+        check_action.contains("'cass doctor --fix --json'"),
+        "{checked_payload:#}"
+    );
+    assert!(
+        !check_action.contains("process-isolated"),
+        "{checked_payload:#}"
+    );
+
+    let fixed = run(&["doctor", "--json", "--fix"]);
+    let fixed_payload: Value = serde_json::from_slice(&fixed.stdout).expect("doctor --fix JSON");
+    let fix_action = fixed_payload["recommended_action"]
+        .as_str()
+        .expect("recommended_action");
+    assert!(
+        fix_action.contains("'cass doctor repair --dry-run --json'"),
+        "the staged candidate's next step is its promotion plan: {fixed_payload:#}"
+    );
+    assert!(
+        !fix_action.contains("process-isolated"),
+        "{fixed_payload:#}"
+    );
+    assert!(
+        fixed_payload["auto_fix_actions"]
+            .as_array()
+            .expect("auto_fix_actions")
+            .iter()
+            .any(|action| action
+                .as_str()
+                .is_some_and(|text| text.starts_with("Built isolated reconstruct candidate"))),
+        "an unreadable archive with a verified raw mirror gets a candidate: {fixed_payload:#}"
+    );
+    assert_ne!(
+        fixed_payload["operation_outcome"]["kind"].as_str(),
+        Some("verification-failed"),
+        "building an isolated candidate is not a failed live repair: {fixed_payload:#}"
+    );
+    let markers = data_dir.join("doctor").join("failure-markers");
+    assert!(
+        !markers.exists() || fs::read_dir(&markers).expect("markers").next().is_none(),
+        "no failure marker may block the promotion"
+    );
+    assert_eq!(
+        fs::read(&db_path).expect("reread archive"),
+        damaged,
+        "doctor --fix leaves the live archive untouched"
+    );
+
+    let planned = run(&["doctor", "repair", "--dry-run", "--json"]);
+    let plan = serde_json::from_slice::<Value>(&planned.stdout).expect("repair dry-run JSON")
+        ["repair_plan"]
+        .clone();
+    assert!(
+        plan["planned_actions"]
+            .as_array()
+            .expect("planned actions")
+            .iter()
+            .any(|action| action["action_kind"] == "promote_reconstruct_candidate_archive_bundle"),
+        "{plan:#}"
+    );
+    assert_eq!(plan["blocked_reasons"], json!([]), "{plan:#}");
+    let fingerprint = plan["plan_fingerprint"].as_str().expect("fingerprint");
+
+    let applied = run(&[
+        "doctor",
+        "repair",
+        "--yes",
+        "--plan-fingerprint",
+        fingerprint,
+        "--json",
+    ]);
+    let applied_payload: Value = serde_json::from_slice(&applied.stdout).expect("repair JSON");
+    assert_ne!(
+        applied_payload["operation_outcome"]["kind"].as_str(),
+        Some("repair-refused"),
+        "{applied_payload:#}"
+    );
+    let health = run(&["health", "--json"]);
+    assert!(health.status.success(), "{health:?}");
+    let search = run(&["search", "zpbravo", "--robot", "--mode", "lexical"]);
+    let hits: Value = serde_json::from_slice(&search.stdout).expect("search JSON");
+    assert!(
+        !hits["hits"].as_array().expect("hits").is_empty(),
+        "the promoted archive answers searches: {hits:#}"
+    );
+
+    // zp0fp D: the candidate was rebuilt by the Codex connector from the
+    // mirrored sources, so the promoted archive holds exactly what indexing
+    // them produced, and the next index of the untouched sources updates it
+    // in place. The line salvage stored every JSONL record (session_meta
+    // included) as a message under a doctor-made identity and a "Recovered"
+    // title, so this re-index added a second copy of every session.
+    assert_eq!(counts(run(&["stats", "--json"])), indexed_counts);
+    assert!(
+        hits["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .all(|hit| !hit["title"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("Recovered")),
+        "{hits:#}"
+    );
+    let reindexed = run(&["index", "--json"]);
+    assert!(reindexed.status.success(), "{reindexed:?}");
+    assert_eq!(counts(run(&["stats", "--json"])), indexed_counts);
+
+    // The mirror's db links still carry the replaced archive's conversation
+    // ids, which the promoted archive reassigned; doctor must not read them as
+    // evidence that the untouched sources changed.
+    let rechecked = run(&["doctor", "check", "--json"]);
+    let rechecked: Value = serde_json::from_slice(&rechecked.stdout).expect("doctor check JSON");
+    assert_eq!(
+        rechecked["raw_mirror_backfill"]["changed_source_hash_count"], 0,
+        "{:#}",
+        rechecked["raw_mirror_backfill"]
     );
 }
 
@@ -5480,6 +5860,28 @@ fn doctor_fix_backfills_legacy_raw_mirror_metadata_without_touching_provider_fil
         "raw mirror backfill forensic bundle manifest should exist on disk: {backfill:#}"
     );
     assert_eq!(backfill["captured_live_source_count"].as_u64(), Some(1));
+    let mut expected_bundle_reference = backfill["forensic_bundle"].clone();
+    assert!(
+        !expected_bundle_reference["artifacts"]
+            .as_array()
+            .expect("full backfill forensic inventory")
+            .is_empty(),
+        "the report must retain the full pre-mutation inventory"
+    );
+    expected_bundle_reference["artifacts"] = json!([]);
+    let mut referencing_receipts = 0;
+    for receipt in backfill["receipts"].as_array().expect("backfill receipts") {
+        if receipt["raw_source_captured"].as_bool() == Some(true)
+            || receipt["raw_mirror_db_linked"].as_bool() == Some(true)
+        {
+            referencing_receipts += 1;
+            assert_eq!(
+                receipt["forensic_bundle"], expected_bundle_reference,
+                "each capture/link receipt must reference the bundle without copying its artifact list"
+            );
+        }
+    }
+    assert_eq!(referencing_receipts, 2);
     assert_eq!(
         backfill["existing_raw_manifest_link_count"].as_u64(),
         Some(1)
@@ -6462,6 +6864,27 @@ fn doctor_cleanup_apply_prunes_safe_derivative_cleanup_candidates() {
         "cleanup_apply should carry planned_actions alongside applied/skipped action results"
     );
     let receipt = &cleanup["receipt"];
+    let mut expected_bundle_reference = cleanup["forensic_bundle"].clone();
+    assert!(
+        !expected_bundle_reference["artifacts"]
+            .as_array()
+            .expect("full cleanup forensic inventory")
+            .is_empty(),
+        "the cleanup result must retain the full pre-mutation inventory"
+    );
+    expected_bundle_reference["artifacts"] = json!([]);
+    for reference in [
+        &cleanup["plan"]["forensic_bundle"],
+        &receipt["forensic_bundle"],
+    ] {
+        assert_eq!(reference, &expected_bundle_reference);
+    }
+    for action in actions {
+        assert_eq!(
+            action["mutation_receipt"]["forensic_bundle"], expected_bundle_reference,
+            "cleanup actions must not duplicate the forensic inventory"
+        );
+    }
     assert_eq!(
         receipt["receipt_kind"].as_str(),
         Some("doctor_cleanup_apply_v1")
@@ -8177,16 +8600,12 @@ fn doctor_reports_oversized_wal_sidecar_without_touching_it() {
     );
 }
 
-/// GH #382 / g3zyo: `doctor --fix` must not hang forever on an archive whose
-/// writable open loops (the owner's 10 GB archive with a 200 MB WAL did
-/// exactly that). Positive observable: with the checkpoint parked past a
-/// 1 s deadline the `archive_wal` check comes back `fail` naming the deadline,
-/// GH #382 and the stock-sqlite remedy, `fix_applied` stays false, the
-/// sidecar is untouched, and the whole command returns in seconds. Planted
-/// negative: the same fixture with the park removed is covered by the
-/// read-only test above (a sparse WAL is not valid content, so the real
-/// checkpoint path is not exercised here). No-claim: this proves the bound,
-/// not that frankensqlite's open no longer loops.
+/// GH #382 / #515: doctor cannot return a checkpoint failure report while
+/// its timed-out writer keeps running after the repair guard is released.
+/// A non-cancellable checkpoint now ends the owning process with exit 70 at
+/// the same deadline. The explicit stderr receipt replaces the old partial
+/// stdout report; a separate unparked repair must recover and checkpoint the
+/// preserved archive successfully.
 #[test]
 fn doctor_fix_wal_checkpoint_fails_truthfully_when_it_exceeds_its_deadline() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -8194,16 +8613,53 @@ fn doctor_fix_wal_checkpoint_fails_truthfully_when_it_exceeds_its_deadline() {
     let data_dir = test_home.join("cass-data");
     seed_healthy_empty_index(test_home, &data_dir);
 
+    let db_path = data_dir.join("agent_search.db");
     let wal_path = data_dir.join("agent_search.db-wal");
-    let oversized: u64 = 65 * 1024 * 1024;
-    let wal = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&wal_path)
-        .expect("open wal sidecar");
-    wal.set_len(oversized).expect("grow wal sidecar");
-    drop(wal);
+    // Produce real committed WAL frames, not sparse padding: the unparked
+    // retry below must recover and checkpoint this exact database. Rewriting
+    // one small scratch row grows the WAL without populating the canonical
+    // corpus or making the main database large.
+    let fixture = FrankenConnection::open(db_path.to_string_lossy().into_owned())
+        .expect("open checkpoint fixture");
+    fixture
+        .execute("PRAGMA wal_autocheckpoint = 0")
+        .expect("retain every committed fixture frame");
+    fixture
+        .execute(
+            "CREATE TABLE wal_checkpoint_probe(
+                id INTEGER PRIMARY KEY,
+                generation INTEGER NOT NULL,
+                payload TEXT NOT NULL
+            )",
+        )
+        .expect("create checkpoint probe");
+    fixture
+        .execute("INSERT INTO wal_checkpoint_probe VALUES (1, -1, '')")
+        .expect("seed checkpoint probe");
+    let mut expected_generation = -1_i64;
+    let mut expected_payload = String::new();
+    for generation in 0_i64..512 {
+        let payload = if generation % 2 == 0 { "a" } else { "b" }.repeat(256 * 1024);
+        fixture
+            .execute_compat(
+                "UPDATE wal_checkpoint_probe SET generation = ?1, payload = ?2 WHERE id = 1",
+                coding_agent_search::franken_sync::params![generation, payload.as_str()],
+            )
+            .expect("commit another generation of real WAL frames");
+        expected_generation = generation;
+        expected_payload = payload;
+        if fs::metadata(&wal_path).expect("fixture WAL metadata").len() >= 65 * 1024 * 1024 {
+            break;
+        }
+    }
+    fixture
+        .close_without_checkpoint()
+        .expect("close fixture while preserving its committed WAL");
+    let oversized = fs::metadata(&wal_path).expect("fixture WAL metadata").len();
+    assert!(
+        oversized >= 65 * 1024 * 1024,
+        "bounded fixture writes must cross the real 64 MiB doctor threshold: {oversized} bytes"
+    );
 
     let started = std::time::Instant::now();
     let out = cass_cmd(test_home)
@@ -8219,29 +8675,31 @@ fn doctor_fix_wal_checkpoint_fails_truthfully_when_it_exceeds_its_deadline() {
         .output()
         .expect("run cass doctor --fix --json");
     let elapsed = started.elapsed();
-    let payload: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
-        panic!(
-            "doctor json: {err}\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    let check = payload["checks"]
-        .as_array()
-        .expect("checks")
-        .iter()
-        .find(|check| check["name"].as_str() == Some("archive_wal"))
-        .cloned()
-        .expect("archive_wal check present");
-
-    assert_eq!(check["status"].as_str(), Some("fail"), "{check}");
-    assert_eq!(check["fix_applied"].as_bool(), Some(false), "{check}");
-    let message = check["message"].as_str().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(70),
+        "doctor must terminate its checkpoint owner at the deadline; stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let timeout = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .find(|value| value["kind"] == "wal-checkpoint-timeout")
+        .unwrap_or_else(|| panic!("no checkpoint-timeout envelope on stderr:\n{stderr}"));
+    assert_eq!(timeout["success"], false, "{timeout}");
+    assert_eq!(timeout["code"], 70, "{timeout}");
+    assert_eq!(timeout["retryable"], true, "{timeout}");
+    assert_eq!(timeout["context"], "doctor --fix", "{timeout}");
+    assert_eq!(timeout["deadline_ms"], 1_000, "{timeout}");
     assert!(
-        message.contains("did not complete within 1 s")
-            && message.contains("GH #382")
-            && message.contains("wal_checkpoint(TRUNCATE)"),
-        "the failure must name the deadline, the issue and the remedy: {message}"
+        test_paths_equivalent(timeout["db_path"].as_str().unwrap(), &db_path),
+        "{timeout}"
+    );
+    let message = timeout["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.is_empty(),
+        "the failure must explain why its owning process terminated: {timeout}"
     );
     assert!(
         elapsed < std::time::Duration::from_secs(15),
@@ -8253,6 +8711,71 @@ fn doctor_fix_wal_checkpoint_fails_truthfully_when_it_exceeds_its_deadline() {
         oversized,
         "a timed-out checkpoint must leave the sidecar as it found it"
     );
+
+    let recovered = cass_cmd(test_home)
+        .args([
+            "doctor",
+            "--fix",
+            "--json",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("retry doctor without the parked checkpoint");
+    let payload: Value = serde_json::from_slice(&recovered.stdout).unwrap_or_else(|error| {
+        panic!(
+            "doctor recovery json: {error}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&recovered.stdout),
+            String::from_utf8_lossy(&recovered.stderr)
+        )
+    });
+    let check = payload["checks"]
+        .as_array()
+        .expect("recovery checks")
+        .iter()
+        .find(|check| check["name"] == "archive_wal")
+        .expect("archive_wal recovery check");
+    assert_eq!(check["status"], "pass", "{check}");
+    assert_eq!(check["fix_applied"], true, "{check}");
+    assert!(
+        fs::metadata(&wal_path).map_or(0, |metadata| metadata.len()) <= 32,
+        "the admitted retry must checkpoint the preserved WAL"
+    );
+    use coding_agent_search::franken_sync::compat::{OpenFlags, open_with_flags};
+    let connection = open_with_flags(&db_path.to_string_lossy(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("read the recovered canonical archive strictly read-only");
+    for row in connection.query("PRAGMA integrity_check").unwrap() {
+        assert_eq!(row.get_typed::<String>(0).unwrap(), "ok");
+    }
+    assert!(
+        connection
+            .query("PRAGMA foreign_key_check")
+            .unwrap()
+            .is_empty()
+    );
+    for table in ["conversations", "messages"] {
+        assert_eq!(
+            connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"))
+                .unwrap()
+                .get_typed::<i64>(0)
+                .unwrap(),
+            0,
+            "checkpoint recovery must preserve the seeded empty archive"
+        );
+    }
+    let rows = connection
+        .query("SELECT id, generation, payload FROM wal_checkpoint_probe")
+        .expect("read the committed checkpoint sentinel after recovery");
+    assert_eq!(
+        rows.len(),
+        1,
+        "recovery must retain exactly one scratch row"
+    );
+    assert_eq!(rows[0].get_typed::<i64>(0).unwrap(), 1);
+    assert_eq!(rows[0].get_typed::<i64>(1).unwrap(), expected_generation);
+    assert_eq!(rows[0].get_typed::<String>(2).unwrap(), expected_payload);
+    connection.close_without_checkpoint().unwrap();
 }
 
 /// GH #497: a deferred deep page-integrity probe cannot certify health.
@@ -8262,6 +8785,7 @@ fn doctor_fix_wal_checkpoint_fails_truthfully_when_it_exceeds_its_deadline() {
 /// deferral is planted the cheap way — the probe refuses a non-regular file —
 /// so no multi-hundred-megabyte fixture is needed. No-claim: this does not
 /// make the probe run on large archives; it makes the skip visible.
+#[cfg(unix)]
 #[test]
 fn doctor_reports_integrity_unchecked_reason_code_when_the_deep_probe_is_deferred() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -8514,5 +9038,308 @@ fn recover_from_archive_reports_quarantined_and_coerced_rows() {
             "0 unreadable, 1 quarantined (identity columns mis-typed), 1 with coerced column types"
         ),
         "{stdout}"
+    );
+}
+
+#[test]
+fn recover_from_archive_keeps_colliding_sessions_and_reports_existing_destinations() {
+    use coding_agent_search::franken_sync::params;
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let data_dir = temp.path().join("data");
+    let target = temp.path().join("recovered");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&target).expect("recovery dir");
+    let db_path = data_dir.join("agent_search.db");
+    let mut expected = BTreeMap::new();
+    let blocked_id;
+    {
+        let storage = FrankenStorage::open(&db_path).expect("open db");
+        let conn = storage.raw();
+        conn.execute_compat(
+            "INSERT INTO agents(slug, name, version, kind, created_at, updated_at) \
+             VALUES('claude', 'Claude Code', NULL, 'cli', 1000, 1000)",
+            params![],
+        )
+        .expect("insert agent");
+        let agent_id: i64 = conn
+            .query_row_map("SELECT last_insert_rowid()", params![], |row| {
+                row.get_typed::<i64>(0)
+            })
+            .expect("agent id");
+        conn.execute_compat(
+            "INSERT INTO sources(id, kind, host_label, created_at, updated_at) \
+             VALUES('recovery-remote', 'ssh', 'remote', 1000, 1000)",
+            params![],
+        )
+        .expect("insert remote source");
+
+        // The first row is blocked by an operator-owned file. The remaining
+        // rows must still be recovered, even when their readable hints collide.
+        for (source, external_id, source_path) in [
+            ("local", "blocked-session", "/orig/existing.jsonl"),
+            ("local", "shared-session", "/local/same.jsonl"),
+            ("recovery-remote", "shared-session", "/remote/same.jsonl"),
+            ("local", "branch/a", "/orig/same.jsonl"),
+            ("local", "branch?a", "/orig/same.jsonl"),
+        ] {
+            conn.execute_compat(
+                "INSERT INTO conversations(agent_id, source_id, external_id, source_path, started_at) \
+                 VALUES(?1, ?2, ?3, ?4, 1000)",
+                params![agent_id, source, external_id, source_path],
+            )
+            .expect("insert conversation");
+            let cid: i64 = conn
+                .query_row_map("SELECT last_insert_rowid()", params![], |row| {
+                    row.get_typed::<i64>(0)
+                })
+                .expect("conversation id");
+            let raw = format!(r#"{{ "type": "user", "uuid": "u{cid}", "text": "verbatim δ" }}"#);
+            let wrapper = json!({ "__cass_historical_raw_json__": raw }).to_string();
+            conn.execute_compat(
+                "INSERT INTO messages(conversation_id, idx, role, created_at, content, extra_json) \
+                 VALUES(?1, 0, 'user', 1000, 'verbatim δ', ?2)",
+                params![cid, wrapper],
+            )
+            .expect("insert preserved message");
+            expected.insert(cid, format!("{raw}\n"));
+        }
+        blocked_id = *expected.keys().next().expect("first conversation");
+    }
+
+    let blocked_path = target.join(format!(
+        "conversation-{blocked_id}__blocked-session__existing.jsonl"
+    ));
+    let operator_bytes = b"operator-owned recovery evidence\n";
+    fs::write(&blocked_path, operator_bytes).expect("existing evidence");
+    let mut recovered_paths = BTreeMap::new();
+
+    for (written, conflicts) in [(4, 1), (0, 5)] {
+        let out = cass_cmd(&home)
+            .args([
+                "doctor",
+                "--recover-from-archive",
+                target.to_str().expect("utf8"),
+                "--json",
+                "--data-dir",
+                data_dir.to_str().expect("utf8"),
+                "--db",
+                db_path.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("run recover");
+        assert!(
+            out.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let envelope: Value = serde_json::from_slice(&out.stdout).expect("recovery JSON");
+        assert_eq!(envelope["sessions_written"], json!(written), "{envelope:#}");
+        assert_eq!(envelope["lines_written"], json!(written), "{envelope:#}");
+        assert_eq!(
+            envelope["sessions_skipped"],
+            json!(conflicts),
+            "{envelope:#}"
+        );
+        assert_eq!(
+            envelope["sessions_conflicted"],
+            json!(conflicts),
+            "{envelope:#}"
+        );
+        assert!(
+            envelope["next_action"].as_str().is_some_and(|action| {
+                action.contains(&format!(
+                    "{conflicts} session(s) were not recovered by this run"
+                )) && action.contains("empty target directory")
+            }),
+            "{envelope:#}"
+        );
+        let sessions = envelope["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), expected.len(), "{envelope:#}");
+        for session in sessions {
+            let cid = session["conversation_id"]
+                .as_i64()
+                .expect("conversation id");
+            if let Some(path) = session["written_path"].as_str() {
+                assert_ne!(cid, blocked_id, "operator-owned file must be refused");
+                assert!(session["skipped_reason"].is_null(), "{session:#}");
+                assert_eq!(
+                    fs::read(path).expect("recovered bytes"),
+                    expected[&cid].as_bytes()
+                );
+                assert!(
+                    recovered_paths
+                        .insert(cid, Path::new(path).to_path_buf())
+                        .is_none()
+                );
+            } else {
+                assert_eq!(session["line_count"], json!(0), "{session:#}");
+                assert!(
+                    session["skipped_reason"].as_str().is_some_and(|reason| {
+                        reason.starts_with("recovery destination already exists")
+                    }),
+                    "{session:#}"
+                );
+            }
+        }
+        assert_eq!(
+            fs::read(&blocked_path).expect("preserved evidence"),
+            operator_bytes
+        );
+        assert_eq!(fs::read_dir(&target).expect("recovery files").count(), 5);
+    }
+
+    assert_eq!(
+        recovered_paths.len(),
+        4,
+        "one separate file per unblocked row"
+    );
+    let unique_paths: std::collections::BTreeSet<_> = recovered_paths.values().collect();
+    assert_eq!(
+        unique_paths.len(),
+        4,
+        "source and sanitized-ID collisions stay distinct"
+    );
+    for (cid, path) in recovered_paths {
+        assert_eq!(
+            fs::read(path).expect("retry preserved bytes"),
+            expected[&cid].as_bytes()
+        );
+    }
+}
+
+/// f3grf: indexing one Claude Code session leaves exactly one raw-mirror
+/// manifest, linked to its conversation, so a fresh install's doctor has no
+/// unlinked evidence to warn about. On main 387ff6bf the pre-parse capture
+/// filed a second manifest under the registry name `claude`, and doctor
+/// reported source_coverage `warn` plus a critical `coverage_shrink_refusal`
+/// for an archive with nothing wrong (macOS RC smoke, 2026-10-24).
+#[test]
+fn f3grf_indexing_a_claude_session_leaves_one_linked_raw_mirror_manifest() {
+    let tracker = PhaseTracker::new(
+        "cli_doctor",
+        "f3grf_indexing_a_claude_session_leaves_one_linked_raw_mirror_manifest",
+    );
+    let temp = tempfile::tempdir().expect("tempdir");
+    let test_home = temp.path();
+    fs::create_dir_all(test_home.join(".git")).expect("create repo boundary");
+    let data_dir = test_home.join("cass-data");
+
+    tracker.phase("fixture", "one Claude Code session on disk", || {
+        let session = test_home.join(".claude/projects/f3grf/session-f3grf.jsonl");
+        fs::create_dir_all(session.parent().expect("session parent")).expect("session dir");
+        let user = json!({
+            "type": "user", "sessionId": "f3grf", "uuid": "f3grf-u1",
+            "timestamp": "2026-10-24T01:00:01Z", "cwd": "/work/f3grf",
+            "message": {"role": "user", "content": "f3grf raw mirror fixture"}
+        });
+        let assistant = json!({
+            "type": "assistant", "sessionId": "f3grf", "uuid": "f3grf-a1",
+            "parentUuid": "f3grf-u1", "timestamp": "2026-10-24T01:00:02Z", "cwd": "/work/f3grf",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "mirrored once"}]}
+        });
+        fs::write(&session, format!("{user}\n{assistant}\n")).expect("write session");
+    });
+
+    let phase = tracker.start("index", Some("real binary indexes the session"));
+    let out = cass_cmd(test_home)
+        .args([
+            "index",
+            "--full",
+            "--json",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run cass index");
+    assert!(
+        out.status.success(),
+        "index failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    tracker.end("index", Some("real binary indexes the session"), phase);
+
+    let phase = tracker.start("doctor", Some("coverage ledger has no unlinked manifest"));
+    let payload = doctor_check_payload(test_home, &data_dir);
+    let coverage = &payload["coverage_summary"];
+    assert_eq!(
+        coverage["archive_conversation_count"].as_u64(),
+        Some(1),
+        "{coverage:#}"
+    );
+    assert_eq!(
+        coverage["raw_mirror_manifest_count"].as_u64(),
+        Some(1),
+        "one Claude source must leave one manifest: {coverage:#}"
+    );
+    assert_eq!(
+        coverage["raw_mirror_db_link_count"].as_u64(),
+        Some(1),
+        "{coverage:#}"
+    );
+    assert_eq!(
+        coverage["mirror_without_db_link_count"].as_u64(),
+        Some(0),
+        "{coverage:#}"
+    );
+    assert_eq!(
+        coverage["mirror_alias_of_linked_count"].as_u64(),
+        Some(0),
+        "{coverage:#}"
+    );
+    assert_eq!(
+        coverage["coverage_reducing_live_source_rebuild_refused"].as_bool(),
+        Some(false),
+        "{coverage:#}"
+    );
+    let source_coverage = payload["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"].as_str() == Some("source_coverage"))
+        .expect("source_coverage check");
+    assert_eq!(
+        source_coverage["status"].as_str(),
+        Some("pass"),
+        "{source_coverage:#}"
+    );
+    tracker.end(
+        "doctor",
+        Some("coverage ledger has no unlinked manifest"),
+        phase,
+    );
+
+    let phase = tracker.start("archive_scan", Some("no coverage_shrink_refusal finding"));
+    let out = cass_cmd(test_home)
+        .args([
+            "doctor",
+            "archive-scan",
+            "--json",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run cass doctor archive-scan --json");
+    let scan: Value = serde_json::from_slice(&out.stdout).expect("archive-scan json");
+    let findings = scan["archive_scan"]["findings"]
+        .as_array()
+        .expect("archive findings");
+    let shrink_refusals: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding["finding_kind"].as_str() == Some("coverage_shrink_refusal"))
+        .collect();
+    assert!(
+        shrink_refusals.is_empty(),
+        "a healthy one-session archive must not raise coverage_shrink_refusal: {shrink_refusals:#?}"
+    );
+    tracker.end(
+        "archive_scan",
+        Some("no coverage_shrink_refusal finding"),
+        phase,
     );
 }
