@@ -5,7 +5,7 @@ description: "Coding Agent Session Search - unified CLI/TUI to index and search 
 
 # CASS - Coding Agent Session Search
 
-Unified, high-performance CLI/TUI to index and search your local coding agent history. Aggregates sessions from **32 agents** (0.9.0), including Codex, Claude Code, Gemini CLI, Cline, OpenCode, Amp, Cursor, ChatGPT, Aider, Pi-Agent, Factory (Droid), OpenHands, Antigravity, Grok Build, Devin, Goose, Kiro, Muse, Shelley, and Codebuff.
+Unified, high-performance CLI/TUI to index and search your local coding agent history. Aggregates sessions from **34 agents** (0.11.0), including Codex, Claude Code, Gemini CLI, Cline, OpenCode, Amp, Cursor, ChatGPT, Aider, Pi-Agent, Factory (Droid), OpenHands, Antigravity, Grok Build, Devin, Goose, Kiro, Muse, Shelley, Codebuff, and Continue.
 
 > This file is a snapshot. `cass` documents itself at runtime and that is always
 > authoritative: `cass triage --json`, `cass capabilities --json`,
@@ -33,7 +33,7 @@ cass search "query" --json  # alias
 ### Bounded History Retrieval
 
 For a quick project-history question, start with one scoped query. The flag set
-below is verified on cass 0.9.0; check `cass --version` and `cass search --help`
+below was verified on cass 0.9.0 and is unchanged through 0.11.0; check `cass --version` and `cass search --help`
 once per installed version. If `--no-maintenance` is unsupported, stop and report
 the version mismatch; silently removing it permits maintenance.
 
@@ -203,7 +203,16 @@ cass index --gc --json
 
 # Idempotent lexical reconcile of ONE conversation (partial-prefix recovery)
 cass index --reconcile-conversation 1234 --json
+
+# 0.11.0+: single-core, low-memory lexical rebuild for a wedged or
+# memory-starved archive (explicit CASS_TANTIVY_REBUILD_* values still win)
+cass index --full --rebuild-profile bounded --json
 ```
+
+`cass index --json` echoes the preset under `rebuild_profile` (each knob with its
+source, `profile` or `env`). A source cass cannot read is listed under
+`indexing_stats.connector_diagnostics` (`unsupported-store-format`,
+`unreadable-source`) instead of looking empty.
 
 ### Search
 
@@ -273,6 +282,9 @@ cass search "login flow" --robot --mode semantic --approximate   # HNSW (needs -
 cass export /path/to/session.jsonl --format markdown -o conversation.md
 cass export /path/to/session.jsonl --format html -o conversation.html
 cass export /path/to/session.jsonl --format json --include-tools
+# 0.11.0+: export / export-html redact recognized credentials by default (policy
+# reported on stderr; export-html JSON gains a `privacy` object).
+# --include-secrets keeps them and marks the output sensitive.
 
 # Expand context around a search hit (5 messages before and after)
 cass expand /path/to/session.jsonl --message-index 42 -C 5 --json
@@ -282,7 +294,9 @@ cass expand /path/to/session.jsonl --message-index 42 --conversation-id 1234 --j
 cass view /path/to/session.jsonl --message-index 42 --json
 cass view /path/to/session.jsonl -n 42 --json     # raw file line, NOT a hit
 
-# Activity timeline (no --days flag; use --since)
+# Activity timeline (no --days flag; use --since). Since 0.11.0 timeline and
+# sessions accept the same time forms as search (see Flexible Time Input);
+# before that, an unrecognized value silently fell back to 7 days.
 cass timeline --today --json --group-by hour
 cass timeline --since 7d --json --agent claude
 cass timeline --since -24h --until today --json
@@ -302,6 +316,8 @@ cass selftest --json               # verify the binary without touching the arch
 # Full status snapshot
 cass status --json
 cass state --json  # alias
+# 0.11.0+: status/health report `pending.lexical_replay` (true = a watcher still
+# owes ingestion/publication; the lexical index is then `stale` with a reason)
 
 # Statistics
 cass stats --json
@@ -373,6 +389,10 @@ automatically, but **every mutating step needs its own `--confirm-step N`**
 `--accept-privacy-tier redacted|sensitive`, `--accept-cost-risk medium|high`,
 `--allow-rch`, `--confirm-stop-conditions-clear`. Macro strings are never passed
 to a shell. Agents should stay in dry-run unless the operator asked for the change.
+Since 0.11.0 `repair-assets --apply` really rebuilds the lexical index and
+`onboard-source --apply` really runs an incremental index (0.10.0 only reported
+those steps), so an applied plan may already have changed the archive when a
+later step fails.
 
 | Intent | Purpose |
 |--------|---------|
@@ -418,11 +438,41 @@ cass forget --source-glob "**/subagents/*.jsonl" --json --apply
 
 The forget dry-run returns `{schema_version, pattern, dry_run,
 conversations_matched, messages_matched, conversations_deleted,
-sample_source_paths, applied, db_path}`. A forgotten source **stays forgotten**
-across later `cass index` and `cass index --full` runs as long as the file is
-unchanged. If the follow-up lexical rebuild fails, forget exits 5 with
-`err.kind="lexical-rebuild"`. `forget` and `upgrade` only run when spelled
+sample_source_paths, applied, db_path}`, plus `sample_sessions` since 0.11.0 (up
+to 20 session identities with workspace and last-message time). If the follow-up
+lexical rebuild fails, forget exits 5 with `err.kind="lexical-rebuild"`; since
+0.11.0 retrying the same `forget --apply` finishes the pending rebuild even when
+the selector now matches nothing. `forget` and `upgrade` only run when spelled
 exactly; typo correction never reroutes into them.
+
+**0.11.0 selectors and exclusions** (archive schema 23 adds a
+`forgotten_conversations` table):
+
+```bash
+# Selectors combine with AND; still dry-run by default
+cass forget --source-glob "**/scratch/**" --workspace-glob "/work/scratch/**" --older-than 90d --json
+
+# What is currently excluded? (read-only; cannot be combined with --apply)
+cass forget --list --json
+cass forget --list --agent opencode --json
+
+# Release an exclusion: preview, apply, then a plain `cass index` restores it
+cass forget --reinclude --source-path /exact/stored/path.jsonl --json
+cass forget --reinclude --source-path /exact/stored/path.jsonl --json --apply
+cass index --json
+```
+
+- **Retention policy:** a forgotten session in a *shared* store (one file or DB
+  holding many sessions) stays forgotten permanently — edits, appends and
+  `cass index --full` do not bring it back; only `--reinclude` does. An ordinary
+  single-session file is re-included when its size/mtime changes.
+- `--list` / `--reinclude` take identity selectors: `--source-glob` or
+  `--source-path` (exact, no glob), `--source-id`, `--agent`, `--external-id`.
+  `--workspace-glob` and `--older-than` are deletion-only.
+- The `--reinclude --apply` JSON reports `conversations_restored: 0`,
+  `reindex_required` and a `next_command_argv`; run plain `cass index`, not
+  `--full`. A release overlapping a path-wide legacy stamp refuses to apply.
+- There is no automatic age-based pruning; `--older-than` only acts when you run it.
 
 ### Ingest Quarantine
 
@@ -454,7 +504,14 @@ cass mirror prune --max-size 2g --json                    # oldest first until u
 cass mirror prune --older-than 90d --provider claude_code --json
 cass mirror prune --older-than 90d --keep-tag important --json
 cass mirror prune --older-than 90d --json --apply         # only --apply deletes
+
+# 0.11.0+: keep the newest N captures of every source file out of reach of
+# --older-than / --max-size. This is the form doctor now recommends.
+cass mirror prune --keep-latest 1 --safety-hold-down 6h --json
 ```
+
+An age or size rule alone retires the oldest captures first, which can be the
+only copy of a session its provider has since deleted — prefer `--keep-latest`.
 
 Set `CASS_RAW_MIRROR=0` to disable raw-mirror capture entirely (no recovery
 authority for later corruption — only do this deliberately).
@@ -503,7 +560,7 @@ cass upgrade --force --check   # bypass the 1-hour check cadence
 
 # Verify release channels (GitHub, Homebrew, Scoop, crates.io, installer)
 cass release-verify --from observations.json                    # offline, robot-safe
-cass release-verify --live --expected-version 0.9.0             # network opt-in; version required
+cass release-verify --live --expected-version 0.11.0            # network opt-in; version required
 ```
 
 `cass upgrade` without flags prompts y/N — agents must pass `--check` or `--yes`.
@@ -520,8 +577,17 @@ cass selftest --json
 cass fleet upgrade-rehearsal --json
 cass fleet upgrade-rehearsal --json --verify                  # also run the local check battery
 cass fleet upgrade-rehearsal --json --live --source <name>    # opt-in SSH probe of one remote source
-cass fleet upgrade-rehearsal --json --target-version 0.9.0
+cass fleet upgrade-rehearsal --json --target-version 0.11.0
 ```
+
+> **Upgrading to 0.11.0:**
+> - The archive schema moves 22 → 23; 0.10.0 can still open and search a
+>   migrated archive.
+> - The first `cass index` re-reads every source once (new ingest contract and
+>   connector changes), so existing Gemini, Cline and Copilot CLI sessions change
+>   then. The first `cass index --semantic` is a full pass.
+> - Robot-mode argument errors changed shape (see Structured Error Handling).
+> - macOS: run `cass schedule install` again to pick up the unthrottled job type.
 
 > **Windows, 0.8.0:** `cass selftest` printed its JSON (`status: "ok"`) and then
 > panicked on thread teardown, exiting **127**. 0.9.0 adds runtime-teardown
@@ -530,12 +596,12 @@ cass fleet upgrade-rehearsal --json --target-version 0.9.0
 > **Upgrading from ≤0.6.24 (GH #434/#503):** archives written by those versions
 > may carry a legacy catalog for the *derived* `fts_messages` FTS5 shadow
 > (`sqlite_master is missing implicit autoindex slot 1 for table
-> fts_messages_config`). 0.9.0's strict open refuses it; `cass status` now says
-> the conversations and messages are intact. **This build cannot rebuild that
-> shadow in place: keep the archive as it is and do not run `cass doctor --fix`.**
-> If you need a working index now: back up the full DB bundle (`agent_search.db`,
-> `-wal`, `-shm`, sidecars), move it out of the data dir, run `cass index --full`
-> (only sessions whose source files still exist come back).
+> fts_messages_config`). The strict open refuses it; `cass status` says the
+> conversations and messages are intact. **Since 0.11.0 doctor repairs this in
+> place:** inspect with `cass doctor --rebuild-canonical-fts --dry-run --json`,
+> then rerun with `--yes` to drop and rebuild the derived shadow without touching
+> canonical rows. On 0.9.0/0.10.0 the engine could not do that — there, keep the
+> archive as it is, do not run `cass doctor --fix`, and upgrade first.
 
 ---
 
@@ -707,7 +773,9 @@ cass sources agents list --json
 cass sources agents exclude cursor --keep-indexed-data   # without the flag, indexed data is dropped too
 cass sources agents include cursor
 
-# Check connectivity
+# Check connectivity. 0.11.0+ also validates sources.toml itself (missing
+# rsync/scp, interrupted setup, leftover temp files) as `config_validation`;
+# validation errors exit 1.
 cass sources doctor
 cass sources doctor --source laptop --json
 
@@ -858,6 +926,13 @@ In robot/JSON mode, errors are JSON with actionable hints, written to
 flat shape instead: `{success: false, error: "<msg>", code, kind, retryable,
 hint, recommended_action}` — handle both.
 
+**Argument errors changed in 0.11.0.** A bad flag or argument with `--json` /
+`--robot` used to print a top-level `status: "error"`, a string `error` and
+`kind: "argument_parsing"`. It now uses the standard envelope —
+`{"error": {"code": 2, "kind": "usage", "message", "hint", "retryable": false}}`
+— with `detail`, `examples`, `hints`, `common_mistakes` and `flag_syntax` inside
+`error`. Scripts reading the old top-level fields must be updated.
+
 ### Exit Codes
 
 | Code | Meaning | Action |
@@ -931,8 +1006,14 @@ The relevant fields sit directly on `_meta` (there is no `_meta.search` object):
 | `_meta.semantic_refinement` / `_meta.refinement_level` | Whether semantic refinement joined |
 | `_meta.semantic_fallback_reason` | Why semantic was skipped |
 | `_meta.lexical_degrade_reason` | e.g. `query_fuel_exhausted`: the lexical leg hit its per-query work ceiling and was dropped from a hybrid search |
-| `_meta.index_freshness.auto_refresh` | Stale-on-read catch-up: `outcome` = `spawned`, `disabled`, `index_run_active`, `cooldown`, `guard_busy`, `spawn_failed` |
+| `_meta.index_freshness.auto_refresh` | Read-triggered catch-up: `outcome` = `spawned`, `disabled`, `index_run_active`, `cooldown`, `guard_busy`, `spawn_failed`; `trigger` is `source-scan-overdue` when a healthy index was refreshed only because the last source scan was old (0.11.0+) |
 | `_meta.wildcard_fallback_skipped` | Why the automatic `*term*` retry did not run |
+| `_meta.effective` | What actually ran: DB path, resolved time window, parsed filters, argv auto-corrections, plus `query_structure` (operand grouping, e.g. `a OR (b AND c)`) and `query_recoveries` (0.10.0+; `cass pack --json` carries the same object) |
+
+A search filtered with `--workspace` that finds nothing also returns
+`zero_result_diagnosis` (0.10.0+): the verdict, ranked candidate workspace paths
+and a suggested rerun. `--workspace` matches exactly, so a trailing slash, a case
+difference or a moved checkout otherwise reads like "nothing matches".
 
 ```bash
 cass search "q" --robot --robot-meta >/tmp/o.json
@@ -1051,7 +1132,8 @@ CASS accepts a wide variety of time/date formats:
 
 A date-only `--until` covers that whole day. On `search`/`pack`, an unparseable
 `--since`/`--until` or an inverted window is a usage error (exit 2, `kind=usage`),
-not a silently empty result.
+not a silently empty result. Since 0.11.0 `timeline` and `sessions` accept the
+same forms and reject an unreadable value with exit 2 before opening the archive.
 
 ---
 
@@ -1080,7 +1162,7 @@ Modes only reorder hits already loaded in the TUI; sorting is stable.
 
 ---
 
-## Supported Agents (32 Connectors)
+## Supported Agents (34 Connectors)
 
 `cass capabilities --json | jq .connectors` is the canonical, machine-readable
 inventory — it is generated from the runtime registry and cannot drift. **Run it
@@ -1088,13 +1170,21 @@ rather than trusting the count in this heading.**
 
 `codex`, `claude_code`, `gemini`, `clawdbot`, `vibe`, `opencode`, `amp`,
 `cline`, `aider`, `cursor`, `chatgpt`, `pi_agent`, `omp`, `factory`, `openclaw`,
-`antigravity`, `prime_agent`, `kimi`, `kiro`, `muse`, `openhands`, `copilot`,
-`copilot_cli`, `qwen`, `grok`, `devin`, `grok_bot`, `codebuff`, `goose`, `crush`,
-`hermes`, `shelley`.
+`continue`, `antigravity`, `pi_durable`, `prime_agent`, `kimi`, `kiro`, `muse`,
+`openhands`, `copilot`, `copilot_cli`, `qwen`, `grok`, `devin`, `grok_bot`,
+`codebuff`, `goose`, `crush`, `hermes`, `shelley`.
 
-> **Version skew:** 0.6.22 shipped 22 connectors, 0.8.0 shipped 31, 0.9.0 ships
-> 32 (`codebuff` is new). Check `capabilities --json` against the binary you are
-> actually running.
+> **Version skew:** 0.6.22 shipped 22 connectors, 0.8.0 shipped 31, 0.9.0 and
+> 0.10.0 ship 32 (`codebuff`), 0.11.0 ships 34 (`continue`, `pi_durable`). Check
+> `capabilities --json` against the binary you are actually running.
+
+> **Changed in 0.11.0:** Copilot CLI sessions are indexed only under
+> `copilot_cli` (no longer also under `copilot`). Qwen Code's native JSONL
+> sessions, Cline's native task directories, `pi_agent_rust` SQLite sessions and
+> Codex `.jsonl.zst` sessions are now indexed. Gemini histories are replayed the
+> way Gemini CLI writes them (earlier versions of a reply are no longer separate
+> messages). An invalid `CASS_EXCLUDE_PATHS` entry is now an error rather than
+> "no exclusions".
 
 | Agent | Location | Format |
 |-------|----------|--------|
@@ -1130,6 +1220,8 @@ rather than trusting the count in this heading.**
 | **Kiro CLI** | `~/.kiro/sessions/cli` | JSONL + JSON snapshot |
 | **Muse Code** | `~/.local/share/muse/sessions` (`CASS_MUSE_DATA_ROOT`) | JSONL |
 | **Codebuff / Freebuff** | `~/.config/manicode/projects/*/chats` (`CASS_CODEBUFF_DATA_ROOT`) | JSON |
+| **Continue** | `~/.continue/sessions` (`CONTINUE_GLOBAL_DIR`) | one JSON snapshot per session |
+| **Pi Durable** | `<agent dir>/experimental/durable-sessions/<cwd-hash>/<ms>-<uuid>/session.sqlite` (agent dir: `PI_CODING_AGENT_DIR` or `~/.pi/agent`) | SQLite / JSONL commit log; not raw-mirrored |
 
 **Note:** ChatGPT v2/v3 are AES-256-GCM encrypted (keychain access required). Legacy v1 unencrypted conversations are indexed automatically.
 
@@ -1183,6 +1275,7 @@ authoritative in-app key map.
 - `F8` / `Alt+O`: Open hit in `$EDITOR`
 - `Alt+Y`: Copy snippet; `Ctrl+Y`: copy path; `Ctrl+Shift+C`: copy content; `Ctrl+Shift+Y`: copy query
 - `Ctrl+E`: HTML export modal; `Ctrl+Shift+E`: quick Markdown export
+- `Alt+E`: Bookmark the selected result (0.11.0+; also in the command palette)
 - `Alt+/`: Find within the detail pane; `n/N` cycle hits (detail context only)
 
 **Surfaces & Palette:**
@@ -1273,8 +1366,11 @@ Control lines per search result. Cycle with `Ctrl+D`:
 
 ## Bookmark System
 
-Save important results with notes and tags. Bookmarks are a **CLI feature**;
-the TUI has no bookmark key.
+Save important results with notes and tags. Bookmarks are primarily a **CLI
+feature**. Since 0.11.0 the TUI can add one: `Alt+E` (or "Bookmark selected
+result" in the command palette) saves the selected hit to the same store
+`cass bookmarks list` reads; repeating it reports "Already bookmarked". Before
+0.11.0 the TUI had no bookmark key.
 
 **Bookmark Structure:**
 - `title`: Short description
@@ -1365,6 +1461,19 @@ search falls back to **lexical**, not to hash vectors.
 **Until backfill completes, search is lexical-only** even with a model installed.
 Check `fallback_mode` / `realized_search_mode`, do not assume.
 
+**Background runs extend a semantic index but never create one (0.11.0, #458).**
+`cass index --background` and scheduled runs keep an existing semantic index
+current; an archive without one still needs a single `cass index --semantic` or
+`cass models backfill`.
+
+**External embeddings (0.11.0, opt-in).** An OpenAI-compatible `/v1/embeddings`
+service can act as the embedder: select `external` (`--embedder external` or
+`CASS_SEMANTIC_EMBEDDER=external`) **and** set `CASS_EXTERNAL_EMBEDDINGS=1`. That
+consent sends archive text during backfill and query text during search to the
+endpoint, so never enable it on your own initiative. A configured URL alone
+sends nothing; it must be HTTPS or loopback HTTP. `cass robot-docs env` lists
+the ten settings and never prints their values.
+
 ---
 
 ## Watch Mode
@@ -1380,9 +1489,14 @@ cass index --watch
 - **Incremental:** Only re-scans modified files
 
 The TUI does not run a watcher. It indexes on first run, accepts
-`cass tui --refresh`, and relies on stale-on-read auto-refresh: a stale (>30 min)
+`cass tui --refresh`, and relies on read-triggered auto-refresh: a stale (>30 min)
 index spawns a detached `cass index --background` (disable with
-`CASS_AUTO_REFRESH=0`).
+`CASS_AUTO_REFRESH=0`). Since 0.11.0 `search`, `pack` and TUI launch also request
+that catch-up on a *healthy* index once the last source scan is
+`CASS_AUTO_REFRESH_SOURCE_SCAN_SECS` old (default 300; `0` disables only this
+trigger). The current read still returns its existing results. A plain
+`cass search` can therefore start an index run — use `--no-maintenance` when
+that must not happen.
 
 ---
 
@@ -1517,8 +1631,11 @@ and distinguish successful results from timeout or maintenance refusal.
 | `CASS_DATA_DIR` | Override data directory (`XDG_DATA_HOME` is also honored) |
 | `CASS_DB_PATH` | Override the DB path (same as global `--db`) |
 | `CASS_OUTPUT_FORMAT` | Default `--robot-format` |
-| `CASS_AUTO_REFRESH` | `0` disables stale-on-read background catch-up |
-| `CASS_SEMANTIC_EMBEDDER` | Force an embedder (e.g. `hash`) |
+| `CASS_AUTO_REFRESH` | `0` disables all read-triggered background catch-up |
+| `CASS_AUTO_REFRESH_SOURCE_SCAN_SECS` | Source-scan age before a read requests catch-up (0.11.0+; default 300, `0` disables only this trigger) |
+| `CASS_SEMANTIC_EMBEDDER` | Force an embedder (e.g. `hash`, or `external` with consent) |
+| `CASS_EXTERNAL_EMBEDDINGS` | `1` consents to sending text to the configured external embedding endpoint (0.11.0+) |
+| `CASS_EXCLUDE_PATHS` | Paths kept out of the index; an invalid entry is an error since 0.11.0 |
 | `CASS_QUILL_QUERY_FUEL_BUDGET` | Per-query lexical work ceiling (escape hatch; default 10,000,000) |
 | `CASS_LEXICAL_MERGE_MAX_OUTPUT_BYTES` | Cap per planned merge output (default 1 GiB) |
 | `CASS_LEXICAL_PUBLISH_BACKUP_RETENTION` | Retained prior lexical generations (default 1, `0` = none) |
@@ -1554,7 +1671,7 @@ cass completions powershell >> $PROFILE
 
 ```bash
 cass api-version --json
-# → { "crate_version": "0.9.0", "build_commit": "…", "api_version": 1, "contract_version": "1" }
+# → { "crate_version": "0.11.0", "build_commit": "…", "api_version": 1, "contract_version": "1" }
 
 cass introspect --json
 # → Full schema: all commands, arguments, response types
@@ -1591,15 +1708,17 @@ cm reflect
 |-------|----------|
 | "missing index" / `maintenance-required` | Report the blocker; separate retrieval from authorized indexing/repair |
 | Stale warning | Report the age/coverage; decide separately whether to refresh |
-| Empty results | Check `budget.timed_out`; then reconsider query scope if the attempt completed |
+| Empty results | Check `budget.timed_out`; with `--workspace`, read `zero_result_diagnosis`; then reconsider query scope if the attempt completed |
 | JSON parsing errors | Use `--robot-format compact` |
 | Watch not triggering | Check `watch_state.json`, verify file event support |
 | Reset TUI state | `cass tui --reset-state` or `Ctrl+Shift+Del` |
-| "missing implicit autoindex slot" after upgrade | Legacy FTS-shadow catalog from ≤0.6.24 (GH #434/#503). Keep the archive, **do not run `doctor --fix`**; see Release & Distribution |
+| "missing implicit autoindex slot" after upgrade | Legacy FTS-shadow catalog from ≤0.6.24 (GH #434/#503). On 0.11.0+: `cass doctor --rebuild-canonical-fts --dry-run --json`, then `--yes`. On older builds keep the archive and upgrade first; see Release & Distribution |
+| Every search fails with `maintenance-required` during a rebuild | Fixed in 0.11.0 (search keeps serving the last certified index); on older builds wait for the rebuild to publish |
+| Duplicate Claude/Pi rows from synced remote sources | Indexed before 0.11.0; `cass dedup --json`, then `--apply` |
 | `_meta.lexical_degrade_reason=query_fuel_exhausted` | Narrow the query (fewer wildcards, more specific terms); fragmented archive → `cass index --full` |
 | Index reported `hollow` | Run the `cass index` remedy reported by `cass status --json` |
 | Conversations silently missing | `cass quarantine list --json`, then `quarantine retry --json --apply` |
-| Raw mirror eating disk | `cass storage --json`, then `cass mirror prune --older-than 90d --json` (plan), add `--apply` to delete |
+| Raw mirror eating disk | `cass storage --json`, then `cass mirror prune --keep-latest 1 --json` (plan; `--older-than 90d` before 0.11.0), add `--apply` to delete |
 
 ---
 
